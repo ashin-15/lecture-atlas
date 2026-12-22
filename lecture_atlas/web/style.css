@@ -30,7 +30,7 @@ header, #notice { justify-content: space-between; gap: 12px; padding: 14px 22px;
 .brand { font-size: 18px; font-weight: 660; letter-spacing: -.5px; gap: 10px; white-space: nowrap; }
 .brand svg { width: 26px; height: 26px; color: var(--accent); }
 .badge, .tag, #kicker { text-transform: uppercase; font: 600 11px/1.5 var(--mono); letter-spacing: .07em; }
-.badge { padding: 3px 8px; border-radius: 20px; font-size: 10px; background: var(--tint); color: var(--accent); }
+.badge { padding: 3px 8px; border-radius: 20px; font-size: 10px; background: var(--tint); color: var(--accent); white-space: nowrap; flex-shrink: 0; }
 .tools { gap: 8px; font-size: 13px; color: var(--muted); }
 button[aria-pressed=true] { background: var(--tint); color: var(--accent); border-color: #285266; }
 .find { position: relative; margin: 0 4px; }
@@ -74,7 +74,7 @@ h1 { margin: 6px 0 8px; font-size: clamp(21px, 2vw, 27px); line-height: 1.28; le
 .passage { display: block; width: 100%; border-radius: 11px; padding: 14px 18px; font-size: 15px; font-weight: 420; line-height: 1.6; color: var(--body); white-space: pre-wrap; }
 .passage[aria-current=true] { border-color: #59badf; background: #0e202e; }
 .row { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
-.tag { background: #1c2940; color: #b6c8e5; padding: 2px 7px; border-radius: 5px; letter-spacing: .04em; }
+.tag { background: #1c2940; color: #b6c8e5; padding: 2px 7px; border-radius: 5px; letter-spacing: .04em; white-space: nowrap; flex-shrink: 0; }
 .passage.gap { border: 1px dashed #945d32; background: #221b19; color: #ffcca0; }
 .passage.gap[aria-current=true], .passage.gap:hover { border-color: var(--warn); border-style: solid; }
 .gap time, .gap .tag, .tag.caveat { color: var(--warn); }
