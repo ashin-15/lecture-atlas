@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -225,14 +227,26 @@ class AccountVault:
         self._lock = RLock()
         self._session_locks: dict[str, RLock] = {}
 
-    def session_lock(self, account_id: str) -> RLock:
-        """Per-account lock spanning remote refresh/rotation and disconnect."""
+    @contextmanager
+    def session_lock(self, account_id: str):
+        """Serialize refresh, reconnect, and disconnect across threads and processes."""
         with self._lock:
             lock = self._session_locks.get(account_id)
             if lock is None:
                 lock = RLock()
                 self._session_locks[account_id] = lock
-            return lock
+        lock_file = self.directory / ".vault.lock"
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with lock:
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     @property
     def backend_name(self) -> str:
@@ -433,7 +447,8 @@ class AccountVault:
         expires_at: float | None = None,
         scopes: tuple[str, ...] | None = None,
     ) -> None:
-        with self._lock:
+        """Persist a newly rotated credential without restoring an already-consumed refresh token."""
+        with self.session_lock(account_id):
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             acct = next((a for a in accounts if a.id == account_id), None)
@@ -442,7 +457,6 @@ class AccountVault:
             if not acct.credential_backend:
                 raise ValueError("Account has no owning credential store.")
             store = self._store_for_backend(acct.credential_backend)
-            previous = store.get(account_id)
             store.set(account_id, json.dumps(secret_payload))
             updated = []
             for a in accounts:
@@ -453,18 +467,7 @@ class AccountVault:
                         scopes=acct.scopes if scopes is None else scopes,
                     )
                 updated.append(a)
-            try:
-                self._save(state["host_id"], state["selected_id"], updated)
-            except Exception as meta_err:
-                if previous is None:
-                    removed = store.delete(account_id)
-                    if not removed:
-                        raise ValueError(
-                            "Metadata save failed and credential rollback could not be confirmed."
-                        ) from meta_err
-                else:
-                    store.set(account_id, previous)
-                raise
+            self._save(state["host_id"], state["selected_id"], updated)
 
     def record_error(self, account_id: str, message: str) -> None:
         with self._lock:

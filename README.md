@@ -56,4 +56,4 @@ The library lives in `lecture-atlas` under the XDG data directory (normally `~/.
 python3 -m unittest discover -s tests -v
 ```
 
-Tests use disposable libraries, mock RSA-signed OAuth/JWKS and Responses SSE servers over loopback, a loopback local model stand-in, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.
+Running the full suite requires the Python `cryptography` package (used by `tests/test_mapper.py` to test RS256/ES256 ID-token verification). Tests use disposable libraries, mock RSA/EC-signed OAuth/JWKS and Responses SSE servers over loopback, a loopback local model stand-in, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.

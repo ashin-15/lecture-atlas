@@ -13,8 +13,9 @@ let chapters = [], chapter, rows = [], active, pendingSeek, request = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, contextTab = 'timeline';
 let previewRequest = 0, consentPreview = null, consentBinding = null;
-let mapRequest = 0, activePackLecture = null;
-let importBusy = false, loginBusy = false;
+let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
+let activePackLecture = null, activePackId = '';
+let importBusy = false, loginBusy = false, navEpoch = 0;
 
 function element(tag, text, style) {
   const item = document.createElement(tag);
@@ -234,16 +235,21 @@ async function loadLibrary(selected) {
 }
 
 function clearPackState() {
-  if (activePackLecture != null) send({ action: 'clear_pack', lecture: activePackLecture });
+  if (activePackLecture != null) send({ action: 'clear_pack', lecture: activePackLecture, pack_id: activePackId });
   activePackLecture = null;
+  activePackId = '';
+  activePackImportRequest = null;
   $('#pack-prompt').value = '';
   $('#pack-reply').value = '';
+  $('#submit-pack').disabled = false;
   dialogFeedback('#pack-feedback', '');
 }
 
 async function openChapter(id, target) {
   const ticket = ++request;
   if (chapter?.id !== id) {
+    navEpoch++;
+    activeModelRequest = null;
     clearPackState();
     if (consentDialog.open) consentDialog.close();
     if (packDialog.open) packDialog.close();
@@ -502,6 +508,7 @@ function needsSharingConfirm(acct) {
 
 function updateApproveButton() {
   const ready = Boolean(consentBinding && consentPreview && consentBinding.lecture === chapter?.id);
+  $('#confirm-sharing').disabled = !ready;
   const shareOk = !needsSharingConfirm(consentBinding?.acct) || $('#confirm-sharing').checked;
   $('#approve-map').disabled = !ready || !shareOk;
 }
@@ -511,6 +518,10 @@ function requestPreview() {
   const acct = selectedAccount();
   consentPreview = null;
   $('#confirm-sharing').checked = false;
+  $('#confirm-sharing').disabled = true;
+  $('#preview-stats').textContent = '';
+  $('#preview-digest').textContent = '';
+  $('#consent-preview').textContent = 'Loading preview…';
   const reqId = ++previewRequest;
   consentBinding = acct ? {
     lecture: chapter.id,
@@ -532,7 +543,16 @@ function requestPreview() {
   $('#approve-map').textContent = acct?.provider === 'prompt_pack' ? 'Approve & export Prompt Pack' : 'Approve & map';
   dialogFeedback('#consent-feedback', '');
   updateApproveButton();
-  send({ action: 'preview_consent', lecture: chapter.id, options: redactionOptions(), request_id: reqId });
+  send({
+    action: 'preview_consent',
+    lecture: chapter.id,
+    options: redactionOptions(),
+    request_id: reqId,
+    account_id: acct?.id || '',
+    provider: acct?.provider || '',
+    endpoint: acct?.endpoint || '',
+    model: acct?.model || '',
+  });
 }
 
 for (const sel of ['#red-qa', '#red-emails', '#red-phones', '#red-urls', '#red-ids']) {
@@ -571,9 +591,9 @@ $('#cancel-consent').onclick = () => {
 $('#open-pack-import').onclick = () => {
   if (!chapter) return;
   consentDialog.close();
-  // Import-only mode always clears any prior prompt and disables copy.
   clearPackState();
   activePackLecture = chapter.id;
+  activePackId = '';
   $('#copy-pack').disabled = true;
   $('#pack-reply').value = '';
   dialogFeedback('#pack-feedback', '');
@@ -582,6 +602,7 @@ $('#open-pack-import').onclick = () => {
 $('#approve-map').onclick = () => {
   if (!consentBinding || !consentPreview) return;
   const reqId = ++mapRequest;
+  activeModelRequest = { id: reqId, lecture: consentBinding.lecture, nav: navEpoch };
   const bound = consentBinding;
   const preview = consentPreview;
   consentDialog.close();
@@ -601,11 +622,11 @@ $('#approve-map').onclick = () => {
 };
 
 $('#copy-pack').onclick = () => {
-  if (activePackLecture == null) {
+  if (activePackLecture == null || !activePackId || activePackLecture !== chapter?.id) {
     dialogFeedback('#pack-feedback', 'No approved Prompt Pack is open for this lecture.', true);
     return;
   }
-  send({ action: 'copy_pack', lecture: activePackLecture });
+  send({ action: 'copy_pack', lecture: activePackLecture, pack_id: activePackId });
 };
 $('#close-pack').onclick = () => {
   clearPackState();
@@ -614,12 +635,14 @@ $('#close-pack').onclick = () => {
 packDialog.addEventListener('cancel', () => clearPackState());
 packDialog.addEventListener('close', () => clearPackState());
 $('#submit-pack').onclick = () => {
-  if (!chapter) return;
-  const targetLecture = activePackLecture != null ? activePackLecture : chapter.id;
+  if (!chapter || activePackLecture !== chapter.id || activePackImportRequest != null) return;
   const reqId = ++mapRequest;
+  activePackImportRequest = { id: reqId, lecture: activePackLecture, pack_id: activePackId };
+  $('#submit-pack').disabled = true;
   send({
     action: 'import_prompt_pack',
-    lecture: targetLecture,
+    lecture: activePackLecture,
+    pack_id: activePackId,
     raw_json: $('#pack-reply').value,
     request_id: reqId,
   });
@@ -663,15 +686,14 @@ window.receive = message => {
       }
     }
   } else if (message.event === 'account_notice') {
-    loginBusy = false;
-    renderProviderGrid();
     dialogFeedback('#account-feedback', message.value, false);
     notice(message.value, false);
   } else if (message.event === 'account_error') {
-    loginBusy = false;
-    renderProviderGrid();
     if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
     else notice(message.value, true);
+  } else if (message.event === 'login_done') {
+    loginBusy = false;
+    renderAccounts();
   } else if (message.event === 'consent_preview') {
     if (message.value.request_id !== previewRequest || message.value.lecture_id !== chapter?.id) return;
     consentPreview = message.value;
@@ -684,39 +706,60 @@ window.receive = message => {
     if (consentDialog.open) dialogFeedback('#consent-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'prompt_pack_ready') {
-    if (message.lecture !== chapter?.id || message.request_id !== mapRequest) {
-      send({ action: 'clear_pack', lecture: message.lecture });
+    if (
+      !activeModelRequest ||
+      message.request_id !== activeModelRequest.id ||
+      message.lecture !== chapter?.id ||
+      activeModelRequest.nav !== navEpoch
+    ) {
+      send({ action: 'clear_pack', lecture: message.lecture, pack_id: message.value?.pack_id || '' });
       return;
     }
+    activeModelRequest = null;
     notice('');
     activePackLecture = message.lecture;
-    $('#copy-pack').disabled = false;
+    activePackId = message.value.pack_id || '';
+    $('#copy-pack').disabled = !activePackId;
     $('#pack-prompt').value = message.value.prompt_text;
     $('#pack-reply').value = '';
     dialogFeedback('#pack-feedback', '');
     packDialog.showModal();
   } else if (message.event === 'mapped') {
-    if (message.request_id !== mapRequest || message.lecture !== chapter?.id) {
+    const isPackImport = message.source === 'pack_import';
+    const matchesModel = activeModelRequest && message.request_id === activeModelRequest.id;
+    const matchesPack = activePackImportRequest && message.request_id === activePackImportRequest.id;
+    if (matchesModel) activeModelRequest = null;
+    if (matchesPack) {
+      activePackImportRequest = null;
+      $('#submit-pack').disabled = false;
+    }
+    if (message.lecture !== chapter?.id) {
       notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
       return;
     }
+    if (!matchesModel && !matchesPack) return;
     notice(`Concept map saved (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
     currentMap = message.value;
-    if (packDialog.open) {
+    if (isPackImport && matchesPack && packDialog.open) {
       clearPackState();
       packDialog.close();
     }
     renderConceptMap();
     setContextTab('map');
   } else if (message.event === 'copied') {
-    dialogFeedback('#pack-feedback', 'Approved Prompt Pack copied to clipboard.', false);
+    if (message.lecture === activePackLecture && (!message.pack_id || message.pack_id === activePackId)) {
+      dialogFeedback('#pack-feedback', 'Approved Prompt Pack copied to clipboard.', false);
+    }
     notice('Approved Prompt Pack copied to clipboard.');
   } else if (message.event === 'pack_error') {
-    if (message.request_id !== undefined && message.request_id !== mapRequest) return;
+    if (activePackImportRequest && message.request_id === activePackImportRequest.id) {
+      activePackImportRequest = null;
+      $('#submit-pack').disabled = false;
+    }
     if (packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'map_error') {
-    if (message.request_id !== undefined && message.request_id !== mapRequest) return;
+    if (activeModelRequest && message.request_id === activeModelRequest.id) activeModelRequest = null;
     notice(message.value, true);
   } else {
     notice(message.value, true);

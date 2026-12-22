@@ -19,15 +19,19 @@ MAPPER_INSTRUCTIONS = (
 )
 
 _QA_LINE = re.compile(
-    r"^\s*(?:student(?:\s+\d+)?|question(?:\s+\d+)?|q\d*|audience(?:\s+member)?(?:\s+\d+)?|"
-    r"participant(?:\s+\d+)?|caller(?:\s+\d+)?|ask(?:er)?(?:\s+\d+)?)\s*[:\-]\s*.*$",
+    r"^\s*(?:student(?:\s+\d+)?|question(?:\s+\d+)?|answer(?:\s+\d+)?|q\d*|a\d+|"
+    r"audience(?:\s+member)?(?:\s+\d+)?|participant(?:\s+\d+)?|caller(?:\s+\d+)?|ask(?:er)?(?:\s+\d+)?)\s*[:\-]\s*.*$"
+    r"|^\s*A\s*[:\-]\s+.*$",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE = re.compile(
-    r"(?<![\w])(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?\d{3,5}[\s.\-]?\d{3,5}"
+    r"(?<!\w)(?:"
+    r"\+\d{10,15}"
+    r"|(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?\d{3,5}[\s.\-]?\d{3,5}"
     r"|\d{2,5}[\s.\-]\d{3,5}[\s.\-]\d{3,5}"
-    r"|\d{5}[\s.\-]\d{5})(?!\w)"
+    r"|\d{5}[\s.\-]\d{5})"
+    r")(?!\w)"
 )
 _URL = re.compile(r"\bhttps?://[^\s<>()]+", re.IGNORECASE)
 _ID_TOKEN = re.compile(
@@ -156,6 +160,11 @@ def build_preview(
     lecture: dict,
     passages: list[dict],
     options: RedactionOptions,
+    *,
+    account_id: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    model: str = "",
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
@@ -183,9 +192,15 @@ def build_preview(
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
-    # Omit unredacted course/filename title so the preview matches the exact transmitted bytes.
     outgoing = f"{MAPPER_INSTRUCTIONS}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
-    digest = compute_consent_digest(int(lecture["id"]), outgoing)
+    digest = compute_consent_digest(
+        int(lecture["id"]),
+        outgoing,
+        account_id=account_id,
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+    )
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
         seconds=lecture.get("seconds"),
@@ -196,16 +211,40 @@ def build_preview(
     )
 
 
-def compute_consent_digest(lecture_id: int, outgoing_text: str) -> str:
-    payload = f"{lecture_id}\0{outgoing_text}".encode("utf-8")
+def compute_consent_digest(
+    lecture_id: int,
+    outgoing_text: str,
+    *,
+    account_id: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    model: str = "",
+) -> str:
+    payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
-def verify_consent_digest(lecture_id: int, outgoing_text: str, approved_sha256: str) -> None:
-    expected = compute_consent_digest(lecture_id, outgoing_text)
+def verify_consent_digest(
+    lecture_id: int,
+    outgoing_text: str,
+    approved_sha256: str,
+    *,
+    account_id: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    model: str = "",
+) -> None:
+    expected = compute_consent_digest(
+        lecture_id,
+        outgoing_text,
+        account_id=account_id,
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+    )
     if not approved_sha256:
         raise ValueError("Approve the exact outgoing text before sending or exporting.")
     if approved_sha256 != expected:
         raise ValueError(
-            "The lecture text changed after your consent preview. Review and approve again."
+            "The lecture text or destination changed after your consent preview. Review and approve again."
         )

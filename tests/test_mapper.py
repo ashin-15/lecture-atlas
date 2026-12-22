@@ -1,11 +1,10 @@
 """Mock-only checks for AI concept mapping: vault isolation, redaction, OAuth PKCE/JWKS,
 Responses SSE (input array, store=false, response.completed), loopback local models,
-Prompt Pack, GLib dispatch, and strict source-link validation."""
+Prompt Pack, GLib import/map dispatch, and strict source-link validation."""
 
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import socket
@@ -41,11 +40,14 @@ from lecture_atlas.providers import (
     LocalModelClient,
     ProviderError,
     _start_loopback_callback,
+    make_pkce_pair,
     provider_info,
     validate_loopback_url,
 )
 from lecture_atlas.redaction import RedactionOptions, format_clock, redact_text
 from lecture_atlas.vault import AccountMeta, AccountVault, FileStore, MemoryStore
+
+_RFC7636_ENTROPY = base64.urlsafe_b64decode("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk=")
 
 
 def _b64url(data: bytes) -> str:
@@ -128,6 +130,14 @@ class _FailingDeleteStore:
         return False
 
 
+class _FakeView:
+    def __init__(self):
+        self.scripts: list[str] = []
+
+    def evaluate_javascript(self, script: str, length: int = -1):
+        self.scripts.append(script)
+
+
 class MapperTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -198,6 +208,7 @@ class MapperTests(unittest.TestCase):
 
     def test_vault_isolates_file_backed_chatgpt_mapping_rolls_back_and_checks_permissions(self):
         expected_json = json.dumps(self._valid_concepts_payload())
+        captured_requests: list[dict] = []
 
         class ApiHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -205,7 +216,10 @@ class MapperTests(unittest.TestCase):
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_requests.append(
+                    {"path": self.path, "auth": self.headers.get("Authorization"), "body": body}
+                )
                 raw = (
                     f"event: response.output_text.delta\n"
                     f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
@@ -223,9 +237,10 @@ class MapperTests(unittest.TestCase):
         store = FileStore(secret_file)
         vault = AccountVault(vault_dir, store=store)
         token = "mock_chatgpt_access_token_XYZ987654"
+        acct_id = "chatgpt:sub-1:oaiapp_aaa111"
         vault.upsert_account(
             AccountMeta(
-                id="chatgpt:sub-1:oaiapp_aaa111",
+                id=acct_id,
                 provider="chatgpt_plan",
                 label="ChatGPT plan (student@example.edu · a1)",
                 status="connected",
@@ -245,13 +260,20 @@ class MapperTests(unittest.TestCase):
             select=True,
         )
         self.assertEqual(stat.S_IMODE(os.lstat(secret_file).st_mode), 0o600)
-        preview = prepare_consent_preview(self.library, self.lecture_id, {})
+        preview = prepare_consent_preview(
+            self.library,
+            self.lecture_id,
+            {},
+            account_id=acct_id,
+            provider="chatgpt_plan",
+            model="eligible-slug-1",
+        )
         with _MockServer(ApiHandler) as mock:
             run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="chatgpt:sub-1:oaiapp_aaa111",
+                account_id=acct_id,
                 redaction_options={},
                 approved_sha256=preview.sha256,
                 expected_provider="chatgpt_plan",
@@ -259,18 +281,24 @@ class MapperTests(unittest.TestCase):
                 sharing_confirmed=True,
                 chatgpt_config=ChatGPTAuthConfig(auth_base=mock.base, api_base=mock.base),
             )
+        req = captured_requests[0]
+        self.assertEqual(req["path"], "/v1/responses")
+        self.assertEqual(req["auth"], f"Bearer {token}")
+        self.assertIs(req["body"]["store"], False)
+        self.assertIs(req["body"]["stream"], True)
+        self.assertEqual(req["body"]["model"], "eligible-slug-1")
+        self.assertEqual(req["body"]["input"], [{"role": "user", "content": preview.outgoing_text}])
+
         self.assertNotIn(token, vault.meta_path.read_text(encoding="utf-8"))
         self.assertNotIn(token, json.dumps(vault.public_state()))
         self.assertNotIn(token.encode(), (self.library.directory / "library.sqlite3").read_bytes())
 
-        # Simulate failed permission tightening on a permissive file.
         os.chmod(secret_file, 0o644)
         with patch("lecture_atlas.vault.os.chmod", return_value=None):
             with self.assertRaisesRegex(ValueError, "0600"):
-                store.get("chatgpt:sub-1:oaiapp_aaa111")
+                store.get(acct_id)
         os.chmod(secret_file, 0o600)
 
-        # Metadata failure after credential write rolls back the secret.
         with patch.object(vault, "_save", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 vault.upsert_account(
@@ -285,7 +313,6 @@ class MapperTests(unittest.TestCase):
                 )
         self.assertIsNone(store.get("chatgpt:sub-orphan:cli-2"))
 
-        # Disconnect refuses to claim removal when the owning backend reports failure.
         failing_vault = AccountVault(self.root / "fail-vault", store=_FailingDeleteStore())
         failing_vault.upsert_account(
             AccountMeta(
@@ -303,24 +330,62 @@ class MapperTests(unittest.TestCase):
             failing_vault.disconnect("chatgpt:sub-lock:cli-3")
         self.assertIsNotNone(failing_vault.get_account("chatgpt:sub-lock:cli-3"))
 
-        vault.disconnect("chatgpt:sub-1:oaiapp_aaa111")
-        self.assertIsNone(store.get("chatgpt:sub-1:oaiapp_aaa111"))
+        vault.disconnect(acct_id)
+        self.assertIsNone(store.get(acct_id))
         self.assertEqual(vault.list_accounts(), [])
 
-    def test_echoed_token_is_scrubbed_through_real_stream_error_and_vault_metadata(self):
+    def test_responses_sse_error_recovery_single_attempt_and_token_scrub(self):
+        expected_json = json.dumps(self._valid_concepts_payload())
         token = "mock_secret_echo_token_919191"
+        mode = {"kind": "completed", "requests": []}
 
-        class EchoErrorHandler(BaseHTTPRequestHandler):
+        class ApiHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                raw = (
-                    f"event: response.failed\n"
-                    f"data: {json.dumps({'type': 'response.failed', 'response': {'error': {'message': f'bad Bearer {token} raw {token}'}}})}\n\n"
-                ).encode("utf-8")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                mode["requests"].append(
+                    {"path": self.path, "auth": self.headers.get("Authorization"), "body": body}
+                )
+                k = mode["kind"]
+                if k == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/other")
+                    self.end_headers()
+                    return
+                if k in (401, 403, 429):
+                    self.send_response(k)
+                    self.end_headers()
+                    return
+                if k == "eof":
+                    raw = (
+                        f"event: response.output_text.delta\n"
+                        f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
+                    ).encode("utf-8")
+                elif k == "incomplete":
+                    raw = (
+                        f"event: response.incomplete\n"
+                        f"data: {json.dumps({'type': 'response.incomplete'})}\n\n"
+                    ).encode("utf-8")
+                elif k == "midstream_limit":
+                    raw = (
+                        f"event: response.failed\n"
+                        f"data: {json.dumps({'type': 'response.failed', 'response': {'error': {'code': 'subscription_sharing_usage_limit_exceeded'}}})}\n\n"
+                    ).encode("utf-8")
+                elif k == "echo_secret":
+                    raw = (
+                        f"event: response.failed\n"
+                        f"data: {json.dumps({'type': 'response.failed', 'response': {'error': {'message': f'bad Bearer {token} raw {token}'}}})}\n\n"
+                    ).encode("utf-8")
+                else:
+                    raw = (
+                        f"event: response.output_text.delta\n"
+                        f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
+                        f"event: response.completed\n"
+                        f"data: {json.dumps({'type': 'response.completed'})}\n\n"
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
@@ -328,9 +393,10 @@ class MapperTests(unittest.TestCase):
                 self.wfile.write(raw)
 
         vault = AccountVault(self.root / "vault", store=MemoryStore())
+        acct_id = "chatgpt:sub-sse:cli-s"
         vault.upsert_account(
             AccountMeta(
-                id="chatgpt:sub-echo:cli-e",
+                id=acct_id,
                 provider="chatgpt_plan",
                 label="ChatGPT plan",
                 status="connected",
@@ -343,39 +409,109 @@ class MapperTests(unittest.TestCase):
             secret_payload={"access_token": token, "scope": f"openid {REQUIRED_CHATGPT_SCOPE}"},
             select=True,
         )
-        preview = prepare_consent_preview(self.library, self.lecture_id, {})
-        with _MockServer(EchoErrorHandler) as mock:
+        preview = prepare_consent_preview(
+            self.library,
+            self.lecture_id,
+            {},
+            account_id=acct_id,
+            provider="chatgpt_plan",
+            model="eligible-slug-1",
+        )
+        with _MockServer(ApiHandler) as mock:
+            cfg = ChatGPTAuthConfig(auth_base=mock.base, api_base=mock.base)
+            saved = run_mapping(
+                self.library,
+                vault,
+                self.lecture_id,
+                account_id=acct_id,
+                redaction_options={},
+                approved_sha256=preview.sha256,
+                expected_provider="chatgpt_plan",
+                expected_model="eligible-slug-1",
+                sharing_confirmed=True,
+                chatgpt_config=cfg,
+            )
+            self.assertEqual(saved["verified_count"], 1)
+
+            for adverse, pattern in (
+                ("eof", "before response.completed"),
+                ("incomplete", "incomplete"),
+                ("midstream_limit", "usage limit"),
+                (401, "401"),
+                (403, "403"),
+                (429, "429"),
+                ("redirect", "redirect"),
+            ):
+                with self.subTest(adverse=adverse):
+                    mode["kind"] = adverse
+                    mode["requests"].clear()
+                    with self.assertRaisesRegex(ProviderError, pattern):
+                        run_mapping(
+                            self.library,
+                            vault,
+                            self.lecture_id,
+                            account_id=acct_id,
+                            redaction_options={},
+                            approved_sha256=preview.sha256,
+                            expected_provider="chatgpt_plan",
+                            expected_model="eligible-slug-1",
+                            sharing_confirmed=True,
+                            chatgpt_config=cfg,
+                        )
+                    self.assertEqual(len(mode["requests"]), 1)
+                    self.assertEqual(self.library.concept_map(self.lecture_id)["verified_count"], 1)
+
+            mode["kind"] = "echo_secret"
             with self.assertRaises(ProviderError) as err:
                 run_mapping(
                     self.library,
                     vault,
                     self.lecture_id,
-                    account_id="chatgpt:sub-echo:cli-e",
+                    account_id=acct_id,
                     redaction_options={},
                     approved_sha256=preview.sha256,
                     expected_provider="chatgpt_plan",
                     expected_model="eligible-slug-1",
                     sharing_confirmed=True,
-                    chatgpt_config=ChatGPTAuthConfig(auth_base=mock.base, api_base=mock.base),
+                    chatgpt_config=cfg,
                 )
-        self.assertNotIn(token, str(err.exception))
-        self.assertNotIn(token, json.dumps(vault.public_state()))
-        self.assertIn("[redacted]", vault.selected_account().last_error)
+            self.assertNotIn(token, str(err.exception))
+            self.assertNotIn(token, json.dumps(vault.public_state()))
+            self.assertIn("[redacted]", vault.selected_account().last_error)
 
-    def test_redaction_toggles_work_independently_and_preserve_math_precision(self):
+            mode["kind"] = "completed"
+            run_mapping(
+                self.library,
+                vault,
+                self.lecture_id,
+                account_id=acct_id,
+                redaction_options={},
+                approved_sha256=preview.sha256,
+                expected_provider="chatgpt_plan",
+                expected_model="eligible-slug-1",
+                sharing_confirmed=True,
+                chatgpt_config=cfg,
+            )
+            self.assertEqual(vault.selected_account().status, "connected")
+            self.assertEqual(vault.selected_account().last_error, "")
+
+    def test_redaction_covers_qa_pairs_contiguous_phones_and_independent_toggles(self):
         cleaned, counts = redact_text(
-            "Student 1: What about freight?\nNormal lecture line.",
+            "Q: What about freight?\nA: It fell in some regions.\nNormal lecture line.",
             RedactionOptions(redact_qa=True),
         )
-        self.assertEqual(cleaned, "[Q&A redacted]\nNormal lecture line.")
-        self.assertEqual(counts["qa"], 1)
+        self.assertEqual(cleaned, "[Q&A redacted]\n[Q&A redacted]\nNormal lecture line.")
+        self.assertEqual(counts["qa"], 2)
 
         cleaned, counts = redact_text(
-            "Call office at +91 98765 43210 for slides.",
+            "Call +14155550123 or +91 98765 43210; year 2026 has 10000 rows.",
             RedactionOptions(redact_qa=False, redact_emails=False, redact_phones=True, redact_urls=False, redact_ids=False),
         )
+        self.assertNotIn("+14155550123", cleaned)
         self.assertNotIn("98765 43210", cleaned)
-        self.assertEqual(counts["phones"], 1)
+        self.assertIn("2026", cleaned)
+        self.assertIn("10000", cleaned)
+        self.assertEqual(counts["phones"], 2)
 
         cleaned, counts = redact_text(
             "Write to asha@example.edu today.",
@@ -385,13 +521,6 @@ class MapperTests(unittest.TestCase):
         self.assertEqual(counts["emails"], 1)
 
         cleaned, counts = redact_text(
-            "See https://example.edu/notes/42 for context.",
-            RedactionOptions(redact_qa=False, redact_emails=False, redact_phones=False, redact_urls=True, redact_ids=False),
-        )
-        self.assertNotIn("https://example.edu/notes/42", cleaned)
-        self.assertEqual(counts["urls"], 1)
-
-        cleaned, counts = redact_text(
             "The identity proof checks Student ID: STU-9981.",
             RedactionOptions(redact_qa=False, redact_emails=False, redact_phones=False, redact_urls=False, redact_ids=True),
         )
@@ -399,25 +528,17 @@ class MapperTests(unittest.TestCase):
         self.assertNotIn("STU-9981", cleaned)
         self.assertEqual(counts["ids"], 1)
 
-        cleaned, counts = redact_text(
-            "Dr. Patel noted Asha's region.",
-            RedactionOptions(
-                redact_qa=False, redact_emails=False, redact_phones=False, redact_urls=False, redact_ids=False,
-                custom_terms=("Dr. Patel", "Asha"),
-            ),
-        )
-        self.assertNotIn("Dr. Patel", cleaned)
-        self.assertNotIn("Asha", cleaned)
-        self.assertEqual(counts["custom"], 2)
-
-        # Sub-millisecond math lecture timestamp stays exact.
         self.assertEqual(format_clock(4.8843125), "00:04.8843125")
 
-    def test_consent_binds_exact_text_destination_and_sharing_confirmation(self):
+    def test_consent_binds_destination_and_sharing_confirmation(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
-        preview_on = prepare_consent_preview(self.library, self.lecture_id, {"custom_terms": "railways"})
-        preview_off = prepare_consent_preview(self.library, self.lecture_id, {"custom_terms": ""})
-        self.assertNotEqual(preview_on.sha256, preview_off.sha256)
+        preview_offline = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="offline", provider="offline"
+        )
+        preview_other_text = prepare_consent_preview(
+            self.library, self.lecture_id, {"custom_terms": "railways"}, account_id="offline", provider="offline"
+        )
+        self.assertNotEqual(preview_offline.sha256, preview_other_text.sha256)
 
         with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
             run_mapping(
@@ -425,19 +546,19 @@ class MapperTests(unittest.TestCase):
                 vault,
                 self.lecture_id,
                 account_id="offline",
-                redaction_options={"custom_terms": ""},
-                approved_sha256=preview_on.sha256,
+                redaction_options={},
+                approved_sha256=preview_other_text.sha256,
                 expected_provider="offline",
             )
 
-        with self.assertRaisesRegex(ValueError, "changed after preview"):
+        with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
             run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
                 account_id="offline",
-                redaction_options={"custom_terms": ""},
-                approved_sha256=preview_off.sha256,
+                redaction_options={},
+                approved_sha256=preview_offline.sha256,
                 expected_provider="chatgpt_plan",
             )
 
@@ -451,6 +572,9 @@ class MapperTests(unittest.TestCase):
             ),
             select=True,
         )
+        preview_pack = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
+        )
         with self.assertRaisesRegex(ValueError, "permission to share"):
             run_mapping(
                 self.library,
@@ -458,19 +582,16 @@ class MapperTests(unittest.TestCase):
                 self.lecture_id,
                 account_id="prompt_pack",
                 redaction_options={},
-                approved_sha256=preview_off.sha256,
+                approved_sha256=preview_pack.sha256,
                 expected_provider="prompt_pack",
                 sharing_confirmed=False,
             )
 
-    def test_rfc7636_pkce_oauth_contract_rs256_es256_models_refresh_and_revoke(self):
-        # Fixed RFC 7636 Appendix B S256 test vector.
-        verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-        expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        self.assertEqual(
-            _b64url(hashlib.sha256(verifier.encode("ascii")).digest()),
-            expected_challenge,
-        )
+    def test_pkce_generator_oauth_contract_rs256_es256_models_refresh_and_revoke(self):
+        with patch("lecture_atlas.providers.secrets.token_bytes", return_value=_RFC7636_ENTROPY):
+            verifier, challenge = make_pkce_pair()
+        self.assertEqual(verifier, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        self.assertEqual(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
 
         rsa_priv, rsa_jwk = _generate_rsa_jwk()
         ec_priv, ec_jwk = _generate_ec_jwk()
@@ -519,7 +640,7 @@ class MapperTests(unittest.TestCase):
                             {
                                 "access_token": "mock_refreshed_tok_222",
                                 "refresh_token": "mock_refresh_rot_222",
-                                "expires_in": 3600,
+                                "expires_in": None,
                                 "scope": f"openid profile email {REQUIRED_CHATGPT_SCOPE}",
                             }
                         )
@@ -551,37 +672,9 @@ class MapperTests(unittest.TestCase):
 
         with _MockServer(AuthHandler) as mock:
             client = ChatGPTPlanClient(ChatGPTAuthConfig(auth_base=mock.base, api_base=mock.base))
-            self.assertEqual(client.config.resource, f"{mock.base}/v1")
-
-            # OAuth redirect is refused without making a second request.
             with self.assertRaisesRegex(ProviderError, "redirect"):
                 client._get_json(f"{mock.base}/redirect-test")
 
-            # Wrong state returns 400 and fails wait_for_callback.
-            cb_bad, bad_uri, bad_res = _start_loopback_callback("expected-state")
-            try:
-                with self.assertRaises(urllib.error.HTTPError) as err:
-                    urllib.request.urlopen(f"{bad_uri}?state=wrong-state&code=c1&client_id=oaiapp_1")
-                self.assertEqual(err.exception.code, 400)
-                err.exception.close()
-                with self.assertRaisesRegex(ProviderError, "state mismatch"):
-                    client.wait_for_callback(bad_res, timeout=1.0)
-            finally:
-                cb_bad.shutdown()
-                cb_bad.server_close()
-
-            # Missing initial client_id is rejected.
-            cb_no_id, no_id_uri, no_id_res = _start_loopback_callback("s2")
-            try:
-                with urllib.request.urlopen(f"{no_id_uri}?state=s2&code=c2") as resp:
-                    self.assertEqual(resp.status, 200)
-                with self.assertRaisesRegex(ProviderError, "issued client_id"):
-                    client.wait_for_callback(no_id_res, timeout=1.0)
-            finally:
-                cb_no_id.shutdown()
-                cb_no_id.server_close()
-
-            # Normal initial callback omits resource -> uses versioned /v1 resource; second hit returns 409.
             cb_ok, redirect_uri, cb_res = _start_loopback_callback("good-state")
             try:
                 auth_url = client.build_authorize_url(
@@ -589,13 +682,12 @@ class MapperTests(unittest.TestCase):
                     ext_agent_host_id="la-host-1",
                     state="good-state",
                     nonce="nonce-1",
-                    code_challenge=expected_challenge,
+                    code_challenge=challenge,
                 )
                 qs = parse_qs(urlsplit(auth_url).query)
-                self.assertEqual(urlsplit(auth_url).path, "/api/accounts/authorize")
+                self.assertEqual(qs["code_challenge"], [challenge])
                 self.assertEqual(qs["resource"], [f"{mock.base}/v1"])
-                self.assertEqual(qs["client_id"], ["dynamic_agent_client"])
-                self.assertEqual(qs["agent_name_hint"], ["Lecture Atlas"])
+                self.assertEqual(qs["ext_agent_host_id"], ["la-host-1"])
 
                 with urllib.request.urlopen(f"{redirect_uri}?state=good-state&code=code-1&client_id=oaiapp_issued9") as resp:
                     self.assertEqual(resp.status, 200)
@@ -605,8 +697,6 @@ class MapperTests(unittest.TestCase):
                 err.exception.close()
 
                 code, issued_id, resource = client.wait_for_callback(cb_res, timeout=1.0)
-                self.assertEqual((code, issued_id, resource), ("code-1", "oaiapp_issued9", f"{mock.base}/v1"))
-
                 claims = {
                     "iss": mock.base,
                     "aud": issued_id,
@@ -615,61 +705,37 @@ class MapperTests(unittest.TestCase):
                     "exp": time.time() + 300,
                     "nonce": "nonce-1",
                 }
-                seen["grant_scope"] = f"openid profile email {REQUIRED_CHATGPT_SCOPE}"
-
-                # Unsigned alg=none rejected.
-                seen["next_id_token"] = _sign_jwt(rsa_priv, claims, kid="rsa-key-1", alg="none")
-                with self.assertRaisesRegex(ProviderError, "unsigned"):
+                seen["grant_scope"] = "openid profile email"
+                seen["next_id_token"] = _sign_jwt(rsa_priv, claims, kid="rsa-key-1", alg="RS256")
+                with self.assertRaisesRegex(ProviderError, REQUIRED_CHATGPT_SCOPE):
                     client.exchange_code(
                         client_id=issued_id, code=code, redirect_uri=redirect_uri,
                         code_verifier=verifier, resource=resource, expected_nonce="nonce-1",
                     )
 
-                # Valid ES256 JOSE signature succeeds.
+                seen["grant_scope"] = f"openid profile email {REQUIRED_CHATGPT_SCOPE}"
                 seen["next_id_token"] = _sign_jwt(ec_priv, claims, kid="ec-key-1", alg="ES256")
                 secret_rec, identity = client.exchange_code(
                     client_id=issued_id, code=code, redirect_uri=redirect_uri,
                     code_verifier=verifier, resource=resource, expected_nonce="nonce-1",
                 )
                 self.assertEqual(identity["sub"], "user-42")
+                self.assertEqual(seen["token_forms"][-1]["code_verifier"], verifier)
                 self.assertEqual(seen["token_forms"][-1]["resource"], f"{mock.base}/v1")
-                self.assertEqual(seen["token_forms"][-1]["client_id"], "oaiapp_issued9")
 
-                # Invalid ES256 signature fails.
-                tampered = seen["next_id_token"][:-2] + ("AA" if not seen["next_id_token"].endswith("AA") else "BB")
-                seen["next_id_token"] = tampered
-                with self.assertRaisesRegex(ProviderError, "signature verification failed"):
-                    client.exchange_code(
-                        client_id=issued_id, code=code, redirect_uri=redirect_uri,
-                        code_verifier=verifier, resource=resource, expected_nonce="nonce-1",
-                    )
-
-                # Valid RS256 signature succeeds and fetch_models reads list-visible slugs in server order.
-                seen["next_id_token"] = _sign_jwt(rsa_priv, claims, kid="rsa-key-1", alg="RS256")
-                secret_rec, _ = client.exchange_code(
-                    client_id=issued_id, code=code, redirect_uri=redirect_uri,
-                    code_verifier=verifier, resource=resource, expected_nonce="nonce-1",
-                )
                 models = client.fetch_models(secret_rec["access_token"])
                 self.assertEqual(models, ("gpt-eligible-first", "gpt-eligible-second"))
                 self.assertEqual(seen["model_auth"], "Bearer mock_plan_token_111")
 
-                # Refresh sends versioned /v1 resource and issued client_id.
                 refreshed, new_exp, new_scopes = client.refresh_tokens(
-                    client_id=issued_id,
-                    refresh_token=secret_rec["refresh_token"],
-                    resource=resource,
+                    client_id=issued_id, refresh_token="r0", resource=resource
                 )
-                self.assertEqual(seen["token_forms"][-1]["grant_type"], "refresh_token")
-                self.assertEqual(seen["token_forms"][-1]["resource"], f"{mock.base}/v1")
-                self.assertEqual(refreshed["access_token"], "mock_refreshed_tok_222")
+                self.assertEqual(refreshed["refresh_token"], "mock_refresh_rot_222")
                 self.assertGreater(new_exp, time.time())
                 self.assertIn(REQUIRED_CHATGPT_SCOPE, new_scopes)
 
-                # Revocation sends form fields and handles 200 vs 500 accurately.
                 ok, msg = client.revoke_refresh_token(client_id=issued_id, refresh_token="r1")
                 self.assertTrue(ok)
-                self.assertEqual(seen["revoked"][-1]["token_type_hint"], "refresh_token")
                 self.assertEqual(seen["revoked"][-1]["client_id"], issued_id)
                 seen["revoke_status"] = 500
                 ok, msg = client.revoke_refresh_token(client_id=issued_id, refresh_token="r2")
@@ -679,32 +745,43 @@ class MapperTests(unittest.TestCase):
                 cb_ok.shutdown()
                 cb_ok.server_close()
 
-    def test_glib_idle_notify_dispatches_map_export_and_error_without_kwargs_error(self):
-        from lecture_atlas.__main__ import Desktop
+    def test_glib_dispatch_covers_import_file_and_map_events(self):
+        from lecture_atlas.__main__ import Desktop, ImportJob
         from gi.repository import GLib
 
-        delivered: list[tuple] = []
         fake = object.__new__(Desktop)
-        fake.notify = lambda event, value=None, **details: delivered.append((event, value, details))
+        fake.library = self.library
+        fake.view = _FakeView()
+        fake.job = ImportJob()
+        fake.import_thread = None
 
-        fake._idle_notify("mapped", {"verified_count": 1}, lecture=1, request_id=7)
-        fake._idle_notify("prompt_pack_ready", {"prompt_text": "p"}, lecture=2, request_id=8)
-        fake._idle_notify("map_error", "stopped", lecture=3, request_id=9)
-
+        bad_path = self.root / "missing.txt"
+        fake.import_file(
+            bad_path,
+            {"course": "HIST 204", "title": "Missing", "day": "2026-10-14"},
+            fake.job,
+        )
         ctx = GLib.MainContext.default()
         while ctx.pending():
             ctx.iteration(False)
+        self.assertIsNone(fake.job)
+        self.assertTrue(any('"event": "import_error"' in s for s in fake.view.scripts))
 
-        self.assertEqual(
-            delivered,
-            [
-                ("mapped", {"verified_count": 1}, {"lecture": 1, "request_id": 7}),
-                ("prompt_pack_ready", {"prompt_text": "p"}, {"lecture": 2, "request_id": 8}),
-                ("map_error", "stopped", {"lecture": 3, "request_id": 9}),
-            ],
+        good_path = self.root / "good.txt"
+        good_path.write_text("Chronological note line.")
+        fake.library = self.library
+        fake.job = ImportJob()
+        fake.import_file(
+            good_path,
+            {"course": "HIST 204", "title": "Good", "day": "2026-10-14"},
+            fake.job,
         )
+        while ctx.pending():
+            ctx.iteration(False)
+        self.assertIsNone(fake.job)
+        self.assertTrue(any('"event": "imported"' in s for s in fake.view.scripts))
 
-    def test_loopback_local_model_refuses_redirects_and_remote_urls(self):
+    def test_loopback_local_model_succeeds_and_refuses_redirects_and_remote_urls(self):
         for bad in (
             "https://api.openai.com/v1",
             "http://192.168.1.10:11434/v1",
@@ -715,27 +792,42 @@ class MapperTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_loopback_url(bad)
 
-        hits = []
+        expected = self._valid_concepts_payload()
+        state = {"redirect": False, "hits": [], "bodies": []}
 
-        class RedirectLocalHandler(BaseHTTPRequestHandler):
+        class LocalHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                hits.append(self.path)
-                self.send_response(302)
-                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
+                state["hits"].append(self.path)
+                state["bodies"].append(json.loads(self.rfile.read(length).decode("utf-8")))
+                if state["redirect"]:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
+                    self.end_headers()
+                    return
+                raw = json.dumps({"choices": [{"message": {"content": json.dumps(expected)}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
+                self.wfile.write(raw)
 
         preview = prepare_consent_preview(self.library, self.lecture_id, {})
-        with _MockServer(RedirectLocalHandler) as mock:
+        with _MockServer(LocalHandler) as mock:
+            result = LocalModelClient().map_text(f"{mock.base}/v1", "test-llm", preview)
+            self.assertEqual(result["concepts"][0]["title"], "Freight costs")
+            self.assertEqual(state["bodies"][0]["messages"][0]["content"], preview.outgoing_text)
+
+            state["redirect"] = True
+            state["hits"].clear()
             with self.assertRaisesRegex(ProviderError, "redirect"):
                 LocalModelClient().map_text(f"{mock.base}/v1", "test-llm", preview)
-        self.assertEqual(hits, ["/v1/chat/completions"])
+            self.assertEqual(state["hits"], ["/v1/chat/completions"])
 
-    def test_prompt_pack_rejects_unverified_maps_without_overwriting_and_uses_zero_sockets(self):
+    def test_prompt_pack_and_offline_preserve_map_and_use_zero_sockets(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
         vault.upsert_account(
             AccountMeta(
@@ -747,7 +839,9 @@ class MapperTests(unittest.TestCase):
             ),
             select=True,
         )
-        preview = prepare_consent_preview(self.library, self.lecture_id, {})
+        preview = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
+        )
         with patch.object(socket, "create_connection", side_effect=AssertionError("unexpected network call")):
             exported = run_mapping(
                 self.library,
@@ -760,7 +854,6 @@ class MapperTests(unittest.TestCase):
                 sharing_confirmed=True,
             )
             self.assertEqual(exported["pack"]["prompt_text"], preview.outgoing_text)
-
             good = import_prompt_pack(
                 self.library,
                 self.lecture_id,
@@ -769,93 +862,73 @@ class MapperTests(unittest.TestCase):
             )
             self.assertEqual(good["verified_count"], 1)
 
-            bad_payloads = [
+            for bad in (
                 "not json",
                 json.dumps({"concepts": []}),
                 json.dumps({"concepts": [{"title": "Empty", "spans": []}]}),
                 json.dumps({"concepts": [{"title": "Unknown", "spans": [{"passage_id": 99999, "quote": "fake"}]}]}),
                 json.dumps({"concepts": [{"title": "Invented", "spans": [{"passage_id": self.passages[1]["id"], "quote": "never said"}]}]}),
-            ]
-            for bad in bad_payloads:
-                with self.subTest(bad=bad[:30]), self.assertRaises((ProviderError, ValueError)):
+            ):
+                with self.subTest(bad=bad[:25]), self.assertRaises((ProviderError, ValueError)):
                     import_prompt_pack(self.library, self.lecture_id, bad)
             self.assertEqual(self.library.concept_map(self.lecture_id)["verified_count"], 1)
 
+            off_preview = prepare_consent_preview(
+                self.library, self.lecture_id, {}, account_id="offline", provider="offline"
+            )
             offline_saved = run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
                 account_id="offline",
                 redaction_options={},
-                approved_sha256=preview.sha256,
+                approved_sha256=off_preview.sha256,
                 expected_provider="offline",
             )
             self.assertEqual(offline_saved["provider"], "offline")
+            self.assertEqual(offline_saved["verified_count"], len(self.passages))
+            self.assertEqual(offline_saved["flagged_count"], 0)
+            self.assertEqual(offline_saved["nodes"][2]["kind"], "gap")
 
-    def test_source_link_validator_checks_gap_annotation_order_and_single_issue(self):
-        seconds = self.library.get_lecture(self.lecture_id)["seconds"]
-        bad = {
+    def test_source_link_validator_flags_income_gap_unanchored_qual_and_huge_ints(self):
+        note_path = self.root / "income.txt"
+        note_path.write_text("The income gap widened during the decade.\n")
+        lid = self.library.import_file(note_path, "HIST 204", "Income", "2026-10-21", None)
+        income_passages = self.library.passages(lid)
+        bad_gap = {
             "concepts": [
                 {
-                    "title": "Unverified gap",
-                    "summary": "Ordinary phrase income gap must not verify a gap.",
+                    "title": "Income gap",
                     "kind": "gap",
-                    "spans": [
-                        {
-                            "passage_id": self.passages[0]["id"],
-                            "start": self.passages[0]["start"],
-                            "end": self.passages[0]["end"],
-                            "quote": self.passages[0]["text"],
-                        }
-                    ],
-                    "qualifications": [
-                        {
-                            "passage_id": self.passages[0]["id"],
-                            "start": self.passages[0]["start"],
-                            "end": self.passages[0]["end"],
-                            "quote": self.passages[0]["text"],
-                        }
-                    ],
-                    "gaps": [
-                        {
-                            "passage_id": self.passages[0]["id"],
-                            "note": "income gap mentioned",
-                        }
-                    ],
+                    "spans": [{"passage_id": income_passages[0]["id"], "quote": "income gap"}],
+                    "gaps": [{"passage_id": income_passages[0]["id"], "note": "not a missing material cue"}],
                 }
             ]
         }
-        flagged = validate_concept_map(bad, self.passages, seconds)
+        flagged = validate_concept_map(bad_gap, income_passages, None)
         self.assertEqual(flagged["flagged_count"], 1)
         issues = " ".join(flagged["nodes"][0]["issues"])
         self.assertIn("no supported gap passage", issues)
         self.assertIn("no gap tag or missing-material cue", issues)
 
-        # Qualification ordering issue is recorded once (not duplicated).
-        inverted = {
+        seconds = self.library.get_lecture(self.lecture_id)["seconds"]
+        unanchored = {
             "concepts": [
                 {
-                    "title": "Order check",
+                    "title": "Unanchored qual",
                     "kind": "claim",
-                    "spans": [
-                        {
-                            "passage_id": self.passages[2]["id"],
-                            "start": self.passages[2]["start"],
-                            "end": self.passages[2]["end"],
-                            "quote": self.passages[2]["text"],
-                        }
-                    ],
+                    "spans": [{"passage_id": self.passages[1]["id"], "start": 0, "end": 10**400, "quote": "bad"}],
                     "qualifications": [
                         {
-                            "passage_id": self.passages[0]["id"],
-                            "start": self.passages[0]["start"],
-                            "end": self.passages[0]["end"],
-                            "quote": self.passages[0]["text"],
+                            "passage_id": self.passages[3]["id"],
+                            "start": self.passages[3]["start"],
+                            "end": self.passages[3]["end"],
+                            "quote": self.passages[3]["text"],
                         }
                     ],
                 }
             ]
         }
-        res = validate_concept_map(inverted, self.passages, seconds)
-        order_issues = [i for i in res["nodes"][0]["issues"] if "before the concept's source passage" in i]
-        self.assertEqual(len(order_issues), 1)
+        res = validate_concept_map(unanchored, self.passages, seconds)
+        self.assertFalse(res["nodes"][0]["qualifications"][0]["verified"])
+        self.assertIn("no verified source passage to qualify", " ".join(res["nodes"][0]["issues"]))

@@ -28,7 +28,12 @@ def _norm_exact(text: str) -> str:
 
 
 def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _passage_supports_gap(passage: dict) -> bool:
@@ -186,7 +191,6 @@ def validate_concept_map(
                 spans.append(cleaned)
                 node_issues.extend(issues)
 
-        # Anchor qualification ordering only against verified source spans.
         verified_spans = [s for s in spans if s["verified"]]
         earliest_order = min((s["order"] for s in verified_spans), default=None)
         earliest_start = min(
@@ -207,22 +211,28 @@ def validate_concept_map(
             )
             if "relation" not in cleaned:
                 cleaned["relation"] = "qualification"
-            if cleaned["verified"] and earliest_order is not None:
-                q_order = cleaned.get("order")
-                q_start = cleaned.get("start")
-                order_msg = None
-                if q_order is not None and q_order < earliest_order:
-                    order_msg = f"Qualification cites passage {cleaned['passage_id']} before the concept's source passage."
-                elif (
-                    earliest_start is not None
-                    and _is_finite_number(q_start)
-                    and q_start < earliest_start
-                ):
-                    order_msg = f"Qualification timestamp {q_start:.3f}s precedes the concept's source time."
-                if order_msg:
+            if cleaned["verified"]:
+                if earliest_order is None:
+                    order_msg = "Qualification has no verified source passage to qualify."
                     cleaned["verified"] = False
                     cleaned["issues"].append(order_msg)
                     issues = [*issues, order_msg]
+                else:
+                    q_order = cleaned.get("order")
+                    q_start = cleaned.get("start")
+                    order_msg = None
+                    if q_order is not None and q_order < earliest_order:
+                        order_msg = f"Qualification cites passage {cleaned['passage_id']} before the concept's source passage."
+                    elif (
+                        earliest_start is not None
+                        and _is_finite_number(q_start)
+                        and q_start < earliest_start
+                    ):
+                        order_msg = f"Qualification timestamp {q_start:.3f}s precedes the concept's source time."
+                    if order_msg:
+                        cleaned["verified"] = False
+                        cleaned["issues"].append(order_msg)
+                        issues = [*issues, order_msg]
             quals.append(cleaned)
             node_issues.extend(issues)
 
@@ -323,12 +333,25 @@ def prepare_consent_preview(
     library,
     lecture_id: int,
     redaction_options: dict | None = None,
+    *,
+    account_id: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    model: str = "",
 ) -> RedactedPreview:
     lecture = library.get_lecture(lecture_id)
     if not lecture:
         raise ValueError("Lecture not found.")
     passages = library.passages(lecture_id)
-    return build_preview(lecture, passages, RedactionOptions.from_dict(redaction_options))
+    return build_preview(
+        lecture,
+        passages,
+        RedactionOptions.from_dict(redaction_options),
+        account_id=account_id,
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+    )
 
 
 def _ensure_chatgpt_token(
@@ -357,10 +380,6 @@ def _ensure_chatgpt_token(
                 refresh_token=refresh_token,
                 resource=resource,
             )
-            if REQUIRED_CHATGPT_SCOPE not in new_scopes:
-                raise ProviderError(
-                    f"Refreshed credential did not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stopped."
-                )
             updated_secret["id_token"] = secret.get("id_token", "")
             vault.update_secret(
                 account.id,
@@ -368,6 +387,10 @@ def _ensure_chatgpt_token(
                 expires_at=new_expiry,
                 scopes=new_scopes,
             )
+            if REQUIRED_CHATGPT_SCOPE not in new_scopes:
+                raise ProviderError(
+                    f"Refreshed credential did not grant '{REQUIRED_CHATGPT_SCOPE}'. Reconnect your account."
+                )
             secret = updated_secret
 
         return str(secret["access_token"])
@@ -392,8 +415,24 @@ def run_mapping(
     if not lecture:
         raise ValueError("Lecture not found.")
     passages = library.passages(lecture_id)
-    preview = build_preview(lecture, passages, RedactionOptions.from_dict(redaction_options))
-    verify_consent_digest(lecture_id, preview.outgoing_text, approved_sha256)
+    preview = build_preview(
+        lecture,
+        passages,
+        RedactionOptions.from_dict(redaction_options),
+        account_id=account_id or "",
+        provider=expected_provider,
+        endpoint=expected_endpoint,
+        model=expected_model,
+    )
+    verify_consent_digest(
+        lecture_id,
+        preview.outgoing_text,
+        approved_sha256,
+        account_id=account_id or "",
+        provider=expected_provider,
+        endpoint=expected_endpoint,
+        model=expected_model,
+    )
 
     if not account_id:
         raise ValueError("Select an AI account, local model, Prompt Pack, or Offline grouping first.")

@@ -207,6 +207,8 @@ def verify_id_token(
         signature = _b64url_decode(sig_b64)
     except Exception as exc:
         raise ProviderError("OAuth id_token could not be decoded.") from exc
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise ProviderError("OAuth id_token header and claims must be JSON objects.")
 
     alg = header.get("alg")
     if alg not in ("RS256", "ES256"):
@@ -473,7 +475,8 @@ class ChatGPTPlanClient:
                 f"'{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stays disabled."
             )
 
-        expires_in = float(tokens.get("expires_in", 3600))
+        raw_expires = tokens.get("expires_in", 3600)
+        expires_in = float(raw_expires) if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool) else 3600.0
         secret_record = {
             "access_token": access_token,
             "refresh_token": str(tokens.get("refresh_token", "")),
@@ -520,10 +523,12 @@ class ChatGPTPlanClient:
             raise ProviderError("Token refresh did not return an access_token.")
         raw_scope = str(tokens.get("scope", ""))
         scopes = tuple(s for s in raw_scope.split() if s)
-        expires_in = float(tokens.get("expires_in", 3600))
+        raw_expires = tokens.get("expires_in", 3600)
+        expires_in = float(raw_expires) if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool) else 3600.0
+        new_refresh = tokens.get("refresh_token")
         updated = {
             "access_token": access_token,
-            "refresh_token": str(tokens.get("refresh_token", refresh_token)),
+            "refresh_token": str(new_refresh) if isinstance(new_refresh, str) and new_refresh else "",
             "client_id": client_id,
             "resource": resource,
             "token_type": str(tokens.get("token_type", "Bearer")),

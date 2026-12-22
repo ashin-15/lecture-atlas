@@ -77,6 +77,7 @@ class Desktop:
         self.login_busy = False
         self.disconnect_busy = False
         self.selection_epoch = 0
+        self._disconnect_epochs: dict[str, int] = {}
         self.approved_packs: dict[int, dict] = {}
         self.window = Gtk.Window(title="Lecture Atlas")
         self.window.set_default_size(1280, 840)
@@ -202,6 +203,10 @@ class Desktop:
                 message.get("lecture"),
                 message.get("options"),
                 message.get("request_id"),
+                account_id=str(message.get("account_id", "")),
+                provider=str(message.get("provider", "")),
+                endpoint=str(message.get("endpoint", "")),
+                model=str(message.get("model", "")),
             )
         elif action == "run_map":
             if self.map_busy:
@@ -226,18 +231,31 @@ class Desktop:
             self.map_busy = True
             Thread(target=self._handle_import_prompt_pack, args=(message,), daemon=True).start()
         elif action == "copy_pack":
-            self._handle_copy_pack(message.get("lecture"))
+            self._handle_copy_pack(message.get("lecture"), message.get("pack_id", ""))
         elif action == "clear_pack":
             try:
                 lid = int(message.get("lecture"))
             except (TypeError, ValueError):
                 return
-            self.approved_packs.pop(lid, None)
+            pack_id = str(message.get("pack_id", ""))
+            existing = self.approved_packs.get(lid)
+            if existing and (not pack_id or existing.get("pack_id") == pack_id):
+                self.approved_packs.pop(lid, None)
 
     def _idle_notify(self, event, value=None, **details):
         # PyGObject GLib.idle_add accepts positional args and priority only, not arbitrary kwargs.
         def _deliver():
             self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def _idle_finish_import(self, job, event, value):
+        def _deliver():
+            if job is self.job:
+                self.job = None
+                self.import_thread = None
+            self.notify(event, value)
             return False
 
         GLib.idle_add(_deliver)
@@ -347,6 +365,7 @@ class Desktop:
             )
             if not webbrowser.open(auth_url):
                 raise ProviderError("Could not open your browser for Sign in with ChatGPT.")
+            start_disconnect_epoch = self._disconnect_epochs.get(existing_id, 0) if existing_id else 0
             code, issued_client_id, resource = client.wait_for_callback(
                 callback_result,
                 expected_client_id=existing_client_id,
@@ -360,40 +379,52 @@ class Desktop:
                 resource=resource,
                 expected_nonce=nonce,
             )
-            if existing:
-                expected_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
-                if existing.id != expected_id:
-                    raise ProviderError(
-                        "Signed-in account identity or client registration does not match the saved account."
-                    )
-            models = client.fetch_models(secret_record["access_token"])
-            chosen_model = (
-                existing.model
-                if existing and existing.model in models
-                else models[0]
-            )
             account_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
-            label_id = identity["email"] or identity["name"] or identity["sub"][:12]
-            tag = _distinct_client_tag(issued_client_id)
-            should_select = self.selection_epoch == start_epoch
-            self.vault.upsert_account(
-                AccountMeta(
-                    id=account_id,
-                    provider="chatgpt_plan",
-                    label=f"{info['name']} ({label_id} · {tag})",
-                    status="connected",
-                    billing_note=info["billing_note"],
-                    usage_note=identity["plan"],
-                    identity=label_id,
-                    client_id=issued_client_id,
-                    scopes=identity["scopes"],
-                    available_models=models,
-                    model=chosen_model,
-                    expires_at=identity["expires_at"],
-                ),
-                secret_payload=secret_record,
-                select=should_select,
-            )
+            if existing and existing.id != account_id:
+                raise ProviderError(
+                    "Signed-in account identity or client registration does not match the saved account."
+                )
+            models = client.fetch_models(secret_record["access_token"])
+            with self.vault.session_lock(account_id):
+                if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
+                    self._idle_notify(
+                        "account_notice",
+                        "Reconnect was discarded because the account was disconnected.",
+                    )
+                    return
+                current = self.vault.get_account(account_id)
+                if existing_id and not current:
+                    self._idle_notify(
+                        "account_notice",
+                        "Reconnect was discarded because the account was disconnected.",
+                    )
+                    return
+                chosen_model = (
+                    current.model
+                    if current and current.model in models
+                    else models[0]
+                )
+                label_id = identity["email"] or identity["name"] or identity["sub"][:12]
+                tag = _distinct_client_tag(issued_client_id)
+                should_select = self.selection_epoch == start_epoch
+                self.vault.upsert_account(
+                    AccountMeta(
+                        id=account_id,
+                        provider="chatgpt_plan",
+                        label=f"{info['name']} ({label_id} · {tag})",
+                        status="connected",
+                        billing_note=info["billing_note"],
+                        usage_note=identity["plan"],
+                        identity=label_id,
+                        client_id=issued_client_id,
+                        scopes=identity["scopes"],
+                        available_models=models,
+                        model=chosen_model,
+                        expires_at=identity["expires_at"],
+                    ),
+                    secret_payload=secret_record,
+                    select=should_select,
+                )
             self._idle_notify("accounts", self.accounts_payload())
             self._idle_notify(
                 "account_notice",
@@ -405,6 +436,7 @@ class Desktop:
             self._idle_notify("account_error", scrub_secrets(str(error)))
         finally:
             self.login_busy = False
+            self._idle_notify("login_done")
             if server is not None:
                 server.shutdown()
                 server.server_close()
@@ -428,6 +460,7 @@ class Desktop:
                     except (ProviderError, ValueError, OSError):
                         notice_text = "Removed locally only; remote revocation could not be reached."
                 self.selection_epoch += 1
+                self._disconnect_epochs[account_id] = self._disconnect_epochs.get(account_id, 0) + 1
                 self.vault.disconnect(account_id)
             self._idle_notify("accounts", self.accounts_payload())
             self._idle_notify("account_notice", notice_text)
@@ -436,9 +469,27 @@ class Desktop:
         finally:
             self.disconnect_busy = False
 
-    def _handle_preview_consent(self, lecture_id, options, request_id):
+    def _handle_preview_consent(
+        self,
+        lecture_id,
+        options,
+        request_id,
+        *,
+        account_id: str = "",
+        provider: str = "",
+        endpoint: str = "",
+        model: str = "",
+    ):
         try:
-            preview = prepare_consent_preview(self.library, int(lecture_id), options)
+            preview = prepare_consent_preview(
+                self.library,
+                int(lecture_id),
+                options,
+                account_id=account_id,
+                provider=provider,
+                endpoint=endpoint,
+                model=model,
+            )
             payload = preview.to_dict()
             payload["request_id"] = request_id
             self.notify("consent_preview", payload)
@@ -463,10 +514,12 @@ class Desktop:
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
             )
             if isinstance(result, dict) and result.get("kind") == "prompt_pack":
-                self.approved_packs[lecture_id] = result["pack"]
+                pack = dict(result["pack"])
+                pack["pack_id"] = secrets.token_hex(8)
+                self.approved_packs[lecture_id] = pack
                 self._idle_notify(
                     "prompt_pack_ready",
-                    result["pack"],
+                    pack,
                     lecture=lecture_id,
                     request_id=req_id,
                 )
@@ -488,36 +541,38 @@ class Desktop:
         finally:
             self.map_busy = False
 
-    def _handle_copy_pack(self, lecture_id):
+    def _handle_copy_pack(self, lecture_id, pack_id: str):
         try:
             lid = int(lecture_id)
         except (TypeError, ValueError):
             self.notify("pack_error", "Open an approved Prompt Pack for this lecture before copying.")
             return
         pack = self.approved_packs.get(lid)
-        if not pack or not pack.get("prompt_text"):
+        if not pack or not pack.get("prompt_text") or (pack_id and pack.get("pack_id") != pack_id):
             self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.")
             return
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(str(pack["prompt_text"]), -1)
         clipboard.store()
-        self.notify("copied", lecture=lid)
+        self.notify("copied", lecture=lid, pack_id=pack.get("pack_id", ""))
 
     def _handle_import_prompt_pack(self, message: dict):
         lecture_id = None
         req_id = message.get("request_id")
         try:
             lecture_id = int(message["lecture"])
+            pack_id = str(message.get("pack_id", ""))
             pack = self.approved_packs.get(lecture_id)
-            server_sha = str(pack["consent_sha256"]) if pack else ""
+            server_sha = str(pack["consent_sha256"]) if (pack and (not pack_id or pack.get("pack_id") == pack_id)) else ""
             result = import_prompt_pack(
                 self.library,
                 lecture_id,
                 str(message.get("raw_json", "")),
                 server_consent_sha256=server_sha,
             )
-            self.approved_packs.pop(lecture_id, None)
-            self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id)
+            if pack and (not pack_id or pack.get("pack_id") == pack_id):
+                self.approved_packs.pop(lecture_id, None)
+            self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id, source="pack_import")
         except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
             self._idle_notify(
                 "pack_error",
@@ -539,26 +594,17 @@ class Desktop:
                 run=job.run,
             )
         except ValueError as error:
-            self._idle_notify("_finish_import", None, job=job, event="import_error", msg=str(error))
+            self._idle_finish_import(job, "import_error", str(error))
         except (OSError, sqlite3.Error, wave.Error, EOFError):
-            self._idle_notify(
-                "_finish_import",
-                None,
-                job=job,
-                event="import_error",
-                msg="Cannot import this file. Check its format, FFmpeg and available disk space.",
+            self._idle_finish_import(
+                job,
+                "import_error",
+                "Cannot import this file. Check its format, FFmpeg and available disk space.",
             )
         else:
-            self._idle_notify("_finish_import", None, job=job, event="imported", msg=lecture)
+            self._idle_finish_import(job, "imported", lecture)
 
     def notify(self, event, value=None, **details):
-        if event == "_finish_import":
-            job = details.pop("job", None)
-            if job is self.job:
-                self.job = None
-                self.import_thread = None
-            event = details.pop("event")
-            value = details.pop("msg")
         payload = json.dumps(dict(event=event, value=value, **details))
         self.view.evaluate_javascript(f"window.receive({payload})", -1)
 
