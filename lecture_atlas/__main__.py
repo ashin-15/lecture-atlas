@@ -1,3 +1,4 @@
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -10,6 +11,7 @@ from threading import Lock, Thread
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
@@ -24,6 +26,7 @@ from .providers import (
     ProviderError,
     _start_loopback_callback,
     make_pkce_pair,
+    provider_info,
     validate_loopback_url,
 )
 from .server import serve
@@ -58,6 +61,10 @@ class ImportJob:
                 self.process.kill()
 
 
+def _distinct_client_tag(client_id: str) -> str:
+    return hashlib.sha256(client_id.encode("utf-8")).hexdigest()[:6]
+
+
 class Desktop:
     def __init__(self, library, url, vault=None):
         self.library = library
@@ -68,6 +75,7 @@ class Desktop:
         self.import_thread = None
         self.map_busy = False
         self.login_busy = False
+        self.disconnect_busy = False
         self.selection_epoch = 0
         self.approved_packs: dict[int, dict] = {}
         self.window = Gtk.Window(title="Lecture Atlas")
@@ -123,7 +131,12 @@ class Desktop:
         try:
             state = self.vault.public_state()
         except (ValueError, OSError) as error:
-            state = {"vault_backend": self.vault.backend_name, "selected_id": None, "accounts": [], "error": scrub_secrets(str(error))}
+            state = {
+                "vault_backend": self.vault.backend_name,
+                "selected_id": None,
+                "accounts": [],
+                "error": scrub_secrets(str(error)),
+            }
         state["catalog"] = list(PROVIDER_CATALOG)
         return state
 
@@ -171,12 +184,17 @@ class Desktop:
             existing_id = message.get("account_id")
             Thread(target=self._handle_connect_chatgpt, args=(epoch, existing_id), daemon=True).start()
         elif action == "disconnect_account":
-            self._handle_disconnect_account(message.get("id", ""))
+            if self.disconnect_busy:
+                self.notify("account_error", "Another account disconnect is already in progress.")
+                return
+            self.disconnect_busy = True
+            Thread(
+                target=self._handle_disconnect_account,
+                args=(str(message.get("id", "")),),
+                daemon=True,
+            ).start()
         elif action == "open_usage":
-            usage_url = next(
-                (p.get("usage_url") for p in PROVIDER_CATALOG if p["id"] == "chatgpt_plan"),
-                "",
-            )
+            usage_url = provider_info("chatgpt_plan").get("usage_url", "")
             if usage_url and not webbrowser.open(usage_url):
                 self.notify("account_error", f"Could not open browser. Visit {usage_url} to view ChatGPT usage.")
         elif action == "preview_consent":
@@ -187,15 +205,26 @@ class Desktop:
             )
         elif action == "run_map":
             if self.map_busy:
-                self.notify("consent_error", "A mapping request is already running.")
+                self.notify(
+                    "map_error",
+                    "A mapping or import operation is already running.",
+                    lecture=message.get("lecture"),
+                    request_id=message.get("request_id"),
+                )
                 return
             self.map_busy = True
             Thread(target=self._handle_run_map, args=(message,), daemon=True).start()
         elif action == "import_prompt_pack":
-            self._handle_import_prompt_pack(
-                message.get("lecture"),
-                message.get("raw_json", ""),
-            )
+            if self.map_busy:
+                self.notify(
+                    "pack_error",
+                    "A mapping or import operation is already running.",
+                    lecture=message.get("lecture"),
+                    request_id=message.get("request_id"),
+                )
+                return
+            self.map_busy = True
+            Thread(target=self._handle_import_prompt_pack, args=(message,), daemon=True).start()
         elif action == "copy_pack":
             self._handle_copy_pack(message.get("lecture"))
         elif action == "clear_pack":
@@ -205,19 +234,28 @@ class Desktop:
                 return
             self.approved_packs.pop(lid, None)
 
+    def _idle_notify(self, event, value=None, **details):
+        # PyGObject GLib.idle_add accepts positional args and priority only, not arbitrary kwargs.
+        def _deliver():
+            self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
     def _handle_select_account(self, account_id):
         try:
             self.selection_epoch += 1
             if account_id in (None, "", "offline"):
                 if account_id == "offline":
+                    info = provider_info("offline")
                     self.vault.upsert_account(
                         AccountMeta(
                             id="offline",
                             provider="offline",
-                            label="Offline deterministic grouping",
+                            label=info["name"],
                             status="connected",
-                            billing_note="$0 · 100% offline · zero network calls",
-                            usage_note="Rule-based grouping only",
+                            billing_note=info["billing_note"],
+                            usage_note=info["auth_kind"],
                         ),
                         select=True,
                     )
@@ -240,14 +278,15 @@ class Desktop:
         try:
             safe_url = validate_loopback_url(endpoint)
             model_name = model.strip() or "local-model"
+            info = provider_info("local_model")
             self.selection_epoch += 1
             self.vault.upsert_account(
                 AccountMeta(
                     id="local_model",
                     provider="local_model",
-                    label=f"Local model ({model_name})",
+                    label=f"{info['name']} ({model_name})",
                     status="connected",
-                    billing_note="$0 · stays on device unless forwarded",
+                    billing_note=info["billing_note"],
                     usage_note=safe_url,
                     endpoint=safe_url,
                     model=model_name,
@@ -260,15 +299,16 @@ class Desktop:
 
     def _handle_connect_prompt_pack(self):
         try:
+            info = provider_info("prompt_pack")
             self.selection_epoch += 1
             self.vault.upsert_account(
                 AccountMeta(
                     id="prompt_pack",
                     provider="prompt_pack",
-                    label="Claude Prompt Pack (manual)",
+                    label=info["name"],
                     status="connected",
-                    billing_note="$0 extra · zero stored tokens",
-                    usage_note="Copy approved prompt and import JSON reply",
+                    billing_note=info["billing_note"],
+                    usage_note=info["auth_kind"],
                 ),
                 select=True,
             )
@@ -280,8 +320,15 @@ class Desktop:
         server = None
         try:
             client = ChatGPTPlanClient()
+            info = provider_info("chatgpt_plan")
             existing = self.vault.get_account(existing_id) if existing_id else None
-            existing_secret = self.vault.get_secret(existing_id) if existing and existing.credential_backend else None
+            if existing_id and not existing:
+                raise ValueError("The account you tried to reconnect no longer exists.")
+            existing_secret = (
+                self.vault.get_secret(existing_id)
+                if existing and existing.credential_backend
+                else None
+            )
             existing_client_id = existing.client_id if existing else None
             id_token_hint = (existing_secret or {}).get("id_token") or None
 
@@ -300,7 +347,11 @@ class Desktop:
             )
             if not webbrowser.open(auth_url):
                 raise ProviderError("Could not open your browser for Sign in with ChatGPT.")
-            code, issued_client_id, resource = client.wait_for_callback(callback_result, timeout=180.0)
+            code, issued_client_id, resource = client.wait_for_callback(
+                callback_result,
+                expected_client_id=existing_client_id,
+                timeout=180.0,
+            )
             secret_record, identity = client.exchange_code(
                 client_id=issued_client_id,
                 code=code,
@@ -309,38 +360,49 @@ class Desktop:
                 resource=resource,
                 expected_nonce=nonce,
             )
+            if existing:
+                expected_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
+                if existing.id != expected_id:
+                    raise ProviderError(
+                        "Signed-in account identity or client registration does not match the saved account."
+                    )
             models = client.fetch_models(secret_record["access_token"])
-            # Key registrations by verified identity AND issued client so workspaces never collide.
+            chosen_model = (
+                existing.model
+                if existing and existing.model in models
+                else models[0]
+            )
             account_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
             label_id = identity["email"] or identity["name"] or identity["sub"][:12]
-            short_client = issued_client_id[:8]
+            tag = _distinct_client_tag(issued_client_id)
             should_select = self.selection_epoch == start_epoch
             self.vault.upsert_account(
                 AccountMeta(
                     id=account_id,
                     provider="chatgpt_plan",
-                    label=f"ChatGPT plan ({label_id} · {short_client})",
+                    label=f"{info['name']} ({label_id} · {tag})",
                     status="connected",
-                    billing_note="Shares ChatGPT plan allowance; may draw enabled credits. Text only (store=false).",
-                    usage_note=f"{identity['plan']} · {models[0]}",
+                    billing_note=info["billing_note"],
+                    usage_note=identity["plan"],
                     identity=label_id,
                     client_id=issued_client_id,
                     scopes=identity["scopes"],
                     available_models=models,
-                    model=models[0],
+                    model=chosen_model,
                     expires_at=identity["expires_at"],
                 ),
                 secret_payload=secret_record,
                 select=should_select,
             )
-            GLib.idle_add(self.notify, "accounts", self.accounts_payload())
-            GLib.idle_add(
-                self.notify,
+            self._idle_notify("accounts", self.accounts_payload())
+            self._idle_notify(
                 "account_notice",
-                "ChatGPT plan connected." if should_select else "ChatGPT plan connected without replacing your current selection.",
+                "ChatGPT plan connected."
+                if should_select
+                else "ChatGPT plan connected without replacing your current selection.",
             )
         except (ProviderError, ValueError, OSError) as error:
-            GLib.idle_add(self.notify, "account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
         finally:
             self.login_busy = False
             if server is not None:
@@ -349,27 +411,30 @@ class Desktop:
 
     def _handle_disconnect_account(self, account_id: str):
         try:
-            acct = self.vault.get_account(account_id)
-            notice_text = "Account disconnected."
-            if acct and acct.provider == "chatgpt_plan" and acct.credential_backend:
-                try:
-                    secret = self.vault.get_secret(account_id) or {}
-                    refresh_token = str(secret.get("refresh_token", ""))
-                    client_id = str(secret.get("client_id") or acct.client_id)
-                    if refresh_token:
-                        _, detail = ChatGPTPlanClient().revoke_refresh_token(
-                            client_id=client_id,
-                            refresh_token=refresh_token,
-                        )
-                        notice_text = detail
-                except (ProviderError, ValueError, OSError):
-                    notice_text = "Removed locally only; remote revocation could not be reached."
-            self.selection_epoch += 1
-            self.vault.disconnect(account_id)
-            self.notify("accounts", self.accounts_payload())
-            self.notify("account_notice", notice_text)
+            with self.vault.session_lock(account_id):
+                acct = self.vault.get_account(account_id)
+                notice_text = "Account disconnected."
+                if acct and acct.provider == "chatgpt_plan" and acct.credential_backend:
+                    try:
+                        secret = self.vault.get_secret(account_id) or {}
+                        refresh_token = str(secret.get("refresh_token", ""))
+                        client_id = str(secret.get("client_id") or acct.client_id)
+                        if refresh_token:
+                            _, detail = ChatGPTPlanClient().revoke_refresh_token(
+                                client_id=client_id,
+                                refresh_token=refresh_token,
+                            )
+                            notice_text = detail
+                    except (ProviderError, ValueError, OSError):
+                        notice_text = "Removed locally only; remote revocation could not be reached."
+                self.selection_epoch += 1
+                self.vault.disconnect(account_id)
+            self._idle_notify("accounts", self.accounts_payload())
+            self._idle_notify("account_notice", notice_text)
         except (ValueError, OSError) as error:
-            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+        finally:
+            self.disconnect_busy = False
 
     def _handle_preview_consent(self, lecture_id, options, request_id):
         try:
@@ -377,7 +442,7 @@ class Desktop:
             payload = preview.to_dict()
             payload["request_id"] = request_id
             self.notify("consent_preview", payload)
-        except (ValueError, TypeError, sqlite3.Error) as error:
+        except (ValueError, TypeError, sqlite3.Error, OSError) as error:
             self.notify("consent_error", scrub_secrets(str(error)))
 
     def _handle_run_map(self, message: dict):
@@ -399,30 +464,27 @@ class Desktop:
             )
             if isinstance(result, dict) and result.get("kind") == "prompt_pack":
                 self.approved_packs[lecture_id] = result["pack"]
-                GLib.idle_add(
-                    self.notify,
+                self._idle_notify(
                     "prompt_pack_ready",
                     result["pack"],
                     lecture=lecture_id,
                     request_id=req_id,
                 )
             else:
-                GLib.idle_add(
-                    self.notify,
+                self._idle_notify(
                     "mapped",
                     result,
                     lecture=lecture_id,
                     request_id=req_id,
                 )
-        except (ProviderError, ValueError, TypeError, sqlite3.Error) as error:
-            GLib.idle_add(
-                self.notify,
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+            self._idle_notify(
                 "map_error",
                 scrub_secrets(str(error)),
                 lecture=lecture_id,
                 request_id=req_id,
             )
-            GLib.idle_add(self.notify, "accounts", self.accounts_payload())
+            self._idle_notify("accounts", self.accounts_payload())
         finally:
             self.map_busy = False
 
@@ -441,21 +503,30 @@ class Desktop:
         clipboard.store()
         self.notify("copied", lecture=lid)
 
-    def _handle_import_prompt_pack(self, lecture_id, raw_json: str):
+    def _handle_import_prompt_pack(self, message: dict):
+        lecture_id = None
+        req_id = message.get("request_id")
         try:
-            lid = int(lecture_id)
-            pack = self.approved_packs.get(lid)
-            expected_sha = str(pack["consent_sha256"]) if pack else ""
+            lecture_id = int(message["lecture"])
+            pack = self.approved_packs.get(lecture_id)
+            server_sha = str(pack["consent_sha256"]) if pack else ""
             result = import_prompt_pack(
                 self.library,
-                lid,
-                raw_json,
-                expected_sha256=expected_sha,
+                lecture_id,
+                str(message.get("raw_json", "")),
+                server_consent_sha256=server_sha,
             )
-            self.approved_packs.pop(lid, None)
-            self.notify("mapped", result, lecture=lid)
-        except (ProviderError, ValueError, TypeError, sqlite3.Error) as error:
-            self.notify("pack_error", scrub_secrets(str(error)))
+            self.approved_packs.pop(lecture_id, None)
+            self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id)
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+            self._idle_notify(
+                "pack_error",
+                scrub_secrets(str(error)),
+                lecture=lecture_id,
+                request_id=req_id,
+            )
+        finally:
+            self.map_busy = False
 
     def import_file(self, path, message, job):
         try:
@@ -468,24 +539,26 @@ class Desktop:
                 run=job.run,
             )
         except ValueError as error:
-            GLib.idle_add(self._finish_import, job, "import_error", str(error))
+            self._idle_notify("_finish_import", None, job=job, event="import_error", msg=str(error))
         except (OSError, sqlite3.Error, wave.Error, EOFError):
-            GLib.idle_add(
-                self._finish_import,
-                job,
-                "import_error",
-                "Cannot import this file. Check its format, FFmpeg and available disk space.",
+            self._idle_notify(
+                "_finish_import",
+                None,
+                job=job,
+                event="import_error",
+                msg="Cannot import this file. Check its format, FFmpeg and available disk space.",
             )
         else:
-            GLib.idle_add(self._finish_import, job, "imported", lecture)
-
-    def _finish_import(self, job, event, value):
-        if self.job is job:
-            self.job = None
-            self.import_thread = None
-        self.notify(event, value)
+            self._idle_notify("_finish_import", None, job=job, event="imported", msg=lecture)
 
     def notify(self, event, value=None, **details):
+        if event == "_finish_import":
+            job = details.pop("job", None)
+            if job is self.job:
+                self.job = None
+                self.import_thread = None
+            event = details.pop("event")
+            value = details.pop("msg")
         payload = json.dumps(dict(event=event, value=value, **details))
         self.view.evaluate_javascript(f"window.receive({payload})", -1)
 

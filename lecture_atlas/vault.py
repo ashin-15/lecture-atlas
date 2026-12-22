@@ -143,22 +143,31 @@ class Secret1Store:
         Secret.password_lookup_sync(self._schema, {"account_key": "__probe__"}, None)
 
     def get(self, key: str) -> str | None:
-        return self._secret.password_lookup_sync(self._schema, {"account_key": key}, None)
+        try:
+            return self._secret.password_lookup_sync(self._schema, {"account_key": key}, None)
+        except Exception as exc:
+            raise ValueError("Could not read credential from the system keyring.") from exc
 
     def set(self, key: str, value: str) -> None:
-        ok = self._secret.password_store_sync(
-            self._schema,
-            {"account_key": key},
-            self._secret.COLLECTION_DEFAULT,
-            f"Lecture Atlas ({key})",
-            value,
-            None,
-        )
+        try:
+            ok = self._secret.password_store_sync(
+                self._schema,
+                {"account_key": key},
+                self._secret.COLLECTION_DEFAULT,
+                f"Lecture Atlas ({key})",
+                value,
+                None,
+            )
+        except Exception as exc:
+            raise ValueError("Could not store credential in the system keyring.") from exc
         if not ok:
             raise ValueError("Could not store credential in the system keyring.")
 
     def delete(self, key: str) -> bool:
-        return bool(self._secret.password_clear_sync(self._schema, {"account_key": key}, None))
+        try:
+            return bool(self._secret.password_clear_sync(self._schema, {"account_key": key}, None))
+        except Exception as exc:
+            raise ValueError("Could not remove credential from the system keyring.") from exc
 
 
 def default_credential_store(directory: Path) -> CredentialStore:
@@ -214,6 +223,16 @@ class AccountVault:
         self._explicit_store = store
         self._secret_store_factory = secret_store_factory
         self._lock = RLock()
+        self._session_locks: dict[str, RLock] = {}
+
+    def session_lock(self, account_id: str) -> RLock:
+        """Per-account lock spanning remote refresh/rotation and disconnect."""
+        with self._lock:
+            lock = self._session_locks.get(account_id)
+            if lock is None:
+                lock = RLock()
+                self._session_locks[account_id] = lock
+            return lock
 
     @property
     def backend_name(self) -> str:
@@ -365,11 +384,15 @@ class AccountVault:
             selected = meta.id if select else state["selected_id"]
             try:
                 self._save(state["host_id"], selected, updated)
-            except Exception:
+            except Exception as meta_err:
                 # Roll back the credential write so no orphan secret survives a failed metadata commit.
                 if written_store is not None:
                     if previous_secret is None:
-                        written_store.delete(meta.id)
+                        removed = written_store.delete(meta.id)
+                        if not removed:
+                            raise ValueError(
+                                "Metadata save failed and credential rollback could not be confirmed."
+                            ) from meta_err
                     else:
                         written_store.set(meta.id, previous_secret)
                 raise
@@ -432,9 +455,13 @@ class AccountVault:
                 updated.append(a)
             try:
                 self._save(state["host_id"], state["selected_id"], updated)
-            except Exception:
+            except Exception as meta_err:
                 if previous is None:
-                    store.delete(account_id)
+                    removed = store.delete(account_id)
+                    if not removed:
+                        raise ValueError(
+                            "Metadata save failed and credential rollback could not be confirmed."
+                        ) from meta_err
                 else:
                     store.set(account_id, previous)
                 raise

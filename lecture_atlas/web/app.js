@@ -96,6 +96,7 @@ function renderProviderGrid() {
     const card = element('section', null, 'setup-card');
     card.append(element('h3', entry.name));
     card.append(element('p', `${entry.auth_kind} · ${entry.cost}`));
+    card.append(element('p', entry.billing_note, 'muted-small'));
     card.append(element('p', entry.privacy_note, 'muted-small'));
     if (entry.id === 'chatgpt_plan') {
       const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
@@ -175,10 +176,19 @@ function renderAccounts() {
 
     const actions = element('div', null, 'account-actions');
     if (acct.provider === 'chatgpt_plan') {
+      const reconBtn = element('button', loginBusy ? 'Waiting…' : 'Reconnect');
+      reconBtn.type = 'button';
+      reconBtn.disabled = loginBusy;
+      reconBtn.onclick = () => {
+        loginBusy = true;
+        reconBtn.disabled = true;
+        dialogFeedback('#account-feedback', 'Reconnecting your ChatGPT plan registration in your browser…', false);
+        send({ action: 'connect_chatgpt', account_id: acct.id });
+      };
       const usageBtn = element('button', 'Usage');
       usageBtn.type = 'button';
       usageBtn.onclick = () => send({ action: 'open_usage' });
-      actions.append(usageBtn);
+      actions.append(reconBtn, usageBtn);
     }
     const useBtn = element('button', acct.id === accountState.selected_id ? 'Selected' : 'Use');
     useBtn.type = 'button';
@@ -281,6 +291,7 @@ function renderTimeline() {
   const items = [];
   let previous;
   rows.forEach((p, index) => {
+    // For imports, group by time (or note order), never by a guessed relationship.
     const group = p.start == null ? Math.floor(index / 8) : Math.floor(p.start / 300);
     if (!chapter.sample && group !== previous && (rows.length > 8 || group > 0)) {
       items.push(element('div', p.start == null ? `Notes from ${index + 1}` : `From ${time(group * 300)}`, 'group'));
@@ -499,6 +510,7 @@ function requestPreview() {
   if (!chapter) return;
   const acct = selectedAccount();
   consentPreview = null;
+  $('#confirm-sharing').checked = false;
   const reqId = ++previewRequest;
   consentBinding = acct ? {
     lecture: chapter.id,
@@ -508,12 +520,15 @@ function requestPreview() {
     model: acct.model || '',
     acct,
   } : null;
+  const destParts = acct ? [acct.label] : [];
+  if (acct?.endpoint) destParts.push(acct.endpoint);
+  if (acct?.model) destParts.push(`model ${acct.model}`);
+  if (acct?.billing_note) destParts.push(acct.billing_note);
   $('#consent-dest').textContent = acct ?
-    `Destination: ${acct.label}${acct.model ? ` · model ${acct.model}` : ''} · ${acct.billing_note}` :
+    `Destination: ${destParts.join(' · ')}` :
     'No account selected. Choose an account or Offline grouping first.';
   const showGate = needsSharingConfirm(acct);
   $('#sharing-gate').hidden = !showGate;
-  if (!showGate) $('#confirm-sharing').checked = false;
   $('#approve-map').textContent = acct?.provider === 'prompt_pack' ? 'Approve & export Prompt Pack' : 'Approve & map';
   dialogFeedback('#consent-feedback', '');
   updateApproveButton();
@@ -556,11 +571,10 @@ $('#cancel-consent').onclick = () => {
 $('#open-pack-import').onclick = () => {
   if (!chapter) return;
   consentDialog.close();
-  // Scope manual import strictly to the active lecture without reusing another chapter's pack.
-  if (activePackLecture !== chapter.id) {
-    clearPackState();
-    activePackLecture = chapter.id;
-  }
+  // Import-only mode always clears any prior prompt and disables copy.
+  clearPackState();
+  activePackLecture = chapter.id;
+  $('#copy-pack').disabled = true;
   $('#pack-reply').value = '';
   dialogFeedback('#pack-feedback', '');
   packDialog.showModal();
@@ -597,12 +611,17 @@ $('#close-pack').onclick = () => {
   clearPackState();
   packDialog.close();
 };
+packDialog.addEventListener('cancel', () => clearPackState());
+packDialog.addEventListener('close', () => clearPackState());
 $('#submit-pack').onclick = () => {
   if (!chapter) return;
+  const targetLecture = activePackLecture != null ? activePackLecture : chapter.id;
+  const reqId = ++mapRequest;
   send({
     action: 'import_prompt_pack',
-    lecture: chapter.id,
+    lecture: targetLecture,
     raw_json: $('#pack-reply').value,
+    request_id: reqId,
   });
 };
 
@@ -665,16 +684,19 @@ window.receive = message => {
     if (consentDialog.open) dialogFeedback('#consent-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'prompt_pack_ready') {
-    if (message.lecture !== chapter?.id || message.request_id !== mapRequest) return;
+    if (message.lecture !== chapter?.id || message.request_id !== mapRequest) {
+      send({ action: 'clear_pack', lecture: message.lecture });
+      return;
+    }
     notice('');
     activePackLecture = message.lecture;
+    $('#copy-pack').disabled = false;
     $('#pack-prompt').value = message.value.prompt_text;
     $('#pack-reply').value = '';
     dialogFeedback('#pack-feedback', '');
     packDialog.showModal();
   } else if (message.event === 'mapped') {
-    // Discard stale async results if the user switched to another lecture.
-    if (message.lecture !== chapter?.id) {
+    if (message.request_id !== mapRequest || message.lecture !== chapter?.id) {
       notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
       return;
     }
@@ -690,9 +712,11 @@ window.receive = message => {
     dialogFeedback('#pack-feedback', 'Approved Prompt Pack copied to clipboard.', false);
     notice('Approved Prompt Pack copied to clipboard.');
   } else if (message.event === 'pack_error') {
+    if (message.request_id !== undefined && message.request_id !== mapRequest) return;
     if (packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'map_error') {
+    if (message.request_id !== undefined && message.request_id !== mapRequest) return;
     notice(message.value, true);
   } else {
     notice(message.value, true);

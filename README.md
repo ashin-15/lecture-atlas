@@ -10,7 +10,7 @@ Run from this folder using **system Python**, not the speech environment:
 python3 -m lecture_atlas
 ```
 
-Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1, GStreamer WAV playback and `cryptography`. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
+Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader, local models and manual Prompt Pack work without it. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
 
 - Select a dated lecture under **Courses**. Toggle either side panel to give the reader more space.
 - Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** to listen, or drag the time slider. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.

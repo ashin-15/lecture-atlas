@@ -37,15 +37,18 @@ _ID_TOKEN = re.compile(
 
 
 def format_clock(seconds: float | None) -> str:
-    """Format exact timestamp, preserving milliseconds when present."""
+    """Format exact timestamp, preserving sub-millisecond digits when present."""
     if seconds is None:
         return "untimed"
-    total_ms = max(0, round(float(seconds) * 1000))
-    minutes, rem_ms = divmod(total_ms, 60_000)
-    secs, ms = divmod(rem_ms, 1000)
-    if ms:
-        return f"{minutes:02d}:{secs:02d}.{ms:03d}"
-    return f"{minutes:02d}:{secs:02d}"
+    secs_total = max(0.0, float(seconds))
+    minutes = int(secs_total // 60)
+    rem = secs_total - minutes * 60
+    whole_secs = int(rem)
+    frac = rem - whole_secs
+    if frac == 0.0:
+        return f"{minutes:02d}:{whole_secs:02d}"
+    frac_str = f"{frac:.7f}".rstrip("0").lstrip("0")
+    return f"{minutes:02d}:{whole_secs:02d}{frac_str}"
 
 
 @dataclass(frozen=True)

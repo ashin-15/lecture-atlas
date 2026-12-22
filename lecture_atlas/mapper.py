@@ -6,6 +6,7 @@ import math
 import re
 import time
 
+from .models import Passage, annotate
 from .providers import (
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
@@ -19,10 +20,6 @@ from .redaction import RedactedPreview, RedactionOptions, build_preview, verify_
 from .vault import AccountVault
 
 ALLOWED_KINDS = {"claim", "definition", "example", "caveat", "gap"}
-_GAP_CUE = re.compile(
-    r"\b(?:inaudible|unintelligible|muffled|unclear|missing|not (?:shown|captured|visible)|gap)\b",
-    re.IGNORECASE,
-)
 
 
 def _norm_exact(text: str) -> str:
@@ -32,6 +29,13 @@ def _norm_exact(text: str) -> str:
 
 def _is_finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _passage_supports_gap(passage: dict) -> bool:
+    if passage.get("tag") == "Gap":
+        return True
+    annotated = annotate(Passage(text=str(passage.get("text", "")), start=passage.get("start"), end=passage.get("end")))
+    return annotated.tag == "Gap"
 
 
 def _validate_span(
@@ -115,7 +119,7 @@ def _validate_span(
         "quote": quote,
         "order": order_index[pid],
         "verified": verified,
-        "issues": issues,
+        "issues": list(issues),
     }
     if "relation" in span:
         rel = span.get("relation")
@@ -129,6 +133,7 @@ def validate_concept_map(
     seconds: float | None,
     *,
     reject_empty: bool = False,
+    reject_unverified: bool = False,
 ) -> dict:
     """Validate every concept node, source span, qualification order, and gap support."""
     if not isinstance(raw, dict) or not isinstance(raw.get("concepts"), list):
@@ -181,10 +186,19 @@ def validate_concept_map(
                 spans.append(cleaned)
                 node_issues.extend(issues)
 
-        valid_span_orders = [s["order"] for s in spans if "order" in s and isinstance(s.get("passage_id"), int) and s["passage_id"] in order_index]
-        earliest_order = min(valid_span_orders) if valid_span_orders else None
-        valid_span_starts = [s["start"] for s in spans if _is_finite_number(s.get("start"))]
-        earliest_start = min(valid_span_starts) if valid_span_starts else None
+        # Anchor qualification ordering only against verified source spans.
+        verified_spans = [s for s in spans if s["verified"]]
+        earliest_order = min((s["order"] for s in verified_spans), default=None)
+        earliest_start = min(
+            (s["start"] for s in verified_spans if _is_finite_number(s.get("start"))),
+            default=None,
+        )
+
+        if kind == "gap" and not any(
+            isinstance(s.get("passage_id"), int) and s["passage_id"] in by_id and _passage_supports_gap(by_id[s["passage_id"]])
+            for s in verified_spans
+        ):
+            node_issues.append("Concept marked as gap has no supported gap passage.")
 
         quals = []
         for qual in raw_quals:
@@ -196,20 +210,19 @@ def validate_concept_map(
             if cleaned["verified"] and earliest_order is not None:
                 q_order = cleaned.get("order")
                 q_start = cleaned.get("start")
+                order_msg = None
                 if q_order is not None and q_order < earliest_order:
-                    msg = f"Qualification cites passage {cleaned['passage_id']} before the concept's source passage."
-                    cleaned["verified"] = False
-                    cleaned["issues"].append(msg)
-                    issues.append(msg)
+                    order_msg = f"Qualification cites passage {cleaned['passage_id']} before the concept's source passage."
                 elif (
                     earliest_start is not None
                     and _is_finite_number(q_start)
                     and q_start < earliest_start
                 ):
-                    msg = f"Qualification timestamp {q_start:.3f}s precedes the concept's source time."
+                    order_msg = f"Qualification timestamp {q_start:.3f}s precedes the concept's source time."
+                if order_msg:
                     cleaned["verified"] = False
-                    cleaned["issues"].append(msg)
-                    issues.append(msg)
+                    cleaned["issues"].append(order_msg)
+                    issues = [*issues, order_msg]
             quals.append(cleaned)
             node_issues.extend(issues)
 
@@ -224,9 +237,7 @@ def validate_concept_map(
                 node_issues.append(msg)
                 gaps.append({"passage_id": gpid if isinstance(gpid, int) and not isinstance(gpid, bool) else None, "note": note, "verified": False, "issue": msg})
             else:
-                passage = by_id[gpid]
-                supported = passage.get("tag") == "Gap" or bool(_GAP_CUE.search(passage.get("text", "")))
-                if not supported:
+                if not _passage_supports_gap(by_id[gpid]):
                     msg = f"Gap flag on passage {gpid} has no gap tag or missing-material cue."
                     node_issues.append(msg)
                     gaps.append({"passage_id": gpid, "note": note, "verified": False, "issue": msg})
@@ -256,6 +267,10 @@ def validate_concept_map(
                 "issues": node_issues,
             }
         )
+
+    if reject_unverified and flagged_nodes > 0:
+        first_issue = next((n["issues"][0] for n in nodes if n["issues"]), "Unverified source link.")
+        raise ValueError(f"Rejected Prompt Pack reply: {first_issue} Existing map was kept.")
 
     return {
         "nodes": nodes,
@@ -321,41 +336,41 @@ def _ensure_chatgpt_token(
     account,
     client: ChatGPTPlanClient,
 ) -> str:
-    secret = vault.get_secret(account.id)
-    if not secret or not secret.get("access_token"):
-        raise ValueError("ChatGPT plan session token is missing. Reconnect your account.")
+    with vault.session_lock(account.id):
+        secret = vault.get_secret(account.id)
+        if not secret or not secret.get("access_token"):
+            raise ValueError("ChatGPT plan session token is missing. Reconnect your account.")
 
-    raw_scope = str(secret.get("scope", ""))
-    scopes = tuple(s for s in raw_scope.split() if s)
-    if REQUIRED_CHATGPT_SCOPE not in scopes:
-        raise ProviderError(
-            f"This credential does not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stays disabled."
-        )
-
-    # Rotate expiring access tokens before inference when a refresh token is stored.
-    if account.expires_at and time.time() >= account.expires_at - 60:
-        refresh_token = str(secret.get("refresh_token", ""))
-        client_id = str(secret.get("client_id") or account.client_id)
-        resource = str(secret.get("resource") or client.config.api_base.rstrip("/"))
-        updated_secret, new_expiry, new_scopes = client.refresh_tokens(
-            client_id=client_id,
-            refresh_token=refresh_token,
-            resource=resource,
-        )
-        if REQUIRED_CHATGPT_SCOPE not in new_scopes:
+        raw_scope = str(secret.get("scope", ""))
+        scopes = tuple(s for s in raw_scope.split() if s)
+        if REQUIRED_CHATGPT_SCOPE not in scopes:
             raise ProviderError(
-                f"Refreshed credential did not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stopped."
+                f"This credential does not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stays disabled."
             )
-        updated_secret["id_token"] = secret.get("id_token", "")
-        vault.update_secret(
-            account.id,
-            updated_secret,
-            expires_at=new_expiry,
-            scopes=new_scopes,
-        )
-        secret = updated_secret
 
-    return str(secret["access_token"])
+        if account.expires_at and time.time() >= account.expires_at - 60:
+            refresh_token = str(secret.get("refresh_token", ""))
+            client_id = str(secret.get("client_id") or account.client_id)
+            resource = client.config.resource
+            updated_secret, new_expiry, new_scopes = client.refresh_tokens(
+                client_id=client_id,
+                refresh_token=refresh_token,
+                resource=resource,
+            )
+            if REQUIRED_CHATGPT_SCOPE not in new_scopes:
+                raise ProviderError(
+                    f"Refreshed credential did not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stopped."
+                )
+            updated_secret["id_token"] = secret.get("id_token", "")
+            vault.update_secret(
+                account.id,
+                updated_secret,
+                expires_at=new_expiry,
+                scopes=new_scopes,
+            )
+            secret = updated_secret
+
+        return str(secret["access_token"])
 
 
 def run_mapping(
@@ -366,7 +381,7 @@ def run_mapping(
     account_id: str | None,
     redaction_options: dict | None,
     approved_sha256: str,
-    expected_provider: str = "",
+    expected_provider: str,
     expected_endpoint: str = "",
     expected_model: str = "",
     sharing_confirmed: bool = False,
@@ -384,7 +399,7 @@ def run_mapping(
         raise ValueError("Select an AI account, local model, Prompt Pack, or Offline grouping first.")
 
     if account_id == "offline":
-        if expected_provider and expected_provider != "offline":
+        if expected_provider != "offline":
             raise ValueError("Selected destination changed after preview. Review and approve again.")
         raw = build_offline_map(passages)
         validated = validate_concept_map(raw, passages, lecture.get("seconds"), reject_empty=True)
@@ -399,11 +414,11 @@ def run_mapping(
     account = vault.get_account(account_id)
     if not account:
         raise ValueError("Selected account is no longer connected. Choose another option.")
-    if expected_provider and account.provider != expected_provider:
+    if account.provider != expected_provider:
         raise ValueError("Selected provider changed after preview. Review and approve again.")
-    if expected_endpoint and account.endpoint != expected_endpoint:
-        raise ValueError("Selected endpoint changed after preview. Review and approve again.")
-    if expected_model and account.model != expected_model:
+    if account.provider == "local_model" and (not expected_endpoint or account.endpoint != expected_endpoint):
+        raise ValueError("Selected local endpoint changed after preview. Review and approve again.")
+    if account.provider in ("chatgpt_plan", "local_model") and (not expected_model or account.model != expected_model):
         raise ValueError("Selected model changed after preview. Review and approve again.")
 
     if account.provider in ("chatgpt_plan", "prompt_pack") and not sharing_confirmed:
@@ -457,23 +472,25 @@ def import_prompt_pack(
     lecture_id: int,
     raw_json: str,
     *,
-    expected_sha256: str = "",
+    server_consent_sha256: str = "",
 ) -> dict:
-    """Validate and save a manually pasted Claude Prompt Pack JSON reply without overwriting on error."""
+    """Validate and save a manually pasted Prompt Pack reply; reject fabricated links before save."""
     lecture = library.get_lecture(lecture_id)
     if not lecture:
         raise ValueError("Lecture not found.")
     passages = library.passages(lecture_id)
     raw = parse_prompt_pack_reply(raw_json)
-    validated = validate_concept_map(raw, passages, lecture.get("seconds"), reject_empty=True)
-    # Persist only a digest verified against the current lecture text.
-    verified_digest = ""
-    if expected_sha256:
-        verified_digest = expected_sha256
+    validated = validate_concept_map(
+        raw,
+        passages,
+        lecture.get("seconds"),
+        reject_empty=True,
+        reject_unverified=True,
+    )
     return library.save_concept_map(
         lecture_id,
         provider="prompt_pack",
         model="manual-import",
-        consent_sha256=verified_digest,
+        consent_sha256=server_consent_sha256,
         data=validated,
     )

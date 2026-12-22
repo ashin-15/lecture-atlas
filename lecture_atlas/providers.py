@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import ipaddress
 import json
 import secrets
@@ -18,10 +19,6 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Thread
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from cryptography.hazmat.primitives import hashes
-
 from .redaction import RedactedPreview
 from .vault import scrub_secrets
 
@@ -31,12 +28,11 @@ REQUIRED_CHATGPT_SCOPE = "chatgpt.tokens.use.direct"
 CHATGPT_SCOPES = f"openid profile email offline_access resource.invoke {REQUIRED_CHATGPT_SCOPE}"
 DEFAULT_OPENAI_AUTH_BASE = "https://auth.openai.com"
 DEFAULT_OPENAI_API_BASE = "https://api.openai.com"
-DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/codex/settings/usage"
+DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CALLBACK_PATH = "/callback"
 
-# Single source of truth for provider picker display and policy facts.
 PROVIDER_CATALOG = (
     {
         "id": "chatgpt_plan",
@@ -76,6 +72,13 @@ PROVIDER_CATALOG = (
         "requires_credentials": False,
     },
 )
+
+
+def provider_info(provider_id: str) -> dict:
+    for entry in PROVIDER_CATALOG:
+        if entry["id"] == provider_id:
+            return entry
+    raise ValueError(f"Unknown provider '{provider_id}'.")
 
 
 class ProviderError(RuntimeError):
@@ -153,17 +156,24 @@ def make_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _jwk_to_public_key(jwk: dict):
+def _jwk_to_public_key(jwk: dict, *, expected_alg: str):
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    except ImportError as exc:
+        raise ProviderError(
+            "ChatGPT sign-in requires the Python 'cryptography' package to verify ID tokens."
+        ) from exc
+
     kty = jwk.get("kty")
-    if kty == "RSA":
+    if expected_alg == "RS256" and kty == "RSA":
         n = int.from_bytes(_b64url_decode(jwk["n"]), "big")
         e = int.from_bytes(_b64url_decode(jwk["e"]), "big")
         return rsa.RSAPublicNumbers(e, n).public_key()
-    if kty == "EC" and jwk.get("crv") == "P-256":
+    if expected_alg == "ES256" and kty == "EC" and jwk.get("crv") == "P-256":
         x = int.from_bytes(_b64url_decode(jwk["x"]), "big")
         y = int.from_bytes(_b64url_decode(jwk["y"]), "big")
         return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
-    raise ProviderError("Unsupported signing key type in JWKS.")
+    raise ProviderError(f"Signing key type {kty!r} is incompatible with algorithm {expected_alg!r}.")
 
 
 def verify_id_token(
@@ -177,6 +187,16 @@ def verify_id_token(
     leeway: float = 60.0,
 ) -> dict:
     """Verify JWT signature (RS256/ES256), iss, aud, exp, nonce, and subject claim."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, padding
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    except ImportError as exc:
+        raise ProviderError(
+            "ChatGPT sign-in requires the Python 'cryptography' package to verify ID tokens."
+        ) from exc
+
     parts = id_token.split(".")
     if len(parts) != 3:
         raise ProviderError("OAuth id_token is not a valid JWT.")
@@ -204,11 +224,16 @@ def verify_id_token(
     verified = False
     for jwk in candidates:
         try:
-            pub = _jwk_to_public_key(jwk)
+            pub = _jwk_to_public_key(jwk, expected_alg=alg)
             if alg == "RS256":
                 pub.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
             else:
-                pub.verify(signature, signing_input, ec.ECDSA(hashes.SHA256()))
+                if len(signature) != 64:
+                    raise InvalidSignature
+                r = int.from_bytes(signature[:32], "big")
+                s = int.from_bytes(signature[32:], "big")
+                der_sig = encode_dss_signature(r, s)
+                pub.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
             verified = True
             break
         except (InvalidSignature, KeyError, ValueError, TypeError):
@@ -305,6 +330,11 @@ class ChatGPTAuthConfig:
     client_name: str = CLIENT_NAME
     usage_url: str = DEFAULT_CHATGPT_USAGE_URL
 
+    @property
+    def resource(self) -> str:
+        base = self.api_base.rstrip("/")
+        return base if base.endswith("/v1") else f"{base}/v1"
+
 
 class ChatGPTPlanClient:
     """Independent Sign in with ChatGPT (OSS PKCE) client for text-only Responses SSE."""
@@ -352,7 +382,7 @@ class ChatGPTPlanClient:
             "client_id": existing_client_id or DYNAMIC_CLIENT_ID,
             "redirect_uri": redirect_uri,
             "scope": CHATGPT_SCOPES,
-            "resource": self.config.api_base.rstrip("/"),
+            "resource": self.config.resource,
             "ext_agent_host_id": ext_agent_host_id,
             "state": state,
             "nonce": nonce,
@@ -366,16 +396,34 @@ class ChatGPTPlanClient:
         query = urllib.parse.urlencode(params)
         return self.config.auth_base.rstrip("/") + f"/api/accounts/authorize?{query}"
 
-    def wait_for_callback(self, callback_result: _CallbackResult, timeout: float = 120.0) -> tuple[str, str, str]:
+    def wait_for_callback(
+        self,
+        callback_result: _CallbackResult,
+        *,
+        expected_client_id: str | None = None,
+        timeout: float = 120.0,
+    ) -> tuple[str, str, str]:
         if not callback_result.done.wait(timeout):
             raise ProviderError("Sign-in timed out before the browser returned.")
         if callback_result.error:
             raise ProviderError(callback_result.error)
         if not callback_result.code:
             raise ProviderError("OAuth callback did not include an authorization code.")
-        client_id = callback_result.client_id or DYNAMIC_CLIENT_ID
-        resource = callback_result.resource or self.config.api_base.rstrip("/")
-        return callback_result.code, client_id, resource
+
+        got_client_id = callback_result.client_id
+        if expected_client_id:
+            if got_client_id and got_client_id != expected_client_id:
+                raise ProviderError("OAuth callback returned a different client_id for this account.")
+            client_id = expected_client_id
+        else:
+            if not got_client_id or got_client_id == DYNAMIC_CLIENT_ID:
+                raise ProviderError("Initial sign-in callback did not include an issued client_id.")
+            client_id = got_client_id
+
+        expected_resource = self.config.resource
+        if callback_result.resource and callback_result.resource.rstrip("/") != expected_resource:
+            raise ProviderError("OAuth callback returned an unexpected resource URL.")
+        return callback_result.code, client_id, expected_resource
 
     def exchange_code(
         self,
@@ -519,23 +567,26 @@ class ChatGPTPlanClient:
             code = err.code
             err.close()
             return False, f"Removed locally only; remote revocation was not confirmed (HTTP {code})."
-        except (ProviderError, urllib.error.URLError, TimeoutError, socket.error):
+        except (ProviderError, urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError):
             return False, "Removed locally only; remote revocation could not be reached."
 
     def fetch_models(self, access_token: str) -> tuple[str, ...]:
-        """Fetch eligible model slugs for the signed-in ChatGPT plan account."""
-        url = self.config.api_base.rstrip("/") + "/v1/models"
+        """Fetch list-visible model slugs in server order from the ChatGPT plan catalog."""
+        url = self.config.resource + "/models"
         data = self._get_json(url, bearer_token=access_token)
-        items = data.get("data")
+        items = data.get("models")
         if not isinstance(items, list):
-            raise ProviderError("Model list response was missing a data array.")
+            raise ProviderError("Model catalog response was missing a 'models' array.")
         slugs = tuple(
-            str(m["id"]).strip()
+            str(m["slug"]).strip()
             for m in items
-            if isinstance(m, dict) and isinstance(m.get("id"), str) and str(m["id"]).strip()
+            if isinstance(m, dict)
+            and m.get("visibility") == "list"
+            and isinstance(m.get("slug"), str)
+            and str(m["slug"]).strip()
         )
         if not slugs:
-            raise ProviderError("No eligible models are available for this ChatGPT account.")
+            raise ProviderError("No eligible list-visible models are available for this ChatGPT account.")
         return slugs
 
     def map_text_sse(
@@ -548,7 +599,7 @@ class ChatGPTPlanClient:
         """Call Responses API with input array, store=false, stream=true, requiring response.completed."""
         if not model or not model.strip():
             raise ProviderError("Select an eligible model before mapping with ChatGPT.")
-        url = self.config.api_base.rstrip("/") + "/v1/responses"
+        url = self.config.resource + "/responses"
         body = {
             "model": model.strip(),
             "store": False,
@@ -587,7 +638,7 @@ class ChatGPTPlanClient:
             raise ProviderError(
                 str(err), status=err.status, secrets_to_scrub=(access_token,)
             ) from None
-        except (urllib.error.URLError, TimeoutError, socket.error) as err:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError) as err:
             raise ProviderError(
                 f"ChatGPT plan connection failed: {err}",
                 secrets_to_scrub=(access_token,),
@@ -611,7 +662,7 @@ class ChatGPTPlanClient:
             raise ProviderError(
                 f"Request failed (HTTP {code}).", status=code, secrets_to_scrub=scrub
             ) from None
-        except (urllib.error.URLError, TimeoutError, socket.error) as err:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError) as err:
             raise ProviderError(f"Connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("Endpoint returned a non-object JSON payload.")
@@ -639,7 +690,7 @@ class ChatGPTPlanClient:
                 status=code,
                 secrets_to_scrub=scrub,
             ) from None
-        except (urllib.error.URLError, TimeoutError, socket.error) as err:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError) as err:
             raise ProviderError(f"OAuth connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("OAuth endpoint returned a non-object JSON payload.")
@@ -751,7 +802,7 @@ class LocalModelClient:
                 f"Local model returned HTTP {code}. No fallback provider ran.",
                 status=code,
             ) from None
-        except (urllib.error.URLError, TimeoutError, socket.error):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError):
             raise ProviderError(
                 f"Cannot reach local model at {safe_base}. Start your loopback server and retry."
             ) from None
