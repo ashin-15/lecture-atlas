@@ -197,7 +197,7 @@ class Desktop:
                 self.notify("account_error", "Another account disconnect is already in progress.")
                 return
             self.disconnect_busy = True
-            self._start_critical_thread(
+            self._submit_account_op(
                 self._handle_disconnect_account, str(message.get("id", ""))
             )
         elif action == "open_usage":
@@ -416,51 +416,55 @@ class Desktop:
                     "Signed-in account identity or client registration does not match the saved account."
                 )
             models = client.fetch_models(secret_record["access_token"])
-            with self.vault.session_lock(account_id):
-                if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
-                    self._idle_notify(
-                        "account_notice",
-                        "Reconnect was discarded because the account was disconnected.",
+
+            def _commit_login() -> bool:
+                with self.vault.session_lock(account_id):
+                    if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
+                        return False
+                    current = self.vault.get_account(account_id)
+                    if existing_id and not current:
+                        return False
+                    chosen_model = (
+                        current.model
+                        if current and current.model in models
+                        else models[0]
                     )
-                    return
-                current = self.vault.get_account(account_id)
-                if existing_id and not current:
-                    self._idle_notify(
-                        "account_notice",
-                        "Reconnect was discarded because the account was disconnected.",
+                    label_id = identity["email"] or identity["name"] or identity["sub"][:12]
+                    tag = _distinct_client_tag(issued_client_id)
+                    should_select = self.selection_epoch == start_epoch
+                    self.vault.upsert_account(
+                        AccountMeta(
+                            id=account_id,
+                            provider="chatgpt_plan",
+                            label=f"{info['name']} ({label_id} · {tag})",
+                            status="connected",
+                            billing_note=info["billing_note"],
+                            usage_note=identity["plan"],
+                            identity=label_id,
+                            client_id=issued_client_id,
+                            scopes=identity["scopes"],
+                            available_models=models,
+                            model=chosen_model,
+                            expires_at=identity["expires_at"],
+                        ),
+                        secret_payload=secret_record,
+                        select=should_select,
                     )
-                    return
-                chosen_model = (
-                    current.model
-                    if current and current.model in models
-                    else models[0]
+                    return should_select
+
+            # Commit through the drained account executor so close() never orphans a token mid-write.
+            committed_select = self._account_executor.submit(_commit_login).result()
+            if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
+                self._idle_notify(
+                    "account_notice",
+                    "Reconnect was discarded because the account was disconnected.",
                 )
-                label_id = identity["email"] or identity["name"] or identity["sub"][:12]
-                tag = _distinct_client_tag(issued_client_id)
-                should_select = self.selection_epoch == start_epoch
-                self.vault.upsert_account(
-                    AccountMeta(
-                        id=account_id,
-                        provider="chatgpt_plan",
-                        label=f"{info['name']} ({label_id} · {tag})",
-                        status="connected",
-                        billing_note=info["billing_note"],
-                        usage_note=identity["plan"],
-                        identity=label_id,
-                        client_id=issued_client_id,
-                        scopes=identity["scopes"],
-                        available_models=models,
-                        model=chosen_model,
-                        expires_at=identity["expires_at"],
-                    ),
-                    secret_payload=secret_record,
-                    select=should_select,
-                )
+                return
             self._idle_notify_accounts()
             self._idle_notify(
                 "account_notice",
                 "ChatGPT plan connected."
-                if should_select
+                if committed_select
                 else "ChatGPT plan connected without replacing your current selection.",
             )
         except (ProviderError, ValueError, OSError) as error:

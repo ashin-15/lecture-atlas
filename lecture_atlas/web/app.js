@@ -223,10 +223,18 @@ async function refreshCatalog() {
   }));
 }
 
-async function loadLibrary(selected) {
+function hasActiveHandoff() {
+  return packDialog.open || activePackImportRequest != null || consentDialog.open;
+}
+
+async function loadLibrary(selected, auto = false) {
   const ticket = ++request;
   await refreshCatalog();
-  if (ticket === request) await openChapter(selected ?? chapters[0].id);
+  if (auto && hasActiveHandoff()) {
+    notice('Lecture imported. Finish your open dialog before opening it.');
+    return;
+  }
+  if (ticket === request) await openChapter(selected ?? chapters[0].id, undefined, auto);
   search.disabled = false;
   $('#choose').disabled = importBusy;
   $('#open-accounts').disabled = false;
@@ -254,19 +262,24 @@ function invalidateConsentDialog() {
   if (consentDialog.open) consentDialog.close();
 }
 
-async function openChapter(id, target) {
+async function openChapter(id, target, auto = false) {
   const ticket = ++request;
   if (chapter?.id !== id) {
-    navEpoch++;
-    clearPackState();
-    invalidateConsentDialog();
-    if (packDialog.open) packDialog.close();
+    if (auto && hasActiveHandoff()) return;
+    const prevNav = navEpoch;
     const [passages, mapData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
     ]);
     if (ticket !== request) return;
+    if (auto && (hasActiveHandoff() || navEpoch !== prevNav)) {
+      notice('Lecture imported. Finish your open dialog before opening it.');
+      return;
+    }
+    navEpoch++;
+    clearPackState();
     invalidateConsentDialog();
+    if (packDialog.open) packDialog.close();
     chapter = chapters.find(c => c.id === id);
     rows = passages;
     currentMap = mapData;
@@ -686,12 +699,12 @@ window.receive = message => {
   } else if (message.event === 'imported') {
     importBusy = false;
     $('#choose').disabled = false;
-    if (packDialog.open || activePackImportRequest != null || consentDialog.open) {
+    if (hasActiveHandoff()) {
       notice('Lecture imported. Finish your open dialog before opening it.');
       refreshCatalog().catch(showError);
     } else {
       notice('');
-      loadLibrary(message.value).catch(showError);
+      loadLibrary(message.value, true).catch(showError);
     }
   } else if (message.event === 'import_error') {
     importBusy = false;

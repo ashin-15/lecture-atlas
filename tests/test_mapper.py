@@ -962,7 +962,8 @@ class MapperTests(unittest.TestCase):
                 self.assertEqual(urlsplit(auth_url).path, "/api/accounts/authorize")
                 self.assertEqual(qs["response_type"], ["code"])
                 self.assertEqual(qs["redirect_uri"], [redirect_uri])
-                self.assertEqual(qs["scope"], [f"openid profile email offline_access resource.invoke {REQUIRED_CHATGPT_SCOPE}"])
+                self.assertEqual(REQUIRED_CHATGPT_SCOPE, "chatgpt.tokens.use.direct")
+                self.assertEqual(qs["scope"], ["openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"])
                 self.assertEqual(qs["state"], ["good-state"])
                 self.assertEqual(qs["nonce"], ["nonce-1"])
                 self.assertEqual(qs["code_challenge_method"], ["S256"])
@@ -1042,7 +1043,7 @@ class MapperTests(unittest.TestCase):
                 self.assertEqual(urlsplit(returning_url).path, "/api/accounts/authorize")
                 self.assertEqual(rqs["response_type"], ["code"])
                 self.assertEqual(rqs["redirect_uri"], [redirect_uri])
-                self.assertEqual(rqs["scope"], [f"openid profile email offline_access resource.invoke {REQUIRED_CHATGPT_SCOPE}"])
+                self.assertEqual(rqs["scope"], ["openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"])
                 self.assertEqual(rqs["state"], ["ret-state"])
                 self.assertEqual(rqs["nonce"], ["ret-nonce"])
                 self.assertEqual(rqs["code_challenge_method"], ["S256"])
@@ -1170,10 +1171,20 @@ class MapperTests(unittest.TestCase):
             secret_payload={"access_token": "tok_c", "refresh_token": "ref_c"},
             select=True,
         )
+        import fcntl
+        from threading import Event, current_thread
+
+        real_flock = fcntl.flock
         entered = Event()
-        picker_started = Event()
+        picker_flock = Event()
         release = Event()
         errors: list[Exception] = []
+        picker_thread_ref: dict = {}
+
+        def traced_flock(fd, op):
+            if current_thread() is picker_thread_ref.get("thread") and op == fcntl.LOCK_EX:
+                picker_flock.set()
+            return real_flock(fd, op)
 
         def session_worker():
             try:
@@ -1189,7 +1200,6 @@ class MapperTests(unittest.TestCase):
             try:
                 if not entered.wait(timeout=2.0):
                     raise TimeoutError("entered event timed out")
-                picker_started.set()
                 vault.update_model(acct_id, "m2")
                 vault.select(acct_id)
             except Exception as exc:
@@ -1197,12 +1207,14 @@ class MapperTests(unittest.TestCase):
 
         t1 = Thread(target=session_worker, daemon=True)
         t2 = Thread(target=picker_worker, daemon=True)
-        t1.start()
-        t2.start()
-        self.assertTrue(picker_started.wait(timeout=2.0), "picker worker did not reach contended write")
-        release.set()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
+        picker_thread_ref["thread"] = t2
+        with patch("lecture_atlas.vault.fcntl.flock", side_effect=traced_flock):
+            t1.start()
+            t2.start()
+            self.assertTrue(picker_flock.wait(timeout=2.0), "picker worker did not attempt exclusive flock")
+            release.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
         self.assertFalse(t1.is_alive(), "session_worker deadlocked")
         self.assertFalse(t2.is_alive(), "picker_worker deadlocked")
         self.assertEqual(errors, [])
