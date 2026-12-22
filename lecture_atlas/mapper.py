@@ -360,6 +360,9 @@ def _ensure_chatgpt_token(
     client: ChatGPTPlanClient,
 ) -> str:
     with vault.session_lock(account.id):
+        current = vault.get_account(account.id)
+        if not current:
+            raise ValueError("Selected account was disconnected. Choose another option.")
         secret = vault.get_secret(account.id)
         if not secret or not secret.get("access_token"):
             raise ValueError("ChatGPT plan session token is missing. Reconnect your account.")
@@ -371,9 +374,9 @@ def _ensure_chatgpt_token(
                 f"This credential does not grant '{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stays disabled."
             )
 
-        if account.expires_at and time.time() >= account.expires_at - 60:
+        if current.expires_at and time.time() >= current.expires_at - 60:
             refresh_token = str(secret.get("refresh_token", ""))
-            client_id = str(secret.get("client_id") or account.client_id)
+            client_id = str(secret.get("client_id") or current.client_id)
             resource = client.config.resource
             updated_secret, new_expiry, new_scopes = client.refresh_tokens(
                 client_id=client_id,

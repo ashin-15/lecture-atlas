@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 from typing import Protocol
 from uuid import uuid4
 
@@ -226,6 +226,32 @@ class AccountVault:
         self._secret_store_factory = secret_store_factory
         self._lock = RLock()
         self._session_locks: dict[str, RLock] = {}
+        self._local = local()
+
+    @contextmanager
+    def _vault_lock(self):
+        """Reentrant cross-process exclusive flock on .vault.lock (single open per thread)."""
+        depth = getattr(self._local, "flock_depth", 0)
+        if depth > 0:
+            self._local.flock_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.flock_depth = depth
+            return
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_file = self.directory / ".vault.lock"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._local.flock_depth = 1
+            yield
+        finally:
+            self._local.flock_depth = 0
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     @contextmanager
     def session_lock(self, account_id: str):
@@ -235,18 +261,8 @@ class AccountVault:
             if lock is None:
                 lock = RLock()
                 self._session_locks[account_id] = lock
-        lock_file = self.directory / ".vault.lock"
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with lock:
-            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
-            finally:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+        with lock, self._vault_lock():
+            yield
 
     @property
     def backend_name(self) -> str:
@@ -257,7 +273,10 @@ class AccountVault:
     def _store_for_write(self) -> CredentialStore:
         if self._explicit_store is not None:
             return self._explicit_store
-        return default_credential_store(self.directory)
+        try:
+            return self._secret_store_factory()
+        except Exception:
+            return self.file_store
 
     def _store_for_backend(self, backend: str) -> CredentialStore:
         if self._explicit_store is not None:
@@ -320,7 +339,7 @@ class AccountVault:
 
     def host_id(self) -> str:
         """Return a stable opaque host identifier persisted for this installation."""
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             hid = str(state.get("host_id") or "")
             if not hid:
@@ -359,7 +378,7 @@ class AccountVault:
             )
 
     def select(self, account_id: str | None) -> None:
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             if account_id is not None and not any(a.id == account_id for a in accounts):
@@ -373,7 +392,7 @@ class AccountVault:
         *,
         select: bool = False,
     ) -> AccountMeta:
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             existing = next((a for a in accounts if a.id == meta.id), None)
@@ -413,7 +432,7 @@ class AccountVault:
             return meta
 
     def update_model(self, account_id: str, model: str) -> AccountMeta:
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             target = next((a for a in accounts if a.id == account_id), None)
@@ -470,7 +489,7 @@ class AccountVault:
             self._save(state["host_id"], state["selected_id"], updated)
 
     def record_error(self, account_id: str, message: str) -> None:
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             acct = next((a for a in accounts if a.id == account_id), None)
@@ -491,7 +510,7 @@ class AccountVault:
             self._save(state["host_id"], state["selected_id"], updated)
 
     def clear_error(self, account_id: str) -> None:
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             updated = [
@@ -502,7 +521,7 @@ class AccountVault:
 
     def disconnect(self, account_id: str) -> None:
         """Delete credential from its owning backend before removing account metadata."""
-        with self._lock:
+        with self._lock, self._vault_lock():
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             target = next((a for a in accounts if a.id == account_id), None)

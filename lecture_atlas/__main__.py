@@ -238,14 +238,23 @@ class Desktop:
             except (TypeError, ValueError):
                 return
             pack_id = str(message.get("pack_id", ""))
+            if not pack_id:
+                return
             existing = self.approved_packs.get(lid)
-            if existing and (not pack_id or existing.get("pack_id") == pack_id):
+            if existing and existing.get("pack_id") == pack_id:
                 self.approved_packs.pop(lid, None)
 
     def _idle_notify(self, event, value=None, **details):
         # PyGObject GLib.idle_add accepts positional args and priority only, not arbitrary kwargs.
         def _deliver():
             self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def _idle_notify_accounts(self):
+        def _deliver():
+            self.notify("accounts", self.accounts_payload())
             return False
 
         GLib.idle_add(_deliver)
@@ -425,7 +434,7 @@ class Desktop:
                     secret_payload=secret_record,
                     select=should_select,
                 )
-            self._idle_notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
             self._idle_notify(
                 "account_notice",
                 "ChatGPT plan connected."
@@ -462,7 +471,7 @@ class Desktop:
                 self.selection_epoch += 1
                 self._disconnect_epochs[account_id] = self._disconnect_epochs.get(account_id, 0) + 1
                 self.vault.disconnect(account_id)
-            self._idle_notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
             self._idle_notify("account_notice", notice_text)
         except (ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
@@ -537,7 +546,7 @@ class Desktop:
                 lecture=lecture_id,
                 request_id=req_id,
             )
-            self._idle_notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
         finally:
             self.map_busy = False
 
@@ -547,30 +556,39 @@ class Desktop:
         except (TypeError, ValueError):
             self.notify("pack_error", "Open an approved Prompt Pack for this lecture before copying.")
             return
+        if not pack_id:
+            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.", lecture=lid)
+            return
         pack = self.approved_packs.get(lid)
-        if not pack or not pack.get("prompt_text") or (pack_id and pack.get("pack_id") != pack_id):
-            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.")
+        if not pack or not pack.get("prompt_text") or pack.get("pack_id") != pack_id:
+            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.", lecture=lid, pack_id=pack_id)
             return
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(str(pack["prompt_text"]), -1)
         clipboard.store()
-        self.notify("copied", lecture=lid, pack_id=pack.get("pack_id", ""))
+        self.notify("copied", lecture=lid, pack_id=pack["pack_id"])
 
     def _handle_import_prompt_pack(self, message: dict):
         lecture_id = None
         req_id = message.get("request_id")
+        pack_id = str(message.get("pack_id", ""))
         try:
             lecture_id = int(message["lecture"])
-            pack_id = str(message.get("pack_id", ""))
-            pack = self.approved_packs.get(lecture_id)
-            server_sha = str(pack["consent_sha256"]) if (pack and (not pack_id or pack.get("pack_id") == pack_id)) else ""
+            server_sha = ""
+            pack = None
+            if pack_id:
+                candidate = self.approved_packs.get(lecture_id)
+                if not candidate or candidate.get("pack_id") != pack_id:
+                    raise ValueError("This Prompt Pack is no longer active for this lecture.")
+                pack = candidate
+                server_sha = str(candidate["consent_sha256"])
             result = import_prompt_pack(
                 self.library,
                 lecture_id,
                 str(message.get("raw_json", "")),
                 server_consent_sha256=server_sha,
             )
-            if pack and (not pack_id or pack.get("pack_id") == pack_id):
+            if pack:
                 self.approved_packs.pop(lecture_id, None)
             self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id, source="pack_import")
         except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
@@ -579,6 +597,7 @@ class Desktop:
                 scrub_secrets(str(error)),
                 lecture=lecture_id,
                 request_id=req_id,
+                pack_id=pack_id,
             )
         finally:
             self.map_busy = False
