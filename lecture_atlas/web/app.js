@@ -46,12 +46,16 @@ function showError() {
   notice('Cannot read the local library. Reopen Lecture Atlas to try again.', true);
 }
 
-async function loadLibrary(selected) {
-  chapters = await read('catalog');
+async function refreshCatalog() {
+  const catalog = await read('catalog');
+  // Imports only append. A late response must not drop a chapter already seen by search.
+  if (catalog.length < chapters.length) return;
+  chapters = catalog;
   $('#known').replaceChildren(...Array.from(new Set(chapters.map(c => c.course)), name => new Option(name)));
   $('#chapters').replaceChildren(...chapters.map(c => {
     const item = element('button', null, 'chapter');
     item.id = `chapter-${c.id}`;
+    item.setAttribute('aria-current', c.id === chapter?.id);
     const meta = [day(c.day)];
     if (c.seconds) meta.push(time(c.seconds));
     if (c.gaps) meta.push(count(c.gaps, 'gap'));
@@ -59,14 +63,18 @@ async function loadLibrary(selected) {
     item.onclick = () => openChapter(c.id).catch(showError);
     return item;
   }));
-  await openChapter(selected ?? chapters[0].id);
+}
+
+async function loadLibrary(selected) {
+  const ticket = ++request;
+  await refreshCatalog();
+  if (ticket === request) await openChapter(selected ?? chapters[0].id);
   search.disabled = false;
   $('#choose').disabled = false;
 }
 
 async function openChapter(id, target) {
   const ticket = ++request;
-  search.value = '';
   if (chapter?.id !== id) {
     const passages = await read(`passages/${id}`);
     if (ticket !== request) return;
@@ -78,6 +86,7 @@ async function openChapter(id, target) {
     audio.removeAttribute('src');
     if (chapter.seconds) audio.src = `audio/${chapter.id}`;
     audio.load();
+    updatePlay();
     $('#player').hidden = !chapter.seconds;
     $('#hint').textContent = chapter.seconds ? 'Select a passage or context point to seek local audio.' :
       'Transcript only · Select a context point to find its passage.';
@@ -88,6 +97,7 @@ async function openChapter(id, target) {
     $(`#chapter-${id}`).scrollIntoView({ block: 'nearest' });
     renderTimeline();
   }
+  search.value = '';
   showPassages();
   if (target) jump(rows.find(p => p.id === target));
   else $('#reader').scrollTop = 0;
@@ -158,6 +168,10 @@ async function filter() {
   if (!query) return showPassages();
   const matches = await read(`search?q=${encodeURIComponent(query)}`);
   if (ticket !== request) return;
+  if (matches.some(hit => !chapters.some(c => c.id === hit.lecture))) {
+    await refreshCatalog();
+    if (ticket !== request) return;
+  }
   $('#reader').scrollTop = 0;
   $('#kicker').textContent = 'Search · All courses';
   $('main h1').textContent = matches.length ? `Results for “${query}”` : 'No matching passages';

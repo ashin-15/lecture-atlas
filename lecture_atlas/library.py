@@ -79,6 +79,7 @@ class Library:
         if extension not in AUDIO:
             raise ValueError("Choose a WAV, MP3, M4A, SRT, VTT or TXT file.")
 
+        speech.check_ready()
         target = self.directory / f"{uuid4().hex}.wav"
         try:
             decode_audio(path, target, run)

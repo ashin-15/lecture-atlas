@@ -24,6 +24,6 @@ _GAP = re.compile(
 def annotate(passage: Passage) -> Passage:
     if passage.tag:
         return passage
-    if _GAP.search(passage.text):
+    if _GAP.search(" ".join(passage.text.split())):
         return replace(passage, tag="Gap")
     return passage

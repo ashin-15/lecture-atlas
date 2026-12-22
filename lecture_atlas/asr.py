@@ -16,6 +16,8 @@ SETUP = "Local English transcription needs faster-whisper and base.en. Run ./set
 
 
 class TranscriptionHook(Protocol):
+    def check_ready(self) -> None: ...
+
     def transcribe(self, audio: Path) -> list[Passage]: ...
 
 
@@ -23,12 +25,14 @@ class FasterWhisper:
     def __init__(self, run=subprocess.run):
         self.run = run
 
-    def transcribe(self, audio: Path) -> list[Passage]:
-        python = VENV / "bin/python"
-        if not python.is_file() or not (VENV / "base.en/tokenizer.json").is_file():
+    def check_ready(self) -> None:
+        if not (VENV / "bin/python").is_file() or not (VENV / "base.en/tokenizer.json").is_file():
             raise ValueError(SETUP)
+
+    def transcribe(self, audio: Path) -> list[Passage]:
+        self.check_ready()
         result = self.run(
-            [python, "-m", "lecture_atlas.asr", audio.resolve(), VENV / "base.en"],
+            [VENV / "bin/python", "-m", "lecture_atlas.asr", audio.resolve(), VENV / "base.en"],
             cwd=ROOT,
             env={
                 **os.environ,

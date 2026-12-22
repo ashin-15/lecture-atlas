@@ -23,12 +23,14 @@ class WhisperModel:
         cues = json.loads(sample.read_text())["passages"]
         if length < cues[-1]["end"]:
             raise ValueError("The decoder lost the last passage.")
-        # The stand-in cannot assign a confidence score. Leave the missing chart unrecognized.
+        # Replay two measured scores from SYSTRAN/faster-whisper issue 621;
+        # these exercise the confidence rule, not this narration's recognition accuracy.
+        doubtful, clear = -1.344815, -0.30678143220789295
         segments = (
             SimpleNamespace(
                 start=p["start"],
                 end=p["end"],
-                avg_logprob=None,
+                avg_logprob=doubtful if p["tag"] == "Tentative claim" else clear,
                 text="" if p["tag"] == "Gap" else p["text"],
             )
             for p in cues

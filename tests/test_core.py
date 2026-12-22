@@ -7,7 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -77,8 +77,32 @@ separates the regions by year.
             (10.885, 13.675, "The table on the board\nseparates the regions by year."),
         )
 
+    def test_caption_controls_do_not_interrupt_phrase_search_or_erase_code(self):
+        lecture = self.transcript(
+            "Railways.vtt",
+            """WEBVTT
+
+00:05.515 --> 00:10.385
+<v Lecturer>Compare freight<00:07.000><c.emphasis> costs</c> &amp; timing.</v>
+<v Student>Is <b>x</b> &lt; y? Print &lt;i&gt; and <code>.</v>
+""",
+        )
+        (row,) = self.library.passages(lecture)
+        self.assertEqual(
+            row["text"],
+            "Lecturer: Compare freight costs & timing.\nStudent: Is x < y? Print <i> and <code>.",
+        )
+        self.assertIn(row["id"], [hit["id"] for hit in self.library.search("freight costs")])
+
+    def test_srt_allows_explanatory_arrows_but_not_joined_cues(self):
+        cue = "1\n00:00:05,515 --> 00:00:10,385\nRoute <i>A --> B</i>"
+        lecture = self.transcript("Route.srt", cue)
+        self.assertEqual(self.library.passages(lecture)[0]["text"], "Route A --> B")
+        with self.assertRaises(ValueError):
+            self.transcript("Routes.srt", cue + "\n2\n00:00:14,175 --> 00:00:18,675\nRoute B --> C")
+
     def test_txt_keeps_notes_in_order_without_inventing_timestamps(self):
-        notes = ["Compare north and south.", "The decline may predate the railway."]
+        notes = ["    if cost < previous:", "        print(cost)", "    previous = cost"]
         lecture = self.transcript("Notes.txt", "\n\n".join(notes))
         rows = self.library.passages(lecture)
         self.assertEqual(
@@ -99,6 +123,12 @@ separates the regions by year.
         self.assertEqual(
             [p["tag"] for p in self.library.passages(lecture)], ["", "Gap", "Gap", "Gap"]
         )
+
+    def test_wrapped_gap_marker_keeps_its_original_line_breaks(self):
+        marker = "[Board chart\nnot  captured]"
+        lecture = self.transcript("Table.srt", "1\n00:00:10,885 --> 00:00:13,675\n" + marker)
+        (row,) = self.library.passages(lecture)
+        self.assertEqual((row["text"], row["tag"]), (marker, "Gap"))
 
     def test_invalid_caption_does_not_leave_a_partial_record(self):
         before = self.library.catalog()
@@ -151,19 +181,29 @@ The decline started earlier in some regions.
                 source.unlink()
                 self.assertTrue(self.library.audio(lecture).is_file())
                 rows = self.library.passages(lecture)
+                # Confidence alone must distinguish doubtful words from clear speech.
+                self.assertEqual((rows[1]["text"], rows[1]["tag"]), (cues[1]["text"], "Gap"))
+                self.assertEqual((rows[3]["text"], rows[3]["tag"]), (cues[3]["text"], ""))
                 self.assertEqual(rows[2]["tag"], "Gap")
                 self.assertEqual(rows[2]["text"], "[Unclear speech]")
                 self.assertEqual(rows[2]["start"], cues[2]["start"])
                 self.assertIn(lecture, [p["lecture"] for p in self.library.search("some regions")])
 
-    def test_missing_local_model_explains_setup_and_discards_the_copy(self):
+    def test_missing_local_model_explains_setup_before_decoding(self):
+        decoder = Mock(wraps=subprocess.run)
         with (
             patch.object(asr, "VENV", self.root / "missing"),
             self.assertRaisesRegex(ValueError, "setup-asr"),
         ):
             self.library.import_file(
-                SAMPLES / "math.wav", "MATH 301", "Bounds", "2026-10-16", asr.FasterWhisper()
+                SAMPLES / "math.wav",
+                "MATH 301",
+                "Bounds",
+                "2026-10-16",
+                asr.FasterWhisper(),
+                run=decoder,
             )
+        decoder.assert_not_called()
         self.assertEqual(list(self.library.directory.glob("*.wav")), [])
 
     def test_http_seek_returns_exact_partial_audio_and_rejects_past_end(self):
