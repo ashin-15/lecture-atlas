@@ -22,13 +22,12 @@ from .providers import (
     PROVIDER_CATALOG,
     ChatGPTPlanClient,
     ProviderError,
-    _CallbackResult,
     _start_loopback_callback,
     make_pkce_pair,
     validate_loopback_url,
 )
 from .server import serve
-from .vault import AccountMeta, AccountVault
+from .vault import AccountMeta, AccountVault, scrub_secrets
 
 
 class ImportJob:
@@ -64,8 +63,13 @@ class Desktop:
         self.library = library
         self.url = url
         self.vault = vault if vault is not None else AccountVault(library.directory)
-        self.pending = self.job = None
+        self.pending = None
+        self.job = None
+        self.import_thread = None
         self.map_busy = False
+        self.login_busy = False
+        self.selection_epoch = 0
+        self.approved_packs: dict[int, dict] = {}
         self.window = Gtk.Window(title="Lecture Atlas")
         self.window.set_default_size(1280, 840)
         self.window.set_size_request(820, 540)
@@ -116,7 +120,10 @@ class Desktop:
             chooser.destroy()
 
     def accounts_payload(self) -> dict:
-        state = self.vault.public_state()
+        try:
+            state = self.vault.public_state()
+        except (ValueError, OSError) as error:
+            state = {"vault_backend": self.vault.backend_name, "selected_id": None, "accounts": [], "error": scrub_secrets(str(error))}
         state["catalog"] = list(PROVIDER_CATALOG)
         return state
 
@@ -139,25 +146,48 @@ class Desktop:
                     audio=self.pending.suffix.lower() in AUDIO,
                 )
         elif action == "import" and self.pending and not self.job:
+            # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None
-            self.job = ImportJob()
-            Thread(target=self.import_file, args=(path, message, self.job), daemon=True).start()
+            job = ImportJob()
+            self.job = job
+            self.import_thread = Thread(target=self.import_file, args=(path, message, job))
+            self.import_thread.start()
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
         elif action == "select_account":
             self._handle_select_account(message.get("id"))
+        elif action == "select_model":
+            self._handle_select_model(message.get("id", ""), message.get("model", ""))
         elif action == "connect_local":
             self._handle_connect_local(message.get("endpoint", ""), message.get("model", ""))
         elif action == "connect_prompt_pack":
             self._handle_connect_prompt_pack()
         elif action == "connect_chatgpt":
-            Thread(target=self._handle_connect_chatgpt, daemon=True).start()
+            if self.login_busy:
+                self.notify("account_error", "A ChatGPT sign-in is already waiting for your browser.")
+                return
+            self.login_busy = True
+            epoch = self.selection_epoch
+            existing_id = message.get("account_id")
+            Thread(target=self._handle_connect_chatgpt, args=(epoch, existing_id), daemon=True).start()
         elif action == "disconnect_account":
             self._handle_disconnect_account(message.get("id", ""))
+        elif action == "open_usage":
+            usage_url = next(
+                (p.get("usage_url") for p in PROVIDER_CATALOG if p["id"] == "chatgpt_plan"),
+                "",
+            )
+            if usage_url and not webbrowser.open(usage_url):
+                self.notify("account_error", f"Could not open browser. Visit {usage_url} to view ChatGPT usage.")
         elif action == "preview_consent":
-            self._handle_preview_consent(message.get("lecture"), message.get("options"))
+            self._handle_preview_consent(
+                message.get("lecture"),
+                message.get("options"),
+                message.get("request_id"),
+            )
         elif action == "run_map":
             if self.map_busy:
+                self.notify("consent_error", "A mapping request is already running.")
                 return
             self.map_busy = True
             Thread(target=self._handle_run_map, args=(message,), daemon=True).start()
@@ -165,16 +195,19 @@ class Desktop:
             self._handle_import_prompt_pack(
                 message.get("lecture"),
                 message.get("raw_json", ""),
-                message.get("consent_sha256", ""),
             )
-        elif action == "copy_text":
-            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            clipboard.set_text(str(message.get("text", "")), -1)
-            clipboard.store()
-            self.notify("copied")
+        elif action == "copy_pack":
+            self._handle_copy_pack(message.get("lecture"))
+        elif action == "clear_pack":
+            try:
+                lid = int(message.get("lecture"))
+            except (TypeError, ValueError):
+                return
+            self.approved_packs.pop(lid, None)
 
     def _handle_select_account(self, account_id):
         try:
+            self.selection_epoch += 1
             if account_id in (None, "", "offline"):
                 if account_id == "offline":
                     self.vault.upsert_account(
@@ -193,21 +226,28 @@ class Desktop:
             else:
                 self.vault.select(str(account_id))
             self.notify("accounts", self.accounts_payload())
-        except ValueError as error:
-            self.notify("error", str(error))
+        except (ValueError, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
+
+    def _handle_select_model(self, account_id: str, model: str):
+        try:
+            self.vault.update_model(str(account_id), str(model).strip())
+            self.notify("accounts", self.accounts_payload())
+        except (ValueError, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_local(self, endpoint: str, model: str):
         try:
             safe_url = validate_loopback_url(endpoint)
             model_name = model.strip() or "local-model"
-            account_id = "local_model"
+            self.selection_epoch += 1
             self.vault.upsert_account(
                 AccountMeta(
-                    id=account_id,
+                    id="local_model",
                     provider="local_model",
                     label=f"Local model ({model_name})",
                     status="connected",
-                    billing_note="$0 · stays on device",
+                    billing_note="$0 · stays on device unless forwarded",
                     usage_note=safe_url,
                     endpoint=safe_url,
                     model=model_name,
@@ -215,111 +255,207 @@ class Desktop:
                 select=True,
             )
             self.notify("accounts", self.accounts_payload())
-        except ValueError as error:
-            self.notify("error", str(error))
+        except (ValueError, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_prompt_pack(self):
-        self.vault.upsert_account(
-            AccountMeta(
-                id="prompt_pack",
-                provider="prompt_pack",
-                label="Claude Prompt Pack (manual)",
-                status="connected",
-                billing_note="$0 extra · zero stored tokens",
-                usage_note="Copy redacted prompt and import JSON reply",
-            ),
-            select=True,
-        )
-        self.notify("accounts", self.accounts_payload())
+        try:
+            self.selection_epoch += 1
+            self.vault.upsert_account(
+                AccountMeta(
+                    id="prompt_pack",
+                    provider="prompt_pack",
+                    label="Claude Prompt Pack (manual)",
+                    status="connected",
+                    billing_note="$0 extra · zero stored tokens",
+                    usage_note="Copy approved prompt and import JSON reply",
+                ),
+                select=True,
+            )
+            self.notify("accounts", self.accounts_payload())
+        except (ValueError, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
 
-    def _handle_connect_chatgpt(self):
-        callback_result = _CallbackResult()
+    def _handle_connect_chatgpt(self, start_epoch: int, existing_id: str | None = None):
         server = None
         try:
             client = ChatGPTPlanClient()
-            server, redirect_uri = _start_loopback_callback(callback_result)
-            client_id = client.register_client(redirect_uri)
-            verifier, challenge = make_pkce_pair()
+            existing = self.vault.get_account(existing_id) if existing_id else None
+            existing_secret = self.vault.get_secret(existing_id) if existing and existing.credential_backend else None
+            existing_client_id = existing.client_id if existing else None
+            id_token_hint = (existing_secret or {}).get("id_token") or None
+
             state = secrets.token_urlsafe(24)
+            nonce = secrets.token_urlsafe(24)
+            verifier, challenge = make_pkce_pair()
+            server, redirect_uri, callback_result = _start_loopback_callback(state)
             auth_url = client.build_authorize_url(
-                client_id=client_id,
                 redirect_uri=redirect_uri,
+                ext_agent_host_id=self.vault.host_id(),
                 state=state,
+                nonce=nonce,
                 code_challenge=challenge,
+                existing_client_id=existing_client_id,
+                id_token_hint=id_token_hint,
             )
-            webbrowser.open(auth_url)
-            code = client.wait_for_callback(state, callback_result, timeout=180.0)
+            if not webbrowser.open(auth_url):
+                raise ProviderError("Could not open your browser for Sign in with ChatGPT.")
+            code, issued_client_id, resource = client.wait_for_callback(callback_result, timeout=180.0)
             secret_record, identity = client.exchange_code(
-                client_id=client_id,
+                client_id=issued_client_id,
                 code=code,
                 redirect_uri=redirect_uri,
                 code_verifier=verifier,
+                resource=resource,
+                expected_nonce=nonce,
             )
-            account_id = f"chatgpt:{identity['sub']}"
-            label = identity["email"] or identity["name"] or "ChatGPT plan"
+            models = client.fetch_models(secret_record["access_token"])
+            # Key registrations by verified identity AND issued client so workspaces never collide.
+            account_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
+            label_id = identity["email"] or identity["name"] or identity["sub"][:12]
+            short_client = issued_client_id[:8]
+            should_select = self.selection_epoch == start_epoch
             self.vault.upsert_account(
                 AccountMeta(
                     id=account_id,
                     provider="chatgpt_plan",
-                    label=f"ChatGPT plan ({label})",
+                    label=f"ChatGPT plan ({label_id} · {short_client})",
                     status="connected",
                     billing_note="Shares ChatGPT plan allowance; may draw enabled credits. Text only (store=false).",
-                    usage_note=identity["plan"],
-                    identity=label,
+                    usage_note=f"{identity['plan']} · {models[0]}",
+                    identity=label_id,
+                    client_id=issued_client_id,
                     scopes=identity["scopes"],
-                    model=client.config.model,
+                    available_models=models,
+                    model=models[0],
+                    expires_at=identity["expires_at"],
                 ),
                 secret_payload=secret_record,
-                select=True,
+                select=should_select,
             )
             GLib.idle_add(self.notify, "accounts", self.accounts_payload())
+            GLib.idle_add(
+                self.notify,
+                "account_notice",
+                "ChatGPT plan connected." if should_select else "ChatGPT plan connected without replacing your current selection.",
+            )
         except (ProviderError, ValueError, OSError) as error:
-            GLib.idle_add(self.notify, "error", str(error))
+            GLib.idle_add(self.notify, "account_error", scrub_secrets(str(error)))
         finally:
+            self.login_busy = False
             if server is not None:
                 server.shutdown()
                 server.server_close()
 
     def _handle_disconnect_account(self, account_id: str):
         try:
+            acct = self.vault.get_account(account_id)
+            notice_text = "Account disconnected."
+            if acct and acct.provider == "chatgpt_plan" and acct.credential_backend:
+                try:
+                    secret = self.vault.get_secret(account_id) or {}
+                    refresh_token = str(secret.get("refresh_token", ""))
+                    client_id = str(secret.get("client_id") or acct.client_id)
+                    if refresh_token:
+                        _, detail = ChatGPTPlanClient().revoke_refresh_token(
+                            client_id=client_id,
+                            refresh_token=refresh_token,
+                        )
+                        notice_text = detail
+                except (ProviderError, ValueError, OSError):
+                    notice_text = "Removed locally only; remote revocation could not be reached."
+            self.selection_epoch += 1
             self.vault.disconnect(account_id)
             self.notify("accounts", self.accounts_payload())
+            self.notify("account_notice", notice_text)
         except (ValueError, OSError) as error:
-            self.notify("error", str(error))
+            self.notify("account_error", scrub_secrets(str(error)))
 
-    def _handle_preview_consent(self, lecture_id, options):
+    def _handle_preview_consent(self, lecture_id, options, request_id):
         try:
             preview = prepare_consent_preview(self.library, int(lecture_id), options)
-            self.notify("consent_preview", preview.to_dict())
+            payload = preview.to_dict()
+            payload["request_id"] = request_id
+            self.notify("consent_preview", payload)
         except (ValueError, TypeError, sqlite3.Error) as error:
-            self.notify("error", str(error))
+            self.notify("consent_error", scrub_secrets(str(error)))
 
     def _handle_run_map(self, message: dict):
+        lecture_id = None
+        req_id = message.get("request_id")
         try:
+            lecture_id = int(message["lecture"])
             result = run_mapping(
                 self.library,
                 self.vault,
-                int(message["lecture"]),
+                lecture_id,
                 account_id=message.get("account_id"),
                 redaction_options=message.get("options"),
                 approved_sha256=str(message.get("approved_sha256", "")),
+                expected_provider=str(message.get("expected_provider", "")),
+                expected_endpoint=str(message.get("expected_endpoint", "")),
+                expected_model=str(message.get("expected_model", "")),
+                sharing_confirmed=bool(message.get("sharing_confirmed", False)),
             )
             if isinstance(result, dict) and result.get("kind") == "prompt_pack":
-                GLib.idle_add(self.notify, "prompt_pack_ready", result["pack"])
+                self.approved_packs[lecture_id] = result["pack"]
+                GLib.idle_add(
+                    self.notify,
+                    "prompt_pack_ready",
+                    result["pack"],
+                    lecture=lecture_id,
+                    request_id=req_id,
+                )
             else:
-                GLib.idle_add(self.notify, "mapped", result)
+                GLib.idle_add(
+                    self.notify,
+                    "mapped",
+                    result,
+                    lecture=lecture_id,
+                    request_id=req_id,
+                )
         except (ProviderError, ValueError, TypeError, sqlite3.Error) as error:
-            GLib.idle_add(self.notify, "map_error", str(error))
+            GLib.idle_add(
+                self.notify,
+                "map_error",
+                scrub_secrets(str(error)),
+                lecture=lecture_id,
+                request_id=req_id,
+            )
             GLib.idle_add(self.notify, "accounts", self.accounts_payload())
         finally:
             self.map_busy = False
 
-    def _handle_import_prompt_pack(self, lecture_id, raw_json: str, consent_sha256: str):
+    def _handle_copy_pack(self, lecture_id):
         try:
-            result = import_prompt_pack(self.library, int(lecture_id), raw_json, consent_sha256)
-            self.notify("mapped", result)
+            lid = int(lecture_id)
+        except (TypeError, ValueError):
+            self.notify("pack_error", "Open an approved Prompt Pack for this lecture before copying.")
+            return
+        pack = self.approved_packs.get(lid)
+        if not pack or not pack.get("prompt_text"):
+            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.")
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(str(pack["prompt_text"]), -1)
+        clipboard.store()
+        self.notify("copied", lecture=lid)
+
+    def _handle_import_prompt_pack(self, lecture_id, raw_json: str):
+        try:
+            lid = int(lecture_id)
+            pack = self.approved_packs.get(lid)
+            expected_sha = str(pack["consent_sha256"]) if pack else ""
+            result = import_prompt_pack(
+                self.library,
+                lid,
+                raw_json,
+                expected_sha256=expected_sha,
+            )
+            self.approved_packs.pop(lid, None)
+            self.notify("mapped", result, lecture=lid)
         except (ProviderError, ValueError, TypeError, sqlite3.Error) as error:
-            self.notify("error", str(error))
+            self.notify("pack_error", scrub_secrets(str(error)))
 
     def import_file(self, path, message, job):
         try:
@@ -332,25 +468,32 @@ class Desktop:
                 run=job.run,
             )
         except ValueError as error:
-            GLib.idle_add(self.notify, "error", str(error))
+            GLib.idle_add(self._finish_import, job, "import_error", str(error))
         except (OSError, sqlite3.Error, wave.Error, EOFError):
             GLib.idle_add(
-                self.notify,
-                "error",
+                self._finish_import,
+                job,
+                "import_error",
                 "Cannot import this file. Check its format, FFmpeg and available disk space.",
             )
         else:
-            GLib.idle_add(self.notify, "imported", lecture)
+            GLib.idle_add(self._finish_import, job, "imported", lecture)
+
+    def _finish_import(self, job, event, value):
+        if self.job is job:
+            self.job = None
+            self.import_thread = None
+        self.notify(event, value)
 
     def notify(self, event, value=None, **details):
-        if event in ("imported", "error"):
-            self.job = None
         payload = json.dumps(dict(event=event, value=value, **details))
         self.view.evaluate_javascript(f"window.receive({payload})", -1)
 
     def close(self, *_):
         if self.job:
             self.job.cancel()
+        if self.import_thread and self.import_thread.is_alive():
+            self.import_thread.join(timeout=5.0)
         Gtk.main_quit()
 
 

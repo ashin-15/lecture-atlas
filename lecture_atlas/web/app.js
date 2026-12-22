@@ -8,9 +8,13 @@ const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
 const packDialog = $('#pack-dialog');
 const fields = $('#details').elements;
+
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
-let currentMap = null, contextTab = 'timeline', consentPreview = null, activePackDigest = '';
+let currentMap = null, contextTab = 'timeline';
+let previewRequest = 0, consentPreview = null, consentBinding = null;
+let mapRequest = 0, activePackLecture = null;
+let importBusy = false, loginBusy = false;
 
 function element(tag, text, style) {
   const item = document.createElement(tag);
@@ -21,8 +25,13 @@ function element(tag, text, style) {
 
 function time(seconds) {
   if (seconds == null) return 'Untimed';
-  const whole = Math.floor(seconds);
-  return [Math.floor(whole / 60), whole % 60].map(n => String(n).padStart(2, '0')).join(':');
+  const totalMs = Math.max(0, Math.round(seconds * 1000));
+  const mins = Math.floor(totalMs / 60000);
+  const rem = totalMs % 60000;
+  const secs = Math.floor(rem / 1000);
+  const ms = rem % 1000;
+  const base = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return ms ? `${base}.${String(ms).padStart(3, '0')}` : base;
 }
 
 function day(date) {
@@ -40,6 +49,13 @@ function notice(message, error = false, busy = false) {
   $('#notice').classList.toggle('error', error);
   $('#notice span').textContent = message;
   $('#notice button').hidden = busy;
+}
+
+function dialogFeedback(selector, message, error = false) {
+  const el = $(selector);
+  el.hidden = !message;
+  el.textContent = message || '';
+  el.classList.toggle('error', error);
 }
 
 async function read(url) {
@@ -65,17 +81,72 @@ function updateAccountChip() {
     return;
   }
   const short = {
-    chatgpt_plan: 'ChatGPT',
-    local_model: 'Local LLM',
+    chatgpt_plan: acct.model ? `ChatGPT · ${acct.model}` : 'ChatGPT',
+    local_model: acct.model ? `Local · ${acct.model}` : 'Local LLM',
     prompt_pack: 'Prompt Pack',
     offline: 'Offline map'
   }[acct.provider] || acct.label;
   chip.textContent = short;
 }
 
+function renderProviderGrid() {
+  const grid = $('#provider-grid');
+  const catalog = accountState.catalog || [];
+  grid.replaceChildren(...catalog.map(entry => {
+    const card = element('section', null, 'setup-card');
+    card.append(element('h3', entry.name));
+    card.append(element('p', `${entry.auth_kind} · ${entry.cost}`));
+    card.append(element('p', entry.privacy_note, 'muted-small'));
+    if (entry.id === 'chatgpt_plan') {
+      const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
+      btn.type = 'button';
+      btn.disabled = loginBusy;
+      btn.onclick = () => {
+        loginBusy = true;
+        btn.disabled = true;
+        btn.textContent = 'Waiting for browser…';
+        dialogFeedback('#account-feedback', 'Waiting for Sign in with ChatGPT in your browser…', false);
+        send({ action: 'connect_chatgpt' });
+      };
+      card.append(btn);
+    } else if (entry.id === 'local_model') {
+      const urlLabel = element('label', 'Loopback URL');
+      const urlInput = element('input');
+      urlInput.id = 'local-url';
+      urlInput.type = 'url';
+      urlInput.placeholder = 'http://127.0.0.1:11434/v1';
+      urlLabel.append(urlInput);
+      const modelLabel = element('label', 'Model name');
+      const modelInput = element('input');
+      modelInput.id = 'local-model';
+      modelInput.type = 'text';
+      modelInput.placeholder = 'llama3.2';
+      modelLabel.append(modelInput);
+      const btn = element('button', 'Save local model');
+      btn.type = 'button';
+      btn.onclick = () => send({ action: 'connect_local', endpoint: urlInput.value, model: modelInput.value });
+      card.append(urlLabel, modelLabel, btn);
+    } else if (entry.id === 'prompt_pack') {
+      const btn = element('button', 'Use manual Prompt Pack');
+      btn.type = 'button';
+      btn.onclick = () => send({ action: 'connect_prompt_pack' });
+      card.append(btn);
+    } else if (entry.id === 'offline') {
+      const btn = element('button', 'Use offline grouping');
+      btn.type = 'button';
+      btn.onclick = () => send({ action: 'select_account', id: 'offline' });
+      card.append(btn);
+    }
+    return card;
+  }));
+}
+
 function renderAccounts() {
   updateAccountChip();
   $('#vault-badge').textContent = accountState.vault_backend ? `Vault: ${accountState.vault_backend}` : 'Vault ready';
+  if (accountState.error) dialogFeedback('#account-feedback', accountState.error, true);
+  renderProviderGrid();
+
   const list = $('#account-list');
   if (!accountState.accounts.length) {
     list.replaceChildren(element('p', 'No account connected or selected. Pick an option below to configure mapping.', 'empty-note'));
@@ -89,12 +160,32 @@ function renderAccounts() {
     title.append(element('span', acct.status, 'tag' + (acct.status === 'error' ? ' caveat' : '')));
     info.append(title);
     info.append(element('small', [acct.usage_note, acct.billing_note].filter(Boolean).join(' · ')));
+    if (acct.available_models && acct.available_models.length) {
+      const selWrap = element('label', 'Model: ', 'inline-select');
+      const sel = element('select');
+      acct.available_models.forEach(slug => {
+        const opt = new Option(slug, slug, false, slug === acct.model);
+        sel.append(opt);
+      });
+      sel.onchange = () => send({ action: 'select_model', id: acct.id, model: sel.value });
+      selWrap.append(sel);
+      info.append(selWrap);
+    }
     if (acct.last_error) info.append(element('small', acct.last_error, 'warn-text'));
+
     const actions = element('div', null, 'account-actions');
+    if (acct.provider === 'chatgpt_plan') {
+      const usageBtn = element('button', 'Usage');
+      usageBtn.type = 'button';
+      usageBtn.onclick = () => send({ action: 'open_usage' });
+      actions.append(usageBtn);
+    }
     const useBtn = element('button', acct.id === accountState.selected_id ? 'Selected' : 'Use');
+    useBtn.type = 'button';
     useBtn.disabled = acct.id === accountState.selected_id;
     useBtn.onclick = () => send({ action: 'select_account', id: acct.id });
     const discBtn = element('button', 'Disconnect');
+    discBtn.type = 'button';
     discBtn.onclick = () => send({ action: 'disconnect_account', id: acct.id });
     actions.append(useBtn, discBtn);
     row.append(info, actions);
@@ -104,6 +195,7 @@ function renderAccounts() {
 
 async function refreshCatalog() {
   const catalog = await read('catalog');
+  // Imports only append. A late response must not drop a chapter already seen by search.
   if (catalog.length < chapters.length) return;
   chapters = catalog;
   $('#known').replaceChildren(...Array.from(new Set(chapters.map(c => c.course)), name => new Option(name)));
@@ -125,15 +217,26 @@ async function loadLibrary(selected) {
   await refreshCatalog();
   if (ticket === request) await openChapter(selected ?? chapters[0].id);
   search.disabled = false;
-  $('#choose').disabled = false;
+  $('#choose').disabled = importBusy;
   $('#open-accounts').disabled = false;
   $('#open-mapper').disabled = false;
   send({ action: 'accounts_state' });
 }
 
+function clearPackState() {
+  if (activePackLecture != null) send({ action: 'clear_pack', lecture: activePackLecture });
+  activePackLecture = null;
+  $('#pack-prompt').value = '';
+  $('#pack-reply').value = '';
+  dialogFeedback('#pack-feedback', '');
+}
+
 async function openChapter(id, target) {
   const ticket = ++request;
   if (chapter?.id !== id) {
+    clearPackState();
+    if (consentDialog.open) consentDialog.close();
+    if (packDialog.open) packDialog.close();
     const [passages, mapData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
@@ -203,7 +306,7 @@ function renderConceptMap() {
     return;
   }
   const summary = element('div', null, 'map-summary');
-  summary.append(element('small', `${currentMap.provider} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged`));
+  summary.append(element('small', `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged`));
   const items = [summary];
   currentMap.nodes.forEach(node => {
     const card = element('div', null, 'map-node' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : ''));
@@ -217,8 +320,9 @@ function renderConceptMap() {
       const btn = element('button', null, 'span-link');
       btn.append(element('time', time(span.start)));
       btn.append(element('span', span.verified ? 'Verified source' : 'Flagged span'));
-      btn.disabled = !target;
-      if (target) btn.onclick = () => jump(target);
+      // Never activate invented/flagged links; seek exact displayed span time when verified.
+      btn.disabled = !span.verified || !target;
+      if (span.verified && target) btn.onclick = () => jump(target, span.start);
       card.append(btn);
     });
     (node.qualifications || []).forEach(q => {
@@ -226,12 +330,12 @@ function renderConceptMap() {
       const btn = element('button', null, 'span-link qual');
       btn.append(element('time', time(q.start)));
       btn.append(element('span', `Qualification: ${q.quote.slice(0, 44)}${q.quote.length > 44 ? '…' : ''}`));
-      btn.disabled = !target;
-      if (target) btn.onclick = () => jump(target);
+      btn.disabled = !q.verified || !target;
+      if (q.verified && target) btn.onclick = () => jump(target, q.start);
       card.append(btn);
     });
     (node.gaps || []).forEach(g => {
-      card.append(element('small', `Gap flag: ${g.note || 'Missing material'}`, 'warn-text'));
+      card.append(element('small', `Gap flag: ${g.note || 'Missing material'}${g.verified === false ? ' (unverified)' : ''}`, 'warn-text'));
     });
     (node.issues || []).forEach(issue => {
       card.append(element('small', issue, 'warn-text'));
@@ -251,6 +355,7 @@ function showPassages() {
 }
 
 function appendMarked(parent, parts) {
+  // Odd parts are FTS matches. Even HTML-like transcript text stays plain text.
   parts.forEach((text, i) => parent.append(i % 2 ? element('mark', text) : text));
 }
 
@@ -305,19 +410,21 @@ function highlight(p) {
   active = p;
 }
 
-function jump(p) {
+function jump(p, exactStart) {
   ++request;
   if (search.value) {
     search.value = '';
     showPassages();
   }
-  if (chapter.seconds && p.start != null) seekTo(p.start);
+  const targetTime = exactStart !== undefined ? exactStart : p.start;
+  if (chapter.seconds && targetTime != null) seekTo(targetTime);
   highlight(p);
   $(`#passage-${p.id}`)?.scrollIntoView({ block: 'nearest' });
   $(`#node-${p.id}`)?.scrollIntoView({ block: 'nearest' });
 }
 
 function seekTo(seconds) {
+  // A search hit can switch recordings before WebKit knows the new duration.
   if (audio.readyState === 0) pendingSeek = seconds;
   else audio.currentTime = seconds;
   meter(seconds);
@@ -378,21 +485,46 @@ function redactionOptions() {
   };
 }
 
+function needsSharingConfirm(acct) {
+  return acct && (acct.provider === 'chatgpt_plan' || acct.provider === 'prompt_pack');
+}
+
+function updateApproveButton() {
+  const ready = Boolean(consentBinding && consentPreview && consentBinding.lecture === chapter?.id);
+  const shareOk = !needsSharingConfirm(consentBinding?.acct) || $('#confirm-sharing').checked;
+  $('#approve-map').disabled = !ready || !shareOk;
+}
+
 function requestPreview() {
   if (!chapter) return;
   const acct = selectedAccount();
+  consentPreview = null;
+  const reqId = ++previewRequest;
+  consentBinding = acct ? {
+    lecture: chapter.id,
+    account_id: acct.id,
+    provider: acct.provider,
+    endpoint: acct.endpoint || '',
+    model: acct.model || '',
+    acct,
+  } : null;
   $('#consent-dest').textContent = acct ?
-    `Destination: ${acct.label} · ${acct.billing_note}` :
+    `Destination: ${acct.label}${acct.model ? ` · model ${acct.model}` : ''} · ${acct.billing_note}` :
     'No account selected. Choose an account or Offline grouping first.';
-  $('#approve-map').disabled = !acct;
+  const showGate = needsSharingConfirm(acct);
+  $('#sharing-gate').hidden = !showGate;
+  if (!showGate) $('#confirm-sharing').checked = false;
   $('#approve-map').textContent = acct?.provider === 'prompt_pack' ? 'Approve & export Prompt Pack' : 'Approve & map';
-  send({ action: 'preview_consent', lecture: chapter.id, options: redactionOptions() });
+  dialogFeedback('#consent-feedback', '');
+  updateApproveButton();
+  send({ action: 'preview_consent', lecture: chapter.id, options: redactionOptions(), request_id: reqId });
 }
 
 for (const sel of ['#red-qa', '#red-emails', '#red-phones', '#red-urls', '#red-ids']) {
   $(sel).onchange = requestPreview;
 }
 $('#red-custom').oninput = requestPreview;
+$('#confirm-sharing').onchange = updateApproveButton;
 
 function send(message) {
   window.webkit.messageHandlers.library.postMessage(JSON.stringify(message));
@@ -401,67 +533,89 @@ function send(message) {
 $('#notice button').onclick = () => notice('');
 $('#choose').onclick = () => send({ action: 'choose' });
 $('#cancel').onclick = () => importDialog.close();
+
 $('#open-accounts').onclick = () => {
+  dialogFeedback('#account-feedback', '');
   send({ action: 'accounts_state' });
   accountsDialog.showModal();
 };
 $('#close-accounts').onclick = () => accountsDialog.close();
-$('#btn-connect-chatgpt').onclick = () => {
-  notice('Waiting for Sign in with ChatGPT in your browser…', false, true);
-  send({ action: 'connect_chatgpt' });
-};
-$('#btn-connect-local').onclick = () => {
-  send({ action: 'connect_local', endpoint: $('#local-url').value, model: $('#local-model').value });
-};
-$('#btn-connect-pack').onclick = () => send({ action: 'connect_prompt_pack' });
-$('#btn-select-offline').onclick = () => send({ action: 'select_account', id: 'offline' });
 
 $('#open-mapper').onclick = () => {
   if (!chapter) return;
+  $('#confirm-sharing').checked = false;
   requestPreview();
   consentDialog.showModal();
 };
-$('#cancel-consent').onclick = () => consentDialog.close();
-$('#open-pack-import').onclick = () => {
+$('#cancel-consent').onclick = () => {
+  previewRequest++;
+  consentPreview = null;
+  consentBinding = null;
   consentDialog.close();
+};
+$('#open-pack-import').onclick = () => {
+  if (!chapter) return;
+  consentDialog.close();
+  // Scope manual import strictly to the active lecture without reusing another chapter's pack.
+  if (activePackLecture !== chapter.id) {
+    clearPackState();
+    activePackLecture = chapter.id;
+  }
   $('#pack-reply').value = '';
+  dialogFeedback('#pack-feedback', '');
   packDialog.showModal();
 };
 $('#approve-map').onclick = () => {
-  const acct = selectedAccount();
-  if (!acct || !consentPreview) return;
+  if (!consentBinding || !consentPreview) return;
+  const reqId = ++mapRequest;
+  const bound = consentBinding;
+  const preview = consentPreview;
   consentDialog.close();
   notice('Mapping approved text… Stopping on error with no automatic switching.', false, true);
   send({
     action: 'run_map',
-    lecture: chapter.id,
-    account_id: acct.id,
+    lecture: bound.lecture,
+    account_id: bound.account_id,
+    expected_provider: bound.provider,
+    expected_endpoint: bound.endpoint,
+    expected_model: bound.model,
     options: redactionOptions(),
-    approved_sha256: consentPreview.sha256,
+    approved_sha256: preview.sha256,
+    sharing_confirmed: $('#confirm-sharing').checked,
+    request_id: reqId,
   });
 };
 
-$('#copy-pack').onclick = () => send({ action: 'copy_text', text: $('#pack-prompt').value });
-$('#close-pack').onclick = () => packDialog.close();
+$('#copy-pack').onclick = () => {
+  if (activePackLecture == null) {
+    dialogFeedback('#pack-feedback', 'No approved Prompt Pack is open for this lecture.', true);
+    return;
+  }
+  send({ action: 'copy_pack', lecture: activePackLecture });
+};
+$('#close-pack').onclick = () => {
+  clearPackState();
+  packDialog.close();
+};
 $('#submit-pack').onclick = () => {
+  if (!chapter) return;
   send({
     action: 'import_prompt_pack',
     lecture: chapter.id,
     raw_json: $('#pack-reply').value,
-    consent_sha256: activePackDigest,
   });
 };
 
 $('#details').onsubmit = event => {
   event.preventDefault();
   importDialog.close();
+  importBusy = true;
   $('#choose').disabled = true;
   notice('Importing locally… You can keep reading.', false, true);
   send({ action: 'import', course: fields.course.value, title: fields.title.value, day: fields.day.value });
 };
 
 window.receive = message => {
-  $('#choose').disabled = false;
   if (message.event === 'selected') {
     $('#filename').textContent = message.name;
     fields.title.value = message.title;
@@ -472,31 +626,72 @@ window.receive = message => {
       'Lecture Atlas saves this transcript locally. Untimed notes keep their original order.';
     importDialog.showModal();
   } else if (message.event === 'imported') {
+    importBusy = false;
+    $('#choose').disabled = false;
     notice('');
     loadLibrary(message.value).catch(showError);
+  } else if (message.event === 'import_error') {
+    importBusy = false;
+    $('#choose').disabled = false;
+    notice(message.value, true);
   } else if (message.event === 'accounts') {
     accountState = message.value;
     renderAccounts();
+    if (consentDialog.open && consentBinding) {
+      const current = selectedAccount();
+      if (!current || current.id !== consentBinding.account_id || current.model !== consentBinding.model || current.endpoint !== consentBinding.endpoint) {
+        requestPreview();
+      }
+    }
+  } else if (message.event === 'account_notice') {
+    loginBusy = false;
+    renderProviderGrid();
+    dialogFeedback('#account-feedback', message.value, false);
+    notice(message.value, false);
+  } else if (message.event === 'account_error') {
+    loginBusy = false;
+    renderProviderGrid();
+    if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
+    else notice(message.value, true);
   } else if (message.event === 'consent_preview') {
+    if (message.value.request_id !== previewRequest || message.value.lecture_id !== chapter?.id) return;
     consentPreview = message.value;
     const totalRedacted = Object.values(consentPreview.redacted_counts).reduce((a, b) => a + b, 0);
     $('#preview-stats').textContent = `${consentPreview.passage_count} passages · ${consentPreview.char_count} chars · ${totalRedacted} redacted`;
     $('#preview-digest').textContent = `sha256: ${consentPreview.sha256.slice(0, 16)}…`;
     $('#consent-preview').textContent = consentPreview.outgoing_text;
+    updateApproveButton();
+  } else if (message.event === 'consent_error') {
+    if (consentDialog.open) dialogFeedback('#consent-feedback', message.value, true);
+    else notice(message.value, true);
   } else if (message.event === 'prompt_pack_ready') {
+    if (message.lecture !== chapter?.id || message.request_id !== mapRequest) return;
     notice('');
-    activePackDigest = message.value.lecture.consent_sha256;
+    activePackLecture = message.lecture;
     $('#pack-prompt').value = message.value.prompt_text;
     $('#pack-reply').value = '';
+    dialogFeedback('#pack-feedback', '');
     packDialog.showModal();
   } else if (message.event === 'mapped') {
+    // Discard stale async results if the user switched to another lecture.
+    if (message.lecture !== chapter?.id) {
+      notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
+      return;
+    }
     notice(`Concept map saved (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
     currentMap = message.value;
-    packDialog.close();
+    if (packDialog.open) {
+      clearPackState();
+      packDialog.close();
+    }
     renderConceptMap();
     setContextTab('map');
   } else if (message.event === 'copied') {
+    dialogFeedback('#pack-feedback', 'Approved Prompt Pack copied to clipboard.', false);
     notice('Approved Prompt Pack copied to clipboard.');
+  } else if (message.event === 'pack_error') {
+    if (packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
+    else notice(message.value, true);
   } else if (message.event === 'map_error') {
     notice(message.value, true);
   } else {

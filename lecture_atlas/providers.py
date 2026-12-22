@@ -1,20 +1,16 @@
 """Supported text-only mapping providers: ChatGPT plan OAuth, loopback local model,
 manual Claude Prompt Pack, and offline deterministic grouping.
-
-Explicitly excluded per LEA-5 and captain's "Use plans and local models" choice:
-- No paid API keys (Claude Console, OpenAI Platform, Gemini API).
-- No inherited credentials from env vars or other apps.
-- No claude.ai OAuth login or native agent wrapping.
-- No automatic switching between providers, accounts, or billing.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import secrets
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,16 +18,25 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Thread
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives import hashes
+
 from .redaction import RedactedPreview
 from .vault import scrub_secrets
 
 CLIENT_NAME = "Lecture Atlas"
+DYNAMIC_CLIENT_ID = "dynamic_agent_client"
 REQUIRED_CHATGPT_SCOPE = "chatgpt.tokens.use.direct"
+CHATGPT_SCOPES = f"openid profile email offline_access resource.invoke {REQUIRED_CHATGPT_SCOPE}"
 DEFAULT_OPENAI_AUTH_BASE = "https://auth.openai.com"
 DEFAULT_OPENAI_API_BASE = "https://api.openai.com"
+DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/codex/settings/usage"
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+CALLBACK_PATH = "/callback"
 
+# Single source of truth for provider picker display and policy facts.
 PROVIDER_CATALOG = (
     {
         "id": "chatgpt_plan",
@@ -39,16 +44,17 @@ PROVIDER_CATALOG = (
         "auth_kind": "Sign in with ChatGPT (PKCE)",
         "cost": "$0 extra on eligible plan",
         "billing_note": "Shares ChatGPT plan allowance and may draw enabled credits. Text only (store=false).",
-        "privacy_note": "Approved redacted text goes to OpenAI Responses API with store=false. Audio never leaves device.",
+        "privacy_note": "Approved prompt text goes to OpenAI Responses API with store=false. Confirm sharing permission and no prohibited children's data before sending.",
+        "usage_url": DEFAULT_CHATGPT_USAGE_URL,
         "requires_credentials": True,
     },
     {
         "id": "local_model",
         "name": "Local model",
         "auth_kind": "Loopback URL only (no key)",
-        "cost": "$0 · stays on device",
-        "billing_note": "Runs on your loopback server (127.0.0.1 / localhost / ::1). Zero external fees.",
-        "privacy_note": "Approved redacted text stays on this computer.",
+        "cost": "$0 · stays on device unless forwarded",
+        "billing_note": "Calls your loopback server (127.0.0.1 / localhost / ::1). Zero app fees.",
+        "privacy_note": "Loopback stays on this computer unless your local server itself forwards requests elsewhere.",
         "requires_credentials": False,
     },
     {
@@ -56,8 +62,8 @@ PROVIDER_CATALOG = (
         "name": "Claude Prompt Pack",
         "auth_kind": "Manual copy-paste / JSON import",
         "cost": "$0 extra · zero stored tokens",
-        "billing_note": "Uses your own Claude.ai or other chat outside this app. Lecture Atlas stores no Claude login.",
-        "privacy_note": "Only text you explicitly approve and copy leaves Lecture Atlas.",
+        "billing_note": "Uses your own Claude.ai or other chat outside this app. Stores no Claude login.",
+        "privacy_note": "Approved prompt is placed on your clipboard only when you click Copy. Confirm sharing permission and no prohibited children's data first.",
         "requires_credentials": False,
     },
     {
@@ -65,31 +71,56 @@ PROVIDER_CATALOG = (
         "name": "Offline grouping",
         "auth_kind": "Built-in rules (no network)",
         "cost": "$0 · 100% offline",
-        "billing_note": "Local rule-based section grouping with zero AI calls or accounts.",
+        "billing_note": "Local rule-based grouping with zero AI calls or accounts.",
         "privacy_note": "Nothing leaves this computer.",
         "requires_credentials": False,
     },
 )
 
-MAPPER_INSTRUCTIONS = (
-    "Return ONLY valid JSON matching the schema below. Stay strictly faithful to the lecture text. "
-    "Do NOT invent claims, links, tutoring questions, or quizzes. Preserve lecturer caveats, "
-    "uncertainty, and missing-material gaps. Every span and qualification MUST cite an existing "
-    "passage_id and a verbatim quote substring from that passage.\n"
-    'Schema: {"concepts": [{"title": str, "summary": str, '
-    '"kind": "claim"|"definition"|"example"|"caveat"|"gap", '
-    '"spans": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
-    '"qualifications": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str, "relation": str}], '
-    '"gaps": [{"passage_id": int, "note": str}]}]}'
-)
+
+class ProviderError(RuntimeError):
+    """Safe, bounded error raised without retrying or switching providers/accounts."""
+
+    def __init__(self, message: str, *, status: int | None = None, secrets_to_scrub: tuple[str, ...] = ()):
+        super().__init__(scrub_secrets(message, secrets_to_scrub))
+        self.status = status
 
 
-def _no_proxy_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProviderError(
+            f"Refusing HTTP {code} redirect. Requests never follow redirects.",
+            status=code,
+        )
+
+
+def _no_proxy_no_redirect_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _verify_resolves_to_loopback(host: str) -> None:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve loopback host '{host}'.") from exc
+        if not infos:
+            raise ValueError(f"Loopback host '{host}' did not resolve to any address.")
+        for info in infos:
+            resolved = ipaddress.ip_address(info[4][0])
+            if not resolved.is_loopback:
+                raise ValueError(
+                    f"Host '{host}' resolved to non-loopback address {resolved}. Remote hosts are blocked."
+                )
+        return
+    if not ip.is_loopback:
+        raise ValueError(f"Address {ip} is not a loopback address. Remote hosts are blocked.")
 
 
 def validate_loopback_url(raw_url: str) -> str:
-    """Allow only http(s) OpenAI-compatible URLs pointing to a literal loopback host."""
+    """Allow only http(s) URLs whose literal host and DNS resolution stay strictly on loopback."""
     url = raw_url.strip()
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
@@ -101,56 +132,159 @@ def validate_loopback_url(raw_url: str) -> str:
         raise ValueError(
             "Local model URL must point to localhost, 127.0.0.1, or ::1. Remote hosts are blocked."
         )
-    if not parsed.port:
-        port_hint = ""
-    else:
-        port_hint = f":{parsed.port}"
+    _verify_resolves_to_loopback(host)
+    port_hint = f":{parsed.port}" if parsed.port else ""
     display_host = f"[{host}]" if ":" in host else host
-    base = f"{parsed.scheme}://{display_host}{port_hint}{parsed.path}".rstrip("/")
-    return base
+    return f"{parsed.scheme}://{display_host}{port_hint}{parsed.path}".rstrip("/")
 
 
-def _b64url(data: bytes) -> str:
+def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def _b64url_decode(data: str) -> bytes:
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
 def make_pkce_pair() -> tuple[str, str]:
-    verifier = _b64url(secrets.token_bytes(32))
-    challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+    verifier = _b64url_encode(secrets.token_bytes(32))
+    challenge = _b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
     return verifier, challenge
 
 
-def decode_jwt_payload(token: str) -> dict:
-    """Decode JWT claims payload for identity inspection (signature checked at token endpoint)."""
-    parts = token.split(".")
+def _jwk_to_public_key(jwk: dict):
+    kty = jwk.get("kty")
+    if kty == "RSA":
+        n = int.from_bytes(_b64url_decode(jwk["n"]), "big")
+        e = int.from_bytes(_b64url_decode(jwk["e"]), "big")
+        return rsa.RSAPublicNumbers(e, n).public_key()
+    if kty == "EC" and jwk.get("crv") == "P-256":
+        x = int.from_bytes(_b64url_decode(jwk["x"]), "big")
+        y = int.from_bytes(_b64url_decode(jwk["y"]), "big")
+        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    raise ProviderError("Unsupported signing key type in JWKS.")
+
+
+def verify_id_token(
+    id_token: str,
+    *,
+    jwks: dict,
+    expected_issuer: str,
+    expected_audience: str,
+    expected_nonce: str,
+    now: float | None = None,
+    leeway: float = 60.0,
+) -> dict:
+    """Verify JWT signature (RS256/ES256), iss, aud, exp, nonce, and subject claim."""
+    parts = id_token.split(".")
     if len(parts) != 3:
-        raise ValueError("OAuth id_token is not a valid JWT.")
-    padded = parts[1] + "=" * (-len(parts[1]) % 4)
-    data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("OAuth id_token payload must be an object.")
-    return data
+        raise ProviderError("OAuth id_token is not a valid JWT.")
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        signature = _b64url_decode(sig_b64)
+    except Exception as exc:
+        raise ProviderError("OAuth id_token could not be decoded.") from exc
+
+    alg = header.get("alg")
+    if alg not in ("RS256", "ES256"):
+        raise ProviderError(f"Unsupported or unsigned id_token algorithm: {alg!r}.")
+
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise ProviderError("JWKS contains no verification keys.")
+    kid = header.get("kid")
+    candidates = [k for k in keys if not kid or k.get("kid") == kid]
+    if not candidates:
+        raise ProviderError("No matching signing key found in JWKS for id_token.")
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    verified = False
+    for jwk in candidates:
+        try:
+            pub = _jwk_to_public_key(jwk)
+            if alg == "RS256":
+                pub.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+            else:
+                pub.verify(signature, signing_input, ec.ECDSA(hashes.SHA256()))
+            verified = True
+            break
+        except (InvalidSignature, KeyError, ValueError, TypeError):
+            continue
+    if not verified:
+        raise ProviderError("OAuth id_token signature verification failed.")
+
+    iss = str(claims.get("iss", "")).rstrip("/")
+    if iss != expected_issuer.rstrip("/"):
+        raise ProviderError("OAuth id_token issuer does not match the authorization server.")
+
+    aud = claims.get("aud")
+    aud_list = aud if isinstance(aud, list) else [aud]
+    if expected_audience not in aud_list:
+        raise ProviderError("OAuth id_token audience does not match the issued client_id.")
+
+    current = time.time() if now is None else now
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp + leeway < current:
+        raise ProviderError("OAuth id_token is expired or missing expiry.")
+
+    if not expected_nonce or claims.get("nonce") != expected_nonce:
+        raise ProviderError("OAuth id_token nonce mismatch.")
+
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise ProviderError("OAuth id_token is missing a subject claim.")
+
+    return claims
 
 
 class _CallbackResult:
-    def __init__(self):
+    def __init__(self, expected_state: str):
+        self.expected_state = expected_state
         self.done = Event()
         self.code: str | None = None
         self.state: str | None = None
+        self.client_id: str | None = None
+        self.resource: str | None = None
         self.error: str | None = None
 
 
-def _start_loopback_callback(result: _CallbackResult) -> tuple[HTTPServer, str]:
+def _start_loopback_callback(expected_state: str) -> tuple[HTTPServer, str, _CallbackResult]:
+    result = _CallbackResult(expected_state)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != CALLBACK_PATH:
+                self.send_error(404)
+                return
+            if result.done.is_set():
+                self.send_error(409)
+                return
             qs = urllib.parse.parse_qs(parsed.query)
+            got_state = qs.get("state", [None])[0]
+            result.state = got_state
+            if got_state != result.expected_state:
+                body = b"OAuth state mismatch. You can close this window."
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                result.error = "OAuth state mismatch. Sign-in was aborted for safety."
+                result.done.set()
+                return
             result.code = qs.get("code", [None])[0]
-            result.state = qs.get("state", [None])[0]
-            result.error = qs.get("error", [None])[0]
+            result.client_id = qs.get("client_id", [None])[0]
+            result.resource = qs.get("resource", [None])[0]
+            raw_error = qs.get("error", [None])[0]
+            if raw_error:
+                result.error = scrub_secrets(f"Sign-in was cancelled or refused: {raw_error}")
             body = b"Lecture Atlas received the sign-in response. You can close this window."
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -161,23 +295,15 @@ def _start_loopback_callback(result: _CallbackResult) -> tuple[HTTPServer, str]:
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_port}/callback"
+    return server, f"http://127.0.0.1:{server.server_port}{CALLBACK_PATH}", result
 
 
 @dataclass(frozen=True)
 class ChatGPTAuthConfig:
     auth_base: str = DEFAULT_OPENAI_AUTH_BASE
     api_base: str = DEFAULT_OPENAI_API_BASE
-    model: str = "gpt-5"
     client_name: str = CLIENT_NAME
-
-
-class ProviderError(RuntimeError):
-    """Error raised without retrying or switching providers/accounts."""
-
-    def __init__(self, message: str, *, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+    usage_url: str = DEFAULT_CHATGPT_USAGE_URL
 
 
 class ChatGPTPlanClient:
@@ -185,61 +311,71 @@ class ChatGPTPlanClient:
 
     def __init__(self, config: ChatGPTAuthConfig | None = None):
         self.config = config or ChatGPTAuthConfig()
-        self.opener = _no_proxy_opener()
+        self.opener = _no_proxy_no_redirect_opener()
+        self._jwks_cache: dict | None = None
+        self._revocation_endpoint: str | None = None
 
-    def register_client(self, redirect_uri: str) -> str:
-        url = self.config.auth_base.rstrip("/") + "/oauth/register"
-        payload = {
-            "client_name": self.config.client_name,
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "redirect_uris": [redirect_uri],
-            "token_endpoint_auth_method": "none",
-            "scope": f"openid profile email offline_access {REQUIRED_CHATGPT_SCOPE}",
-            "client_type": "dynamic_agent_client",
-        }
-        data = self._post_json(url, payload)
-        client_id = data.get("client_id")
-        if not client_id or not isinstance(client_id, str):
-            raise ProviderError("OAuth registration did not return a client_id.")
-        return client_id
+    def discover(self) -> dict:
+        url = self.config.auth_base.rstrip("/") + "/.well-known/openid-configuration"
+        data = self._get_json(url)
+        if isinstance(data.get("revocation_endpoint"), str):
+            self._revocation_endpoint = data["revocation_endpoint"]
+        return data
+
+    def fetch_jwks(self) -> dict:
+        if self._jwks_cache is not None:
+            return self._jwks_cache
+        jwks_url = self.config.auth_base.rstrip("/") + "/.well-known/jwks.json"
+        try:
+            disc = self.discover()
+            if isinstance(disc.get("jwks_uri"), str):
+                jwks_url = disc["jwks_uri"]
+        except ProviderError:
+            pass
+        jwks = self._get_json(jwks_url)
+        self._jwks_cache = jwks
+        return jwks
 
     def build_authorize_url(
         self,
         *,
-        client_id: str,
         redirect_uri: str,
+        ext_agent_host_id: str,
         state: str,
+        nonce: str,
         code_challenge: str,
+        existing_client_id: str | None = None,
+        id_token_hint: str | None = None,
     ) -> str:
-        params = urllib.parse.urlencode(
-            {
-                "response_type": "code",
-                "client_id": client_id,
-                "redirect_uri": redirect_uri,
-                "scope": f"openid profile email offline_access {REQUIRED_CHATGPT_SCOPE}",
-                "state": state,
-                "code_challenge": code_challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-        return self.config.auth_base.rstrip("/") + f"/oauth/authorize?{params}"
+        params = {
+            "response_type": "code",
+            "client_id": existing_client_id or DYNAMIC_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "scope": CHATGPT_SCOPES,
+            "resource": self.config.api_base.rstrip("/"),
+            "ext_agent_host_id": ext_agent_host_id,
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+        if not existing_client_id:
+            params["agent_name_hint"] = self.config.client_name
+        elif id_token_hint:
+            params["id_token_hint"] = id_token_hint
+        query = urllib.parse.urlencode(params)
+        return self.config.auth_base.rstrip("/") + f"/api/accounts/authorize?{query}"
 
-    def wait_for_callback(
-        self,
-        expected_state: str,
-        callback_result: _CallbackResult,
-        timeout: float = 120.0,
-    ) -> str:
+    def wait_for_callback(self, callback_result: _CallbackResult, timeout: float = 120.0) -> tuple[str, str, str]:
         if not callback_result.done.wait(timeout):
             raise ProviderError("Sign-in timed out before the browser returned.")
         if callback_result.error:
-            raise ProviderError(f"Sign-in was cancelled or refused: {callback_result.error}")
-        if callback_result.state != expected_state:
-            raise ProviderError("OAuth state mismatch. Sign-in was aborted for safety.")
+            raise ProviderError(callback_result.error)
         if not callback_result.code:
             raise ProviderError("OAuth callback did not include an authorization code.")
-        return callback_result.code
+        client_id = callback_result.client_id or DYNAMIC_CLIENT_ID
+        resource = callback_result.resource or self.config.api_base.rstrip("/")
+        return callback_result.code, client_id, resource
 
     def exchange_code(
         self,
@@ -248,70 +384,181 @@ class ChatGPTPlanClient:
         code: str,
         redirect_uri: str,
         code_verifier: str,
+        resource: str,
+        expected_nonce: str,
+        jwks: dict | None = None,
     ) -> tuple[dict, dict]:
-        """Exchange PKCE code and verify identity & chatgpt.tokens.use.direct scope separately."""
-        url = self.config.auth_base.rstrip("/") + "/oauth/token"
-        payload = {
-            "grant_type": "authorization_code",
-            "client_id": client_id,
-            "code": code,
-            "redirect_uri": redirect_uri,
-            "code_verifier": code_verifier,
-        }
-        tokens = self._post_json(url, payload)
+        """Form-post PKCE code to /api/accounts/oauth/token; verify ID token and direct scope."""
+        url = self.config.auth_base.rstrip("/") + "/api/accounts/oauth/token"
+        tokens = self._post_form(
+            url,
+            {
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier,
+                "resource": resource,
+            },
+        )
         access_token = tokens.get("access_token")
         id_token = tokens.get("id_token")
         if not access_token or not isinstance(access_token, str):
             raise ProviderError("Token response did not include an access_token.")
-
-        # Step 1: Verify identity separately from plan token permission.
         if not id_token or not isinstance(id_token, str):
             raise ProviderError("Sign-in did not verify your account identity (missing id_token).")
-        claims = decode_jwt_payload(id_token)
-        subject = claims.get("sub")
-        if not subject:
-            raise ProviderError("Account identity token is missing a subject claim.")
 
-        # Step 2: Verify direct plan usage scope separately from identity.
+        keyset = jwks if jwks is not None else self.fetch_jwks()
+        claims = verify_id_token(
+            id_token,
+            jwks=keyset,
+            expected_issuer=self.config.auth_base,
+            expected_audience=client_id,
+            expected_nonce=expected_nonce,
+        )
+
         raw_scope = str(tokens.get("scope", ""))
         scopes = tuple(s for s in raw_scope.split() if s)
         if REQUIRED_CHATGPT_SCOPE not in scopes:
             raise ProviderError(
-                f"Signed in as {claims.get('email') or subject}, but this account did not grant "
+                f"Signed in as {claims.get('email') or claims['sub']}, but this account did not grant "
                 f"'{REQUIRED_CHATGPT_SCOPE}'. Plan mapping stays disabled."
             )
 
+        expires_in = float(tokens.get("expires_in", 3600))
         secret_record = {
             "access_token": access_token,
-            "refresh_token": tokens.get("refresh_token", ""),
+            "refresh_token": str(tokens.get("refresh_token", "")),
+            "id_token": id_token,
             "client_id": client_id,
-            "token_type": tokens.get("token_type", "Bearer"),
+            "resource": resource,
+            "token_type": str(tokens.get("token_type", "Bearer")),
             "scope": raw_scope,
         }
         identity = {
-            "sub": str(subject),
+            "sub": str(claims["sub"]),
+            "client_id": client_id,
             "email": str(claims.get("email", "")),
             "name": str(claims.get("name", "")),
             "scopes": scopes,
             "plan": str(claims.get("plan_type", "eligible ChatGPT plan")),
+            "expires_at": time.time() + max(0.0, expires_in),
         }
         return secret_record, identity
+
+    def refresh_tokens(
+        self,
+        *,
+        client_id: str,
+        refresh_token: str,
+        resource: str,
+    ) -> tuple[dict, float, tuple[str, ...]]:
+        """Rotate OAuth tokens before expiry using the account's issued client_id."""
+        if not refresh_token:
+            raise ProviderError("No refresh token available. Reconnect your ChatGPT account.")
+        url = self.config.auth_base.rstrip("/") + "/api/accounts/oauth/token"
+        tokens = self._post_form(
+            url,
+            {
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "refresh_token": refresh_token,
+                "resource": resource,
+            },
+            scrub=(refresh_token,),
+        )
+        access_token = tokens.get("access_token")
+        if not access_token or not isinstance(access_token, str):
+            raise ProviderError("Token refresh did not return an access_token.")
+        raw_scope = str(tokens.get("scope", ""))
+        scopes = tuple(s for s in raw_scope.split() if s)
+        expires_in = float(tokens.get("expires_in", 3600))
+        updated = {
+            "access_token": access_token,
+            "refresh_token": str(tokens.get("refresh_token", refresh_token)),
+            "client_id": client_id,
+            "resource": resource,
+            "token_type": str(tokens.get("token_type", "Bearer")),
+            "scope": raw_scope,
+        }
+        return updated, time.time() + max(0.0, expires_in), scopes
+
+    def revoke_refresh_token(self, *, client_id: str, refresh_token: str) -> tuple[bool, str]:
+        """Attempt remote refresh-token revocation; report local-only outcome if unconfirmed."""
+        if not refresh_token:
+            return False, "No refresh token stored; removed locally only."
+        endpoint = self._revocation_endpoint
+        if not endpoint:
+            try:
+                disc = self.discover()
+                endpoint = disc.get("revocation_endpoint")
+            except ProviderError:
+                endpoint = None
+        if not endpoint:
+            endpoint = self.config.auth_base.rstrip("/") + "/oauth/revoke"
+        body = urllib.parse.urlencode(
+            {
+                "token": refresh_token,
+                "token_type_hint": "refresh_token",
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with self.opener.open(req, timeout=15) as resp:
+                ok = resp.status == 200
+            if ok:
+                return True, "Remote session revoked."
+            return False, f"Removed locally only; remote revocation returned HTTP {resp.status}."
+        except urllib.error.HTTPError as err:
+            code = err.code
+            err.close()
+            return False, f"Removed locally only; remote revocation was not confirmed (HTTP {code})."
+        except (ProviderError, urllib.error.URLError, TimeoutError, socket.error):
+            return False, "Removed locally only; remote revocation could not be reached."
+
+    def fetch_models(self, access_token: str) -> tuple[str, ...]:
+        """Fetch eligible model slugs for the signed-in ChatGPT plan account."""
+        url = self.config.api_base.rstrip("/") + "/v1/models"
+        data = self._get_json(url, bearer_token=access_token)
+        items = data.get("data")
+        if not isinstance(items, list):
+            raise ProviderError("Model list response was missing a data array.")
+        slugs = tuple(
+            str(m["id"]).strip()
+            for m in items
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and str(m["id"]).strip()
+        )
+        if not slugs:
+            raise ProviderError("No eligible models are available for this ChatGPT account.")
+        return slugs
 
     def map_text_sse(
         self,
         access_token: str,
         preview: RedactedPreview,
         *,
-        model: str | None = None,
+        model: str,
     ) -> dict:
-        """Call public Responses API with store=false and stream=true (text only)."""
+        """Call Responses API with input array, store=false, stream=true, requiring response.completed."""
+        if not model or not model.strip():
+            raise ProviderError("Select an eligible model before mapping with ChatGPT.")
         url = self.config.api_base.rstrip("/") + "/v1/responses"
         body = {
-            "model": model or self.config.model,
+            "model": model.strip(),
             "store": False,
             "stream": True,
-            "instructions": MAPPER_INSTRUCTIONS,
-            "input": preview.outgoing_text,
+            "input": [
+                {
+                    "role": "user",
+                    "content": preview.outgoing_text,
+                }
+            ],
         }
         req = urllib.request.Request(
             url,
@@ -325,30 +572,61 @@ class ChatGPTPlanClient:
         )
         try:
             with self.opener.open(req, timeout=60) as resp:
-                raw_sse = resp.read().decode("utf-8")
+                text = parse_responses_sse_stream(resp, secrets_to_scrub=(access_token,))
         except urllib.error.HTTPError as err:
             code = err.code
             err.close()
-            msg = scrub_secrets(f"ChatGPT plan request stopped (HTTP {code}). No fallback ran.", (access_token,))
             if code == 429:
                 msg = "ChatGPT plan rate limit or allowance reached (HTTP 429). Stopped with no automatic switching."
             elif code in (401, 403):
                 msg = f"ChatGPT plan access refused (HTTP {code}). Reconnect or pick another option."
-            raise ProviderError(msg, status=code) from None
+            else:
+                msg = f"ChatGPT plan request stopped (HTTP {code}). No fallback ran."
+            raise ProviderError(msg, status=code, secrets_to_scrub=(access_token,)) from None
+        except ProviderError as err:
+            raise ProviderError(
+                str(err), status=err.status, secrets_to_scrub=(access_token,)
+            ) from None
         except (urllib.error.URLError, TimeoutError, socket.error) as err:
             raise ProviderError(
-                scrub_secrets(f"ChatGPT plan connection failed: {err}", (access_token,))
+                f"ChatGPT plan connection failed: {err}",
+                secrets_to_scrub=(access_token,),
             ) from None
 
-        text = parse_responses_sse(raw_sse)
         return _parse_json_object(text, "ChatGPT response")
 
-    def _post_json(self, url: str, payload: dict) -> dict:
+    def _get_json(self, url: str, *, bearer_token: str | None = None) -> dict:
+        headers = {"Accept": "application/json"}
+        scrub = ()
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+            scrub = (bearer_token,)
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        try:
+            with self.opener.open(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            code = err.code
+            err.close()
+            raise ProviderError(
+                f"Request failed (HTTP {code}).", status=code, secrets_to_scrub=scrub
+            ) from None
+        except (urllib.error.URLError, TimeoutError, socket.error) as err:
+            raise ProviderError(f"Connection failed: {err}", secrets_to_scrub=scrub) from None
+        if not isinstance(data, dict):
+            raise ProviderError("Endpoint returned a non-object JSON payload.")
+        return data
+
+    def _post_form(self, url: str, fields: dict[str, str], *, scrub: tuple[str, ...] = ()) -> dict:
+        body = urllib.parse.urlencode(fields).encode("utf-8")
         req = urllib.request.Request(
             url,
-            data=json.dumps(payload).encode("utf-8"),
+            data=body,
             method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
         )
         try:
             with self.opener.open(req, timeout=30) as resp:
@@ -356,21 +634,27 @@ class ChatGPTPlanClient:
         except urllib.error.HTTPError as err:
             code = err.code
             err.close()
-            raise ProviderError(f"OAuth request failed (HTTP {code}).", status=code) from None
+            raise ProviderError(
+                f"OAuth token request failed (HTTP {code}).",
+                status=code,
+                secrets_to_scrub=scrub,
+            ) from None
         except (urllib.error.URLError, TimeoutError, socket.error) as err:
-            raise ProviderError(f"OAuth connection failed: {err}") from None
+            raise ProviderError(f"OAuth connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("OAuth endpoint returned a non-object JSON payload.")
         return data
 
 
-def parse_responses_sse(raw_sse: str) -> str:
-    """Collect text deltas from OpenAI Responses SSE stream."""
+def parse_responses_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -> str:
+    """Incrementally consume Responses SSE events and accept output only on response.completed."""
     chunks: list[str] = []
     completed_text: str | None = None
     event_name = ""
+    completed = False
 
-    for line in raw_sse.splitlines():
+    for raw_line in stream:
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
         if not line.strip():
             event_name = ""
             continue
@@ -386,10 +670,28 @@ def parse_responses_sse(raw_sse: str) -> str:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ProviderError("Malformed JSON in SSE stream. Stopped cleanly.") from exc
-        if event_name == "error" or data.get("type") == "error":
-            err = data.get("error", {})
-            detail = err.get("message") if isinstance(err, dict) else str(err)
-            raise ProviderError(f"ChatGPT stream error: {detail or 'unknown error'}")
+        if not isinstance(data, dict):
+            raise ProviderError("Malformed event payload in SSE stream. Stopped cleanly.")
+
+        evt_type = event_name or str(data.get("type", ""))
+        if evt_type in ("error", "response.failed") or data.get("type") in ("error", "response.failed"):
+            err = data.get("error") or (data.get("response", {}).get("error") if isinstance(data.get("response"), dict) else None)
+            code = err.get("code") if isinstance(err, dict) else ""
+            if code in ("subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable"):
+                raise ProviderError(
+                    "ChatGPT plan usage limit reached or unavailable mid-stream. Stopped with no automatic switching.",
+                    secrets_to_scrub=secrets_to_scrub,
+                )
+            detail = err.get("message") if isinstance(err, dict) else str(err or "stream error")
+            raise ProviderError(
+                f"ChatGPT stream stopped: {detail}",
+                secrets_to_scrub=secrets_to_scrub,
+            )
+        if evt_type == "response.incomplete" or data.get("type") == "response.incomplete":
+            raise ProviderError(
+                "ChatGPT stream stopped incomplete. Existing map was kept.",
+                secrets_to_scrub=secrets_to_scrub,
+            )
         if data.get("type") == "response.output_text.delta":
             delta = data.get("delta", "")
             if isinstance(delta, str):
@@ -398,18 +700,24 @@ def parse_responses_sse(raw_sse: str) -> str:
             text = data.get("text")
             if isinstance(text, str):
                 completed_text = text
+        elif evt_type == "response.completed" or data.get("type") == "response.completed":
+            completed = True
+            break
+
+    if not completed:
+        raise ProviderError("ChatGPT stream ended before response.completed. Existing map was kept.")
 
     final = completed_text if completed_text is not None else "".join(chunks)
     if not final.strip():
-        raise ProviderError("ChatGPT stream ended without text output.")
+        raise ProviderError("ChatGPT stream completed without text output.")
     return final
 
 
 class LocalModelClient:
-    """OpenAI-compatible loopback-only local model client (no API key, no remote calls)."""
+    """OpenAI-compatible loopback-only local model client (no redirects, no API key)."""
 
     def __init__(self):
-        self.opener = _no_proxy_opener()
+        self.opener = _no_proxy_no_redirect_opener()
 
     def map_text(self, base_url: str, model: str, preview: RedactedPreview) -> dict:
         safe_base = validate_loopback_url(base_url)
@@ -424,7 +732,6 @@ class LocalModelClient:
             "model": model.strip() or "local-model",
             "temperature": 0,
             "messages": [
-                {"role": "system", "content": MAPPER_INSTRUCTIONS},
                 {"role": "user", "content": preview.outgoing_text},
             ],
         }
@@ -444,7 +751,7 @@ class LocalModelClient:
                 f"Local model returned HTTP {code}. No fallback provider ran.",
                 status=code,
             ) from None
-        except (urllib.error.URLError, TimeoutError, socket.error) as err:
+        except (urllib.error.URLError, TimeoutError, socket.error):
             raise ProviderError(
                 f"Cannot reach local model at {safe_base}. Start your loopback server and retry."
             ) from None
@@ -459,20 +766,12 @@ class LocalModelClient:
 
 
 def export_prompt_pack(preview: RedactedPreview) -> dict:
-    """Build a manual Claude Prompt Pack from consented, redacted text only."""
+    """Build a manual Claude Prompt Pack carrying only the exact approved text."""
     return {
         "format": "lecture-atlas-prompt-pack/v1",
-        "lecture": {
-            "id": preview.lecture_id,
-            "course": preview.course,
-            "title": preview.lecture_title,
-            "day": preview.day,
-            "seconds": preview.seconds,
-            "consent_sha256": preview.sha256,
-        },
-        "instructions": MAPPER_INSTRUCTIONS,
-        "passages": [p.to_dict() for p in preview.passages],
-        "prompt_text": f"{MAPPER_INSTRUCTIONS}\n\nLECTURE ({preview.course} · {preview.lecture_title}):\n{preview.outgoing_text}",
+        "lecture_id": preview.lecture_id,
+        "consent_sha256": preview.sha256,
+        "prompt_text": preview.outgoing_text,
     }
 
 

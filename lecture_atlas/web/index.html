@@ -84,32 +84,10 @@
       </div>
       <span id="vault-badge" class="badge"></span>
     </div>
+    <p id="account-feedback" class="dialog-feedback" hidden></p>
     <div id="account-list" class="stack"></div>
     <div class="divider"></div>
-    <div class="setup-grid">
-      <section class="setup-card">
-        <h3>ChatGPT plan</h3>
-        <p>Independent Sign in with ChatGPT (PKCE, text only, store=false). Shares your plan allowance and may draw enabled credits.</p>
-        <button type="button" id="btn-connect-chatgpt">Sign in with ChatGPT</button>
-      </section>
-      <section class="setup-card">
-        <h3>Local model (loopback)</h3>
-        <p>OpenAI-compatible server on 127.0.0.1, localhost, or ::1. Remote hosts are blocked.</p>
-        <label>Loopback URL<input id="local-url" type="url" placeholder="http://127.0.0.1:11434/v1"></label>
-        <label>Model name<input id="local-model" type="text" placeholder="llama3.2"></label>
-        <button type="button" id="btn-connect-local">Save local model</button>
-      </section>
-      <section class="setup-card">
-        <h3>Claude Prompt Pack</h3>
-        <p>Manual export and validated JSON import. Stores zero Claude credentials and makes no network calls.</p>
-        <button type="button" id="btn-connect-pack">Use manual Prompt Pack</button>
-      </section>
-      <section class="setup-card">
-        <h3>Offline grouping</h3>
-        <p>Built-in rule-based grouping in class order at $0 with zero network calls or accounts.</p>
-        <button type="button" id="btn-select-offline">Use offline grouping</button>
-      </section>
-    </div>
+    <div id="provider-grid" class="setup-grid"></div>
     <p class="policy-note">Excluded by policy: Claude subscription login, paid Claude/OpenAI/Gemini API keys, and reading credentials from other apps or environment variables. Audio transcription stays strictly local.</p>
     <div class="actions"><button type="button" id="close-accounts">Done</button></div>
   </dialog>
@@ -117,6 +95,7 @@
   <dialog id="consent-dialog" class="wide">
     <h1>Review outgoing text before mapping</h1>
     <p id="consent-dest"></p>
+    <p id="consent-feedback" class="dialog-feedback" hidden></p>
     <div class="redaction-controls">
       <label class="check"><input type="checkbox" id="red-qa" checked> Redact Q&amp;A / student lines</label>
       <label class="check"><input type="checkbox" id="red-emails" checked> Redact emails</label>
@@ -132,7 +111,11 @@
       <span id="preview-digest" class="mono"></span>
     </div>
     <pre id="consent-preview" tabindex="0" aria-label="Exact outgoing text preview"></pre>
-    <p class="policy-note">Local audio never leaves this device. Any names left in the preview above will be sent or copied to the selected destination. Stopping on error never switches providers.</p>
+    <label id="sharing-gate" class="check sharing-confirm" hidden>
+      <input type="checkbox" id="confirm-sharing">
+      I have permission to share this text and it excludes prohibited children's information.
+    </label>
+    <p class="policy-note">Local audio never leaves this device. The preview above is the exact prompt text sent or copied. Stopping on error never switches providers.</p>
     <div class="actions">
       <button type="button" id="cancel-consent">Cancel</button>
       <button type="button" id="open-pack-import">Import Prompt Pack JSON</button>
@@ -142,7 +125,8 @@
 
   <dialog id="pack-dialog" class="wide">
     <h1>Claude Prompt Pack</h1>
-    <p>Copy the approved redacted prompt into your own Claude.ai chat, then paste the returned JSON below to validate every span and timestamp.</p>
+    <p>Copy the approved prompt into your own Claude.ai chat, then paste the returned JSON below to validate every quote and timestamp.</p>
+    <p id="pack-feedback" class="dialog-feedback" hidden></p>
     <div class="pack-section">
       <div class="row-between">
         <strong>1. Approved outgoing prompt</strong>

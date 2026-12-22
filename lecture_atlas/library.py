@@ -146,7 +146,7 @@ class Library:
         from datetime import datetime, timezone
 
         created_at = datetime.now(timezone.utc).isoformat()
-        nodes_json = json.dumps(data["nodes"])
+        nodes_json = json.dumps(data["nodes"], allow_nan=False)
         with self.connect() as db:
             db.execute(
                 """

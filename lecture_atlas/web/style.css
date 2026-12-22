@@ -131,6 +131,12 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .span-link { display: flex; align-items: center; gap: 8px; padding: 5px 8px; font-size: 12px; border-radius: 7px; background: var(--bg); }
 .span-link.qual time { color: var(--warn); }
 .warn-text { color: var(--warn); font-size: 11.5px; }
+.dialog-feedback { margin: 10px 0 0; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--accent); font-size: 12.5px; }
+.dialog-feedback.error { border-color: #945d32; background: #221b19; color: var(--warn); }
+.muted-small { color: var(--muted); font-size: 11.5px; }
+.inline-select { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.inline-select select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.sharing-confirm { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 @media (max-width: 1000px) {
   header { padding-inline: 14px; }
   .brand { font-size: 16px; gap: 6px; }

@@ -78,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = library.passages(lecture)
             else:
                 return self.send_error(404)
-            self.reply("application/json", json.dumps(data).encode())
+            self.reply("application/json", json.dumps(data, allow_nan=False).encode())
         except (BrokenPipeError, ConnectionResetError):
             # WebKit closes an in-flight range when the user seeks or switches chapters.
             return

@@ -1,6 +1,6 @@
 # Lecture Atlas
 
-Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library on the device. It does not use a microphone, a cloud transcription service or an AI mapping account.
+Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library and audio transcription on the device. Optional AI concept mapping supports eligible ChatGPT plans, loopback local models, manual Claude Prompt Pack export/import, and offline deterministic grouping.
 
 ## Open the reader
 
@@ -10,12 +10,27 @@ Run from this folder using **system Python**, not the speech environment:
 python3 -m lecture_atlas
 ```
 
-Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
+Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1, GStreamer WAV playback and `cryptography`. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
 
 - Select a dated lecture under **Courses**. Toggle either side panel to give the reader more space.
-- Select a passage or **Context** point to move to that part of the recording. Press **Play** to listen, or drag the time slider. Context is a read-only index, not an inferred graph.
+- Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** to listen, or drag the time slider. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
 - Search all lectures for a phrase. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
-- Choose **Import file**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording. For a recording with replay, import the audio itself.
+- Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
+
+## Optional AI concept mapping
+
+Open **AI Accounts** (starts with **No account** selected):
+
+- **ChatGPT plan:** Independent Sign in with ChatGPT (PKCE, `store=false`, text only) using `/api/accounts/authorize` and `/api/accounts/oauth/token`. Verifies the OpenAI ID token signature, issuer, audience, expiry and nonce separately from the `chatgpt.tokens.use.direct` scope. Shares your ChatGPT plan allowance and may draw enabled credits; use the **Usage** button to review plan settings. Disconnect attempts remote session revocation and removes the local credential (reporting if removal was local-only).
+- **Local model:** OpenAI-compatible loopback URL (`127.0.0.1`, `localhost`, or `::1` only). Remote hosts and redirects are blocked. Traffic stays on this computer unless your local server forwards it elsewhere.
+- **Claude Prompt Pack:** Manual export and JSON reply import. Stores zero Claude credentials and makes no network calls. Clicking **Copy prompt** places only the approved prompt text on your clipboard.
+- **Offline grouping:** Built-in deterministic rule-based grouping at $0 with zero network calls or accounts.
+
+Paid API keys (Claude Console, OpenAI Platform, Gemini API), Claude subscription login, inherited credentials from other apps or environment variables, and automatic provider switching are excluded.
+
+Before any send or Prompt Pack export, **Map** opens a pre-send review showing the destination, model, billing note, redaction toggles (Q&A lines, emails, phones, URLs, IDs and custom names), the exact final prompt text, and a SHA-256 digest. Cloud and Prompt Pack destinations require confirming you have permission to share the text and that it excludes prohibited children's information. Raw audio never leaves this device.
+
+Every mapped concept, span, qualification and gap is checked against real lecture passages. Quotes must match verbatim (case- and symbol-sensitive), timestamps must fall inside real passage and recording bounds, qualifications must not precede their source passage, and gaps must cite supported gap evidence. Flagged links stay visibly marked and disabled for seeking; malformed JSON never overwrites a saved map.
 
 ## Enable English audio import
 
@@ -29,11 +44,11 @@ This separate setup step installs faster-whisper in the project's `.venv` and do
 
 WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a mono 16 kHz WAV copy for replay (about 115 MB per hour), then runs the English model locally on the CPU. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
 
-Speech recognition can be wrong. Check uncertain wording against the audio. The reader flags low-confidence or empty speech segments and recognizes explicit cues such as `[inaudible]`, `[board chart not captured]` and `[missing code]`. It cannot recover missing visuals or detect every omission. Imported context points use source excerpts grouped by time or note order.
+Speech recognition can be wrong. Check uncertain wording against the audio. The reader flags low-confidence or empty speech segments and recognizes explicit cues such as `[inaudible]`, `[board chart not captured]` and `[missing code]`.
 
 ## Local data
 
-The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database and local replay copies. Protect that folder like the recordings. The embedded window uses a private WebKit session and a temporary loopback address for its own files, search and HTTP byte-range playback. No external service or credentials are needed while using it.
+The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
 
 ## Checks
 
@@ -41,4 +56,4 @@ The library lives in `lecture-atlas` under the XDG data directory (normally `~/.
 python3 -m unittest discover -s tests -v
 ```
 
-Tests use disposable libraries, the bundled audio, FFmpeg and a stand-in for the speech model. They exercise the local worker process without downloading weights, making external requests or measuring recognition accuracy.
+Tests use disposable libraries, mock RSA-signed OAuth/JWKS and Responses SSE servers over loopback, a loopback local model stand-in, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.

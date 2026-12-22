@@ -9,19 +9,24 @@ import stat
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Protocol
 from uuid import uuid4
 
 SECRET_SCHEMA_NAME = "io.lecture_atlas.Credentials"
 _TOKEN_SCRUB = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]+", re.IGNORECASE)
+_MAX_ERROR_CHARS = 280
 
 
 def scrub_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
-    """Remove bearer tokens and known credential substrings before logging or UI display."""
-    cleaned = _TOKEN_SCRUB.sub(r"\1[redacted]", text)
+    """Remove bearer tokens and known credential substrings and bound error length."""
+    cleaned = _TOKEN_SCRUB.sub(r"\1[redacted]", str(text))
     for secret in secrets:
         if secret and len(secret) >= 6:
             cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > _MAX_ERROR_CHARS:
+        cleaned = cleaned[: _MAX_ERROR_CHARS - 1] + "…"
     return cleaned
 
 
@@ -68,7 +73,7 @@ class CredentialStore(Protocol):
 
     def set(self, key: str, value: str) -> None: ...
 
-    def delete(self, key: str) -> None: ...
+    def delete(self, key: str) -> bool: ...
 
 
 class MemoryStore:
@@ -85,8 +90,9 @@ class MemoryStore:
     def set(self, key: str, value: str) -> None:
         self._data[key] = value
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str) -> bool:
         self._data.pop(key, None)
+        return True
 
 
 class FileStore:
@@ -107,13 +113,14 @@ class FileStore:
         data[key] = value
         _atomic_write_private(self.path, json.dumps(data, indent=2, sort_keys=True))
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str) -> bool:
         if not self.path.exists():
-            return
+            return True
         data = _read_private_json(self.path, require_0600=True)
         if key in data:
             del data[key]
             _atomic_write_private(self.path, json.dumps(data, indent=2, sort_keys=True))
+        return True
 
 
 class Secret1Store:
@@ -133,7 +140,6 @@ class Secret1Store:
             Secret.SchemaFlags.NONE,
             {"account_key": Secret.SchemaAttributeType.STRING},
         )
-        # Probe keyring availability with a harmless lookup; never writes.
         Secret.password_lookup_sync(self._schema, {"account_key": "__probe__"}, None)
 
     def get(self, key: str) -> str | None:
@@ -151,8 +157,8 @@ class Secret1Store:
         if not ok:
             raise ValueError("Could not store credential in the system keyring.")
 
-    def delete(self, key: str) -> None:
-        self._secret.password_clear_sync(self._schema, {"account_key": key}, None)
+    def delete(self, key: str) -> bool:
+        return bool(self._secret.password_clear_sync(self._schema, {"account_key": key}, None))
 
 
 def default_credential_store(directory: Path) -> CredentialStore:
@@ -174,43 +180,87 @@ class AccountMeta:
     billing_note: str
     usage_note: str = ""
     identity: str = ""
+    client_id: str = ""
     scopes: tuple[str, ...] = ()
+    available_models: tuple[str, ...] = ()
     endpoint: str = ""
     model: str = ""
+    expires_at: float = 0.0
+    credential_backend: str = ""
     connected_at: str = ""
     last_error: str = ""
 
     def to_public_dict(self) -> dict:
         data = asdict(self)
         data["scopes"] = list(self.scopes)
+        data["available_models"] = list(self.available_models)
         return data
 
 
 class AccountVault:
-    """Manages account metadata separately from secrets, with no preset account."""
+    """Thread-safe account metadata vault keeping credentials in each record's owning backend."""
 
-    def __init__(self, directory: Path, store: CredentialStore | None = None):
+    def __init__(
+        self,
+        directory: Path,
+        store: CredentialStore | None = None,
+        *,
+        secret_store_factory=Secret1Store,
+    ):
         self.directory = directory
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.meta_path = directory / "accounts.json"
-        self.store = store if store is not None else default_credential_store(directory)
+        self.file_store = FileStore(directory / "credentials.vault.json")
+        self._explicit_store = store
+        self._secret_store_factory = secret_store_factory
+        self._lock = RLock()
+
+    @property
+    def backend_name(self) -> str:
+        if self._explicit_store is not None:
+            return self._explicit_store.backend_name
+        return "secret-1 / file-0600"
+
+    def _store_for_write(self) -> CredentialStore:
+        if self._explicit_store is not None:
+            return self._explicit_store
+        return default_credential_store(self.directory)
+
+    def _store_for_backend(self, backend: str) -> CredentialStore:
+        if self._explicit_store is not None:
+            if backend and backend != self._explicit_store.backend_name:
+                raise ValueError(
+                    f"Credential is owned by '{backend}', which is not accessible right now."
+                )
+            return self._explicit_store
+        if backend == "file-0600":
+            return self.file_store
+        if backend == "secret-1":
+            try:
+                return self._secret_store_factory()
+            except Exception as exc:
+                raise ValueError(
+                    "System keyring (Secret 1) is unavailable; cannot access or remove this credential."
+                ) from exc
+        raise ValueError(f"Unknown credential backend '{backend}'.")
 
     def _load(self) -> dict:
         data = _read_private_json(self.meta_path, require_0600=True)
         return {
+            "host_id": data.get("host_id", ""),
             "selected_id": data.get("selected_id"),
             "accounts": data.get("accounts", []),
         }
 
-    def _save(self, selected_id: str | None, accounts: list[AccountMeta]) -> None:
+    def _save(self, host_id: str, selected_id: str | None, accounts: list[AccountMeta]) -> None:
         payload = {
+            "host_id": host_id,
             "selected_id": selected_id,
             "accounts": [a.to_public_dict() for a in accounts],
         }
         _atomic_write_private(self.meta_path, json.dumps(payload, indent=2, sort_keys=True))
 
-    def list_accounts(self) -> list[AccountMeta]:
-        raw = self._load()["accounts"]
+    def _parse_accounts(self, raw: list[dict]) -> list[AccountMeta]:
         result = []
         for item in raw:
             result.append(
@@ -222,32 +272,66 @@ class AccountVault:
                     billing_note=item.get("billing_note", ""),
                     usage_note=item.get("usage_note", ""),
                     identity=item.get("identity", ""),
+                    client_id=item.get("client_id", ""),
                     scopes=tuple(item.get("scopes", [])),
+                    available_models=tuple(item.get("available_models", [])),
                     endpoint=item.get("endpoint", ""),
                     model=item.get("model", ""),
+                    expires_at=float(item.get("expires_at", 0.0)),
+                    credential_backend=item.get("credential_backend", ""),
                     connected_at=item.get("connected_at", ""),
                     last_error=item.get("last_error", ""),
                 )
             )
         return result
 
+    def host_id(self) -> str:
+        """Return a stable opaque host identifier persisted for this installation."""
+        with self._lock:
+            state = self._load()
+            hid = str(state.get("host_id") or "")
+            if not hid:
+                hid = f"la-{uuid4().hex}"
+                self._save(hid, state["selected_id"], self._parse_accounts(state["accounts"]))
+            return hid
+
+    def list_accounts(self) -> list[AccountMeta]:
+        with self._lock:
+            return self._parse_accounts(self._load()["accounts"])
+
+    def get_account(self, account_id: str) -> AccountMeta | None:
+        with self._lock:
+            return next(
+                (a for a in self._parse_accounts(self._load()["accounts"]) if a.id == account_id),
+                None,
+            )
+
     def selected_id(self) -> str | None:
-        sid = self._load()["selected_id"]
-        if sid and any(a.id == sid for a in self.list_accounts()):
-            return sid
-        return None
+        with self._lock:
+            state = self._load()
+            sid = state["selected_id"]
+            if sid and any(a["id"] == sid for a in state["accounts"]):
+                return sid
+            return None
 
     def selected_account(self) -> AccountMeta | None:
-        sid = self.selected_id()
-        if not sid:
-            return None
-        return next((a for a in self.list_accounts() if a.id == sid), None)
+        with self._lock:
+            state = self._load()
+            sid = state["selected_id"]
+            if not sid:
+                return None
+            return next(
+                (a for a in self._parse_accounts(state["accounts"]) if a.id == sid),
+                None,
+            )
 
     def select(self, account_id: str | None) -> None:
-        accounts = self.list_accounts()
-        if account_id is not None and not any(a.id == account_id for a in accounts):
-            raise ValueError("Selected account does not exist.")
-        self._save(account_id, accounts)
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            if account_id is not None and not any(a.id == account_id for a in accounts):
+                raise ValueError("Selected account does not exist.")
+            self._save(state["host_id"], account_id, accounts)
 
     def upsert_account(
         self,
@@ -256,51 +340,165 @@ class AccountVault:
         *,
         select: bool = False,
     ) -> AccountMeta:
-        if not meta.connected_at:
-            meta = replace(meta, connected_at=datetime.now(timezone.utc).isoformat())
-        if secret_payload is not None:
-            self.store.set(meta.id, json.dumps(secret_payload))
-        accounts = [a for a in self.list_accounts() if a.id != meta.id]
-        accounts.append(meta)
-        selected = meta.id if select else self.selected_id()
-        self._save(selected, accounts)
-        return meta
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            existing = next((a for a in accounts if a.id == meta.id), None)
+            if not meta.connected_at:
+                meta = replace(meta, connected_at=datetime.now(timezone.utc).isoformat())
+
+            written_store: CredentialStore | None = None
+            previous_secret: str | None = None
+            if secret_payload is not None:
+                if existing and existing.credential_backend:
+                    target_store = self._store_for_backend(existing.credential_backend)
+                else:
+                    target_store = self._store_for_write()
+                previous_secret = target_store.get(meta.id)
+                target_store.set(meta.id, json.dumps(secret_payload))
+                written_store = target_store
+                meta = replace(meta, credential_backend=target_store.backend_name)
+            elif existing and existing.credential_backend and not meta.credential_backend:
+                meta = replace(meta, credential_backend=existing.credential_backend)
+
+            updated = [a for a in accounts if a.id != meta.id] + [meta]
+            selected = meta.id if select else state["selected_id"]
+            try:
+                self._save(state["host_id"], selected, updated)
+            except Exception:
+                # Roll back the credential write so no orphan secret survives a failed metadata commit.
+                if written_store is not None:
+                    if previous_secret is None:
+                        written_store.delete(meta.id)
+                    else:
+                        written_store.set(meta.id, previous_secret)
+                raise
+            return meta
+
+    def update_model(self, account_id: str, model: str) -> AccountMeta:
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            target = next((a for a in accounts if a.id == account_id), None)
+            if not target:
+                raise ValueError("Selected account does not exist.")
+            if target.available_models and model not in target.available_models:
+                raise ValueError(f"Model '{model}' is not in this account's eligible model list.")
+            updated = [replace(a, model=model) if a.id == account_id else a for a in accounts]
+            self._save(state["host_id"], state["selected_id"], updated)
+            return next(a for a in updated if a.id == account_id)
 
     def get_secret(self, account_id: str) -> dict | None:
-        raw = self.store.get(account_id)
-        if not raw:
-            return None
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("Stored credential record is corrupt.")
-        return data
+        with self._lock:
+            acct = self.get_account(account_id)
+            if not acct or not acct.credential_backend:
+                return None
+            store = self._store_for_backend(acct.credential_backend)
+            raw = store.get(account_id)
+            if not raw:
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Stored credential record is corrupt.")
+            return data
+
+    def update_secret(
+        self,
+        account_id: str,
+        secret_payload: dict,
+        *,
+        expires_at: float | None = None,
+        scopes: tuple[str, ...] | None = None,
+    ) -> None:
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            acct = next((a for a in accounts if a.id == account_id), None)
+            if not acct:
+                raise ValueError("Cannot refresh credentials for a disconnected account.")
+            if not acct.credential_backend:
+                raise ValueError("Account has no owning credential store.")
+            store = self._store_for_backend(acct.credential_backend)
+            previous = store.get(account_id)
+            store.set(account_id, json.dumps(secret_payload))
+            updated = []
+            for a in accounts:
+                if a.id == account_id:
+                    a = replace(
+                        a,
+                        expires_at=acct.expires_at if expires_at is None else expires_at,
+                        scopes=acct.scopes if scopes is None else scopes,
+                    )
+                updated.append(a)
+            try:
+                self._save(state["host_id"], state["selected_id"], updated)
+            except Exception:
+                if previous is None:
+                    store.delete(account_id)
+                else:
+                    store.set(account_id, previous)
+                raise
 
     def record_error(self, account_id: str, message: str) -> None:
-        secret_values = ()
-        try:
-            secret = self.get_secret(account_id) or {}
-            secret_values = tuple(v for v in secret.values() if isinstance(v, str))
-        except Exception:
-            pass
-        safe_message = scrub_secrets(message, secret_values)
-        accounts = [
-            replace(a, status="error", last_error=safe_message) if a.id == account_id else a
-            for a in self.list_accounts()
-        ]
-        self._save(self.selected_id(), accounts)
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            acct = next((a for a in accounts if a.id == account_id), None)
+            if not acct:
+                return
+            secret_values = ()
+            if acct.credential_backend:
+                try:
+                    secret = self.get_secret(account_id) or {}
+                    secret_values = tuple(v for v in secret.values() if isinstance(v, str))
+                except Exception:
+                    pass
+            safe_message = scrub_secrets(message, secret_values)
+            updated = [
+                replace(a, status="error", last_error=safe_message) if a.id == account_id else a
+                for a in accounts
+            ]
+            self._save(state["host_id"], state["selected_id"], updated)
+
+    def clear_error(self, account_id: str) -> None:
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            updated = [
+                replace(a, status="connected", last_error="") if a.id == account_id else a
+                for a in accounts
+            ]
+            self._save(state["host_id"], state["selected_id"], updated)
 
     def disconnect(self, account_id: str) -> None:
-        self.store.delete(account_id)
-        accounts = [a for a in self.list_accounts() if a.id != account_id]
-        selected = self.selected_id()
-        if selected == account_id:
-            selected = None
-        self._save(selected, accounts)
+        """Delete credential from its owning backend before removing account metadata."""
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            target = next((a for a in accounts if a.id == account_id), None)
+            if target and target.credential_backend:
+                store = self._store_for_backend(target.credential_backend)
+                removed = store.delete(account_id)
+                if not removed:
+                    raise ValueError(
+                        f"Could not remove credential from '{target.credential_backend}'. Account remains listed."
+                    )
+            remaining = [a for a in accounts if a.id != account_id]
+            selected = state["selected_id"]
+            if selected == account_id:
+                selected = None
+            self._save(state["host_id"], selected, remaining)
 
     def public_state(self) -> dict:
         """Safe UI payload containing zero secrets."""
-        return {
-            "vault_backend": self.store.backend_name,
-            "selected_id": self.selected_id(),
-            "accounts": [a.to_public_dict() for a in self.list_accounts()],
-        }
+        with self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            sid = state["selected_id"]
+            if sid and not any(a.id == sid for a in accounts):
+                sid = None
+            return {
+                "vault_backend": self.backend_name,
+                "selected_id": sid,
+                "accounts": [a.to_public_dict() for a in accounts],
+            }

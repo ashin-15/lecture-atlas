@@ -6,16 +6,46 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
+MAPPER_INSTRUCTIONS = (
+    "Return ONLY valid JSON matching the schema below. Stay strictly faithful to the lecture text. "
+    "Do NOT invent claims, links, tutoring questions, or quizzes. Preserve lecturer caveats, "
+    "uncertainty, and missing-material gaps. Every span and qualification MUST cite an existing "
+    "passage_id and a non-empty verbatim quote substring from that passage.\n"
+    'Schema: {"concepts": [{"title": str, "summary": str, '
+    '"kind": "claim"|"definition"|"example"|"caveat"|"gap", '
+    '"spans": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
+    '"qualifications": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str, "relation": str}], '
+    '"gaps": [{"passage_id": int, "note": str}]}]}'
+)
+
 _QA_LINE = re.compile(
-    r"^\s*(?:student|question|q|audience|participant|caller|ask(?:er)?)\s*[:\-]\s*.*$",
+    r"^\s*(?:student(?:\s+\d+)?|question(?:\s+\d+)?|q\d*|audience(?:\s+member)?(?:\s+\d+)?|"
+    r"participant(?:\s+\d+)?|caller(?:\s+\d+)?|ask(?:er)?(?:\s+\d+)?)\s*[:\-]\s*.*$",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE = re.compile(
-    r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{3,4}(?!\w)"
+    r"(?<![\w])(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?\d{3,5}[\s.\-]?\d{3,5}"
+    r"|\d{2,5}[\s.\-]\d{3,5}[\s.\-]\d{3,5}"
+    r"|\d{5}[\s.\-]\d{5})(?!\w)"
 )
 _URL = re.compile(r"\bhttps?://[^\s<>()]+", re.IGNORECASE)
-_ID_TOKEN = re.compile(r"\b(?:student\s*id|id|roll\s*no\.?)\s*[:#]?\s*[A-Za-z0-9\-]{4,}\b", re.IGNORECASE)
+_ID_TOKEN = re.compile(
+    r"\b(?:student\s*id|roll\s*no\.?|enrollment\s*id|id\s*[:#])\s*[:#]?\s*[A-Za-z0-9][A-Za-z0-9\-]{2,}\b",
+    re.IGNORECASE,
+)
+
+
+def format_clock(seconds: float | None) -> str:
+    """Format exact timestamp, preserving milliseconds when present."""
+    if seconds is None:
+        return "untimed"
+    total_ms = max(0, round(float(seconds) * 1000))
+    minutes, rem_ms = divmod(total_ms, 60_000)
+    secs, ms = divmod(rem_ms, 1000)
+    if ms:
+        return f"{minutes:02d}:{secs:02d}.{ms:03d}"
+    return f"{minutes:02d}:{secs:02d}"
 
 
 @dataclass(frozen=True)
@@ -68,9 +98,6 @@ class RedactedPassage:
 @dataclass(frozen=True)
 class RedactedPreview:
     lecture_id: int
-    lecture_title: str
-    course: str
-    day: str
     seconds: float | None
     passages: tuple[RedactedPassage, ...]
     outgoing_text: str
@@ -80,9 +107,6 @@ class RedactedPreview:
     def to_dict(self) -> dict:
         return {
             "lecture_id": self.lecture_id,
-            "lecture_title": self.lecture_title,
-            "course": self.course,
-            "day": self.day,
             "seconds": self.seconds,
             "passage_count": len(self.passages),
             "char_count": len(self.outgoing_text),
@@ -92,19 +116,11 @@ class RedactedPreview:
         }
 
 
-def _clock(seconds: float | None) -> str:
-    if seconds is None:
-        return "untimed"
-    whole = max(0, int(seconds))
-    return f"{whole // 60:02d}:{whole % 60:02d}"
-
-
 def redact_text(text: str, options: RedactionOptions) -> tuple[str, dict[str, int]]:
     counts = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
-    lines = text.splitlines()
     if options.redact_qa:
         out_lines = []
-        for line in lines:
+        for line in text.splitlines():
             if _QA_LINE.match(line):
                 out_lines.append("[Q&A redacted]")
                 counts["qa"] += 1
@@ -138,7 +154,7 @@ def build_preview(
     passages: list[dict],
     options: RedactionOptions,
 ) -> RedactedPreview:
-    """Build the exact redacted text payload and SHA-256 digest shown for consent."""
+    """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
     redacted_rows: list[RedactedPassage] = []
     formatted_lines: list[str] = []
@@ -156,17 +172,19 @@ def build_preview(
             label=row.get("label", ""),
         )
         redacted_rows.append(item)
-        clock = f"{_clock(item.start)}-{_clock(item.end)}" if item.start is not None else "untimed"
+        clock = (
+            f"{format_clock(item.start)}-{format_clock(item.end)}"
+            if item.start is not None
+            else "untimed"
+        )
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
-    outgoing = "\n".join(formatted_lines)
+    # Omit unredacted course/filename title so the preview matches the exact transmitted bytes.
+    outgoing = f"{MAPPER_INSTRUCTIONS}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
     digest = compute_consent_digest(int(lecture["id"]), outgoing)
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
-        lecture_title=str(lecture["title"]),
-        course=str(lecture["course"]),
-        day=str(lecture["day"]),
         seconds=lecture.get("seconds"),
         passages=tuple(redacted_rows),
         outgoing_text=outgoing,
