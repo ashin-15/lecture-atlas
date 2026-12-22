@@ -1,0 +1,42 @@
+{
+  "course": "HIST 204",
+  "title": "Lecture 4: Freight costs & regional timing",
+  "date": "2026-10-14",
+  "passages": [
+    {
+      "start": 0.0,
+      "end": 5.015,
+      "tag": "Opening",
+      "label": "Rail and freight",
+      "text": "Today we are comparing freight rates before and after the first trunk lines opened."
+    },
+    {
+      "start": 5.515,
+      "end": 10.385,
+      "tag": "Tentative claim",
+      "label": "Freight costs claim",
+      "text": "One argument is that railways lowered freight costs across inland corridors."
+    },
+    {
+      "start": 10.885,
+      "end": 13.675,
+      "tag": "Gap",
+      "label": "Missing board chart",
+      "text": "The table on the board separates the regions by year. [Board chart not captured.]"
+    },
+    {
+      "start": 14.175,
+      "end": 18.675,
+      "tag": "Qualification",
+      "label": "Regional qualification",
+      "text": "The decline started earlier in some regions before trunk lines opened."
+    },
+    {
+      "start": 19.175,
+      "end": 24.295,
+      "tag": "Closing",
+      "label": "Limits of timing",
+      "text": "So the timing alone does not tell us how much of the change to attribute to railways."
+    }
+  ]
+}

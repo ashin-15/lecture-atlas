@@ -1,0 +1,201 @@
+"""Approved offline desktop checks: local imports, faithful order, search, speech and replay."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from lecture_atlas import asr
+from lecture_atlas.library import SAMPLES, Library
+from lecture_atlas.server import serve
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.library = Library(self.root / "data")
+
+    def transcript(self, name, contents):
+        path = self.root / name
+        path.write_text(contents)
+        return self.library.import_file(
+            path, "HIST 204", path.stem, "2026-10-09", asr.FasterWhisper()
+        )
+
+    def test_srt_restores_class_order_and_preserves_the_later_qualification(self):
+        lecture = self.transcript(
+            "Freight rates.srt",
+            """1
+00:00:14,175 --> 00:00:18,675
+The decline started earlier in some regions before trunk lines opened.
+
+2
+00:00:05,515 --> 00:00:10,385
+One argument is that railways lowered freight costs across inland corridors.
+""",
+        )
+        reopened = Library(self.library.directory)
+        self.assertEqual(reopened.catalog()[0]["id"], lecture)
+        self.assertEqual(
+            [(p["start"], p["end"], p["text"]) for p in reopened.passages(lecture)],
+            [
+                (
+                    5.515,
+                    10.385,
+                    "One argument is that railways lowered freight costs across inland corridors.",
+                ),
+                (
+                    14.175,
+                    18.675,
+                    "The decline started earlier in some regions before trunk lines opened.",
+                ),
+            ],
+        )
+
+    def test_vtt_preserves_multiline_cues_not_header_or_position_settings(self):
+        lecture = self.transcript(
+            "Regional timing.vtt",
+            """\ufeffWEBVTT
+
+NOTE First chart
+
+regions
+00:10.885 --> 00:13.675 align:start
+The table on the board
+separates the regions by year.
+""",
+        )
+        (row,) = self.library.passages(lecture)
+        self.assertEqual(
+            (row["start"], row["end"], row["text"]),
+            (10.885, 13.675, "The table on the board\nseparates the regions by year."),
+        )
+
+    def test_txt_keeps_notes_in_order_without_inventing_timestamps(self):
+        notes = ["Compare north and south.", "The decline may predate the railway."]
+        lecture = self.transcript("Notes.txt", "\n\n".join(notes))
+        rows = self.library.passages(lecture)
+        self.assertEqual(
+            [(p["text"], p["start"], p["end"]) for p in rows],
+            [(line, None, None) for line in notes],
+        )
+        self.assertIsNone(self.library.audio(lecture))
+
+    def test_missing_visuals_and_unclear_speech_are_identifiable_gaps(self):
+        lecture = self.transcript(
+            "Class notes.txt",
+            """The chart compares the two regions.
+[Board chart not captured.]
+[Missing code example]
+[Inaudible]
+""",
+        )
+        self.assertEqual(
+            [p["tag"] for p in self.library.passages(lecture)], ["", "Gap", "Gap", "Gap"]
+        )
+
+    def test_invalid_caption_does_not_leave_a_partial_record(self):
+        before = self.library.catalog()
+        with self.assertRaises(ValueError):
+            self.transcript(
+                "Partial.srt",
+                """1
+00:00:05,515 --> 00:00:10,385
+One argument is that railways lowered freight costs.
+
+2
+00:00:18,675 --> 00:00:14,175
+The decline started earlier in some regions.
+""",
+            )
+        self.assertEqual(self.library.catalog(), before)
+
+    def test_fts_ranks_the_shorter_single_match_first_and_marks_the_phrase(self):
+        history = json.loads((SAMPLES / "history.json").read_text())["passages"]
+        hits = self.library.search("freight")
+        self.assertEqual([p["start"] for p in hits], [history[1]["start"], history[0]["start"]])
+        (hit,) = self.library.search("freight costs")
+        self.assertEqual(
+            hit["text"],
+            [
+                "One argument is that railways lowered ",
+                "freight costs",
+                " across inland corridors.",
+            ],
+        )
+        self.assertEqual(hit["id"], hits[0]["id"])
+
+    def test_local_audio_import_passes_all_formats_through_offline_english_worker(self):
+        venv = self.root / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin/python").symlink_to(sys.executable)
+        (venv / "base.en").mkdir()
+        (venv / "base.en/tokenizer.json").touch()
+        self.enterContext(patch.object(asr, "VENV", venv))
+        self.enterContext(patch.dict(os.environ, PYTHONPATH=str(Path(__file__).parent / "standin")))
+        master = SAMPLES / "history.wav"
+        cues = json.loads(master.with_suffix(".json").read_text())["passages"]
+        for suffix in (".wav", ".mp3", ".m4a"):
+            with self.subTest(suffix=suffix):
+                source = self.root / ("Freight costs" + suffix)
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-i", master, source], check=True)
+                lecture = self.library.import_file(
+                    source, "HIST 204", source.stem, "2026-10-14", asr.FasterWhisper()
+                )
+                source.unlink()
+                self.assertTrue(self.library.audio(lecture).is_file())
+                rows = self.library.passages(lecture)
+                self.assertEqual(rows[2]["tag"], "Gap")
+                self.assertEqual(rows[2]["text"], "[Unclear speech]")
+                self.assertEqual(rows[2]["start"], cues[2]["start"])
+                self.assertIn(lecture, [p["lecture"] for p in self.library.search("some regions")])
+
+    def test_missing_local_model_explains_setup_and_discards_the_copy(self):
+        with (
+            patch.object(asr, "VENV", self.root / "missing"),
+            self.assertRaisesRegex(ValueError, "setup-asr"),
+        ):
+            self.library.import_file(
+                SAMPLES / "math.wav", "MATH 301", "Bounds", "2026-10-16", asr.FasterWhisper()
+            )
+        self.assertEqual(list(self.library.directory.glob("*.wav")), [])
+
+    def test_http_seek_returns_exact_partial_audio_and_rejects_past_end(self):
+        base = self.enterContext(serve(self.library))
+        client = build_opener(ProxyHandler({}))
+        lecture = self.library.catalog()[0]["id"]
+        url = f"{base}audio/{lecture}"
+        data = (SAMPLES / "history.wav").read_bytes()
+        size = len(data)
+        for header, start, stop in [
+            ("bytes=128-255", 128, 256),
+            ("bytes=-128", size - 128, size),
+            (f"bytes={size - 32}-", size - 32, size),
+        ]:
+            with client.open(Request(url, headers={"Range": header})) as response:
+                self.assertEqual(response.status, 206)
+                self.assertEqual(
+                    response.headers["Content-Range"], f"bytes {start}-{stop - 1}/{size}"
+                )
+                self.assertEqual(response.read(), data[start:stop])
+        with self.assertRaises(HTTPError) as error:
+            client.open(Request(url, headers={"Range": f"bytes={size}-"}))
+        with error.exception as response:
+            self.assertEqual(response.code, 416)
+            self.assertEqual(response.headers["Content-Range"], f"bytes */{size}")
+
+    def test_local_library_requires_the_current_window_address(self):
+        base = self.enterContext(serve(self.library))
+        client = build_opener(ProxyHandler({}))
+        with client.open(base + "catalog") as response:
+            self.assertEqual(json.load(response), self.library.catalog())
+        with self.assertRaises(HTTPError) as error:
+            client.open(base.rsplit("/", 2)[0] + "/catalog")
+        with error.exception as response:
+            self.assertEqual(response.code, 404)

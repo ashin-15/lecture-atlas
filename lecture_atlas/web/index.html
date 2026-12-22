@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Lecture Atlas</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 28 28" aria-hidden="true"><path d="M2 5q6-1 12 3 6-4 12-3v16q-6-1-12 3-6-4-12-3zM14 8v16M6 10l4 1.5M6 15l4 1.5M22 10l-4 1.5M22 15l-4 1.5"/></svg>
+      Lecture Atlas <span class="badge">Offline core</span>
+    </div>
+    <div class="tools">
+      <button aria-controls="courses" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>Courses</button>
+      <button aria-controls="context" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14"/></svg>Context</button>
+      <label class="find">
+        <svg viewBox="0 0 20 20"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+        <input type="search" id="search" disabled aria-label="Search all passages" placeholder="Search lectures" maxlength="200">
+      </label>
+      <button id="choose" disabled class="primary"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>Import file</button>
+    </div>
+  </header>
+  <div id="notice" role="status" hidden><span></span><button aria-label="Dismiss message">Dismiss</button></div>
+  <div class="workspace">
+    <nav id="courses" aria-label="Courses in class order">
+      <h2>Courses <small>Class order</small></h2>
+      <div id="chapters"></div>
+    </nav>
+    <main>
+      <div id="reader">
+        <div class="heading">
+          <div id="kicker"></div>
+          <h1></h1>
+          <div id="meta"></div>
+        </div>
+        <div id="passages"></div>
+      </div>
+      <footer>
+        <audio preload="metadata"></audio>
+        <div id="player">
+          <button id="play" class="primary" aria-label="Play"><svg viewBox="0 0 20 20"><path d="M5 3v14l11-7z"/></svg></button>
+          <time id="current">00:00</time>
+          <input type="range" id="seek" step="0.01" min="0" value="0" aria-label="Seek local audio">
+          <time id="duration"></time>
+        </div>
+        <p id="hint"></p>
+      </footer>
+    </main>
+    <aside id="context" aria-label="Context links">
+      <h2>Context <small>Inspect only</small></h2>
+      <div id="timeline"></div>
+    </aside>
+  </div>
+  <dialog>
+    <form id="details">
+      <h1>Import lecture</h1>
+      <p id="filename"></p>
+      <label>Course<input name="course" list="known" required maxlength="80" placeholder="Course name or code"></label>
+      <datalist id="known"></datalist>
+      <label>Lecture title<input name="title" required maxlength="240"></label>
+      <label>Class date<input name="day" type="date" required></label>
+      <p id="privacy"></p>
+      <div class="actions"><button type="button" id="cancel">Cancel</button><button class="primary">Import</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[project]
+name = "lecture-atlas"
+version = "0.1.0"
+description = "Offline Linux desktop lecture replay and chronological chapter reader"
+requires-python = ">=3.12"
+
+[tool.setuptools.package-data]
+lecture_atlas = ["samples/*", "web/*"]

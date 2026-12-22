@@ -1,0 +1,14 @@
+#!/bin/sh
+# Keep dependency and model downloads separate from the offline desktop runtime.
+set -eu
+cd "$(dirname "$0")"
+if [ ! -x .venv/bin/python ]; then
+    uv venv --python 3.12 .venv
+fi
+uv pip install --python .venv/bin/python 'faster-whisper==1.2.1'
+HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 .venv/bin/python -c '
+from huggingface_hub import snapshot_download
+snapshot_download("Systran/faster-whisper-base.en", local_dir=".venv/base.en", token=False,
+                  allow_patterns=["config.json", "preprocessor_config.json", "model.bin",
+                                  "tokenizer.json", "vocabulary.*"])
+'

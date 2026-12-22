@@ -1,0 +1,42 @@
+{
+  "course": "MATH 301",
+  "title": "Lecture 7: Symmetric matrix spectral bounds",
+  "date": "2026-10-16",
+  "passages": [
+    {
+      "start": 0.0,
+      "end": 4.3843125,
+      "tag": "Definition",
+      "label": "Real eigenvalues",
+      "text": "For any real symmetric matrix A, all eigenvalues remain real."
+    },
+    {
+      "start": 4.8843125,
+      "end": 10.19225,
+      "tag": "Example",
+      "label": "A diagonal matrix",
+      "text": "Take a diagonal matrix with entries two and five. Those are its eigenvalues."
+    },
+    {
+      "start": 10.69225,
+      "end": 13.2573125,
+      "tag": "Gap",
+      "label": "Missing proof step",
+      "text": "This step on the board gives us the lower bound. [Chalkboard proof not captured.]"
+    },
+    {
+      "start": 13.7573125,
+      "end": 17.4245625,
+      "tag": "Bound caveat",
+      "label": "Rayleigh caveat",
+      "text": "The Rayleigh quotient bound holds only when x is nonzero."
+    },
+    {
+      "start": 17.9245625,
+      "end": 23.330625,
+      "tag": "Qualification",
+      "label": "Zero denominator",
+      "text": "If x is the zero vector, the denominator vanishes and we cannot take that quotient."
+    }
+  ]
+}
