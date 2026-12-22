@@ -460,12 +460,11 @@ class Desktop:
                         secret = self.vault.get_secret(account_id) or {}
                         refresh_token = str(secret.get("refresh_token", ""))
                         client_id = str(secret.get("client_id") or acct.client_id)
-                        if refresh_token:
-                            _, detail = ChatGPTPlanClient().revoke_refresh_token(
-                                client_id=client_id,
-                                refresh_token=refresh_token,
-                            )
-                            notice_text = detail
+                        _, detail = ChatGPTPlanClient().revoke_refresh_token(
+                            client_id=client_id,
+                            refresh_token=refresh_token,
+                        )
+                        notice_text = detail
                     except (ProviderError, ValueError, OSError):
                         notice_text = "Removed locally only; remote revocation could not be reached."
                 self.selection_epoch += 1

@@ -238,10 +238,9 @@ function clearPackState() {
   if (activePackLecture != null && activePackId) send({ action: 'clear_pack', lecture: activePackLecture, pack_id: activePackId });
   activePackLecture = null;
   activePackId = '';
-  activePackImportRequest = null;
   $('#pack-prompt').value = '';
   $('#pack-reply').value = '';
-  $('#submit-pack').disabled = false;
+  if (activePackImportRequest == null) $('#submit-pack').disabled = false;
   dialogFeedback('#pack-feedback', '');
 }
 
@@ -589,6 +588,7 @@ $('#cancel-consent').onclick = () => {
 };
 $('#open-pack-import').onclick = () => {
   if (!chapter) return;
+  navEpoch++;
   consentDialog.close();
   clearPackState();
   activePackLecture = chapter.id;
@@ -715,10 +715,12 @@ window.receive = message => {
       if (message.value?.pack_id) {
         send({ action: 'clear_pack', lecture: message.lecture, pack_id: message.value.pack_id });
       }
+      if (consentDialog.open) updateApproveButton();
       notice('');
       return;
     }
     activeModelRequest = null;
+    if (consentDialog.open) updateApproveButton();
     notice('');
     activePackLecture = message.lecture;
     activePackId = message.value.pack_id || '';
@@ -731,7 +733,10 @@ window.receive = message => {
     const isPackImport = message.source === 'pack_import';
     const matchesModel = activeModelRequest && message.request_id === activeModelRequest.id;
     const matchesPack = activePackImportRequest && message.request_id === activePackImportRequest.id;
-    if (matchesModel) activeModelRequest = null;
+    if (matchesModel) {
+      activeModelRequest = null;
+      if (consentDialog.open) updateApproveButton();
+    }
     if (matchesPack) {
       activePackImportRequest = null;
       $('#submit-pack').disabled = false;
@@ -755,16 +760,20 @@ window.receive = message => {
     }
     notice('Approved Prompt Pack copied to clipboard.');
   } else if (message.event === 'pack_error') {
-    if (!activePackImportRequest || message.request_id !== activePackImportRequest.id) {
-      if (message.pack_id && message.pack_id !== activePackId) return;
-    } else {
+    const matchesImport = activePackImportRequest && message.request_id === activePackImportRequest.id;
+    if (matchesImport) {
       activePackImportRequest = null;
       $('#submit-pack').disabled = false;
+    } else if (!message.pack_id || message.pack_id !== activePackId || message.lecture !== activePackLecture) {
+      return;
     }
     if (packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'map_error') {
-    if (activeModelRequest && message.request_id === activeModelRequest.id) activeModelRequest = null;
+    if (activeModelRequest && message.request_id === activeModelRequest.id) {
+      activeModelRequest = null;
+      if (consentDialog.open) updateApproveButton();
+    }
     notice(message.value, true);
   } else {
     notice(message.value, true);

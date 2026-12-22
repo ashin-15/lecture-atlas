@@ -33,6 +33,10 @@ _PHONE = re.compile(
     r"|\d{5}[\s.\-]\d{5})"
     r")(?!\w)"
 )
+_LABELLED_PHONE = re.compile(
+    r"\b(?:phone|tel(?:ephone)?|mobile|cell)\s*[:#\-]?\s*\+?\d{7,15}\b",
+    re.IGNORECASE,
+)
 _URL = re.compile(r"\bhttps?://[^\s<>()]+", re.IGNORECASE)
 _ID_TOKEN = re.compile(
     r"\b(?:student\s*id|roll\s*no\.?|enrollment\s*id|id\s*[:#])\s*[:#]?\s*[A-Za-z0-9][A-Za-z0-9\-]{2,}\b",
@@ -137,15 +141,18 @@ def redact_text(text: str, options: RedactionOptions) -> tuple[str, dict[str, in
     else:
         result = text
 
+    # Match whole URLs before emails/phones so tokens like user@host inside a URL path stay intact for URL removal.
+    if options.redact_urls:
+        result, n = _URL.subn("[url redacted]", result)
+        counts["urls"] += n
     if options.redact_emails:
         result, n = _EMAIL.subn("[email redacted]", result)
         counts["emails"] += n
     if options.redact_phones:
+        result, n = _LABELLED_PHONE.subn("[phone redacted]", result)
+        counts["phones"] += n
         result, n = _PHONE.subn("[phone redacted]", result)
         counts["phones"] += n
-    if options.redact_urls:
-        result, n = _URL.subn("[url redacted]", result)
-        counts["urls"] += n
     if options.redact_ids:
         result, n = _ID_TOKEN.subn("[id redacted]", result)
         counts["ids"] += n

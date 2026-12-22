@@ -709,6 +709,21 @@ class MapperTests(unittest.TestCase):
 
         self.assertEqual(format_clock(4.8843125), "00:04.8843125")
 
+        overlap = "See https://example.edu/asha@example.edu/private and Phone: 9876543210."
+        cleaned_all, counts_all = redact_text(overlap, RedactionOptions())
+        self.assertNotIn("example.edu", cleaned_all)
+        self.assertNotIn("private", cleaned_all)
+        self.assertNotIn("9876543210", cleaned_all)
+        self.assertEqual(counts_all["urls"], 1)
+        self.assertEqual(counts_all["phones"], 1)
+
+        cleaned_phone, counts_phone = redact_text(
+            "Phone: 9876543210",
+            RedactionOptions(redact_qa=False, redact_emails=False, redact_phones=True, redact_urls=False, redact_ids=False),
+        )
+        self.assertEqual(cleaned_phone, "[phone redacted]")
+        self.assertEqual(counts_phone["phones"], 1)
+
     def test_consent_binds_destination_and_sharing_confirmation(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
         preview_offline = prepare_consent_preview(
@@ -858,10 +873,11 @@ class MapperTests(unittest.TestCase):
                 client._get_json(f"{mock.base}/redirect-test")
             self.assertEqual(seen["redirect_target_hits"], 0)
 
+            no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             cb_bad, bad_uri, bad_res = _start_loopback_callback("expected-state")
             try:
                 with self.assertRaises(urllib.error.HTTPError) as err:
-                    urllib.request.urlopen(f"{bad_uri}?state=wrong-state&code=c1&client_id=oaiapp_1")
+                    no_proxy.open(f"{bad_uri}?state=wrong-state&code=c1&client_id=oaiapp_1")
                 self.assertEqual(err.exception.code, 400)
                 err.exception.close()
                 with self.assertRaisesRegex(ProviderError, "state mismatch"):
@@ -872,7 +888,7 @@ class MapperTests(unittest.TestCase):
 
             cb_noid, noid_uri, noid_res = _start_loopback_callback("s2")
             try:
-                with urllib.request.urlopen(f"{noid_uri}?state=s2&code=c2") as resp:
+                with no_proxy.open(f"{noid_uri}?state=s2&code=c2") as resp:
                     self.assertEqual(resp.status, 200)
                 with self.assertRaisesRegex(ProviderError, "issued client_id"):
                     client.wait_for_callback(noid_res, timeout=1.0)
@@ -893,18 +909,20 @@ class MapperTests(unittest.TestCase):
                 self.assertEqual(qs["code_challenge"], [challenge])
                 self.assertEqual(qs["resource"], [f"{mock.base}/v1"])
                 self.assertEqual(qs["ext_agent_host_id"], ["la-host-1"])
+                self.assertEqual(qs["client_id"], ["dynamic_agent_client"])
+                self.assertEqual(qs["agent_name_hint"], ["Lecture Atlas"])
 
-                with urllib.request.urlopen(f"{redirect_uri}?state=good-state&code=code-1&client_id=oaiapp_issued9") as resp:
+                with no_proxy.open(f"{redirect_uri}?state=good-state&code=code-1&client_id=oaiapp_issued9") as resp:
                     self.assertEqual(resp.status, 200)
                 with self.assertRaises(urllib.error.HTTPError) as err:
-                    urllib.request.urlopen(f"{redirect_uri}?state=good-state&code=code-dup&client_id=oaiapp_issued9")
+                    no_proxy.open(f"{redirect_uri}?state=good-state&code=code-dup&client_id=oaiapp_issued9")
                 self.assertEqual(err.exception.code, 409)
                 err.exception.close()
 
                 code, issued_id, resource = client.wait_for_callback(cb_res, timeout=1.0)
                 claims = {
                     "iss": mock.base,
-                    "aud": issued_id,
+                    "aud": "oaiapp_issued9",
                     "sub": "user-42",
                     "email": "learner@example.edu",
                     "exp": time.time() + 300,
@@ -939,8 +957,24 @@ class MapperTests(unittest.TestCase):
                     code_verifier=verifier, resource=resource, expected_nonce="nonce-1",
                 )
                 self.assertEqual(identity["sub"], "user-42")
+                self.assertEqual(seen["token_forms"][-1]["client_id"], "oaiapp_issued9")
+                self.assertEqual(seen["token_forms"][-1]["code"], "code-1")
                 self.assertEqual(seen["token_forms"][-1]["code_verifier"], verifier)
                 self.assertEqual(seen["token_forms"][-1]["resource"], f"{mock.base}/v1")
+
+                returning_url = client.build_authorize_url(
+                    redirect_uri=redirect_uri,
+                    ext_agent_host_id="la-host-1",
+                    state="ret-state",
+                    nonce="ret-nonce",
+                    code_challenge=challenge,
+                    existing_client_id="oaiapp_issued9",
+                    id_token_hint=seen["next_id_token"],
+                )
+                rqs = parse_qs(urlsplit(returning_url).query)
+                self.assertEqual(rqs["client_id"], ["oaiapp_issued9"])
+                self.assertNotIn("agent_name_hint", rqs)
+                self.assertEqual(rqs["id_token_hint"], [seen["next_id_token"]])
 
                 tampered = seen["next_id_token"][:-2] + ("AA" if not seen["next_id_token"].endswith("AA") else "BB")
                 seen["next_id_token"] = tampered
@@ -961,9 +995,11 @@ class MapperTests(unittest.TestCase):
                 self.assertGreater(new_exp, time.time())
                 self.assertIn(REQUIRED_CHATGPT_SCOPE, new_scopes)
 
-                ok, msg = client.revoke_refresh_token(client_id=issued_id, refresh_token="r1")
+                ok, msg = client.revoke_refresh_token(client_id="oaiapp_issued9", refresh_token="r1")
                 self.assertTrue(ok)
-                self.assertEqual(seen["revoked"][-1]["client_id"], issued_id)
+                self.assertEqual(seen["revoked"][-1]["token"], "r1")
+                self.assertEqual(seen["revoked"][-1]["token_type_hint"], "refresh_token")
+                self.assertEqual(seen["revoked"][-1]["client_id"], "oaiapp_issued9")
                 seen["revoke_status"] = 500
                 ok, msg = client.revoke_refresh_token(client_id=issued_id, refresh_token="r2")
                 self.assertFalse(ok)
@@ -1025,9 +1061,63 @@ class MapperTests(unittest.TestCase):
         fake._idle_notify("map_error", "stopped", lecture=3, request_id=9)
         while ctx.pending():
             ctx.iteration(False)
-        self.assertTrue(any('"event": "mapped"' in s and '"request_id": 7' in s for s in fake.view.scripts))
-        self.assertTrue(any('"event": "prompt_pack_ready"' in s and '"request_id": 8' in s for s in fake.view.scripts))
-        self.assertTrue(any('"event": "map_error"' in s and '"request_id": 9' in s for s in fake.view.scripts))
+        self.assertTrue(any('"event": "mapped"' in s and '"lecture": 1' in s and '"request_id": 7' in s for s in fake.view.scripts))
+        self.assertTrue(any('"event": "prompt_pack_ready"' in s and '"lecture": 2' in s and '"request_id": 8' in s for s in fake.view.scripts))
+        self.assertTrue(any('"event": "map_error"' in s and '"lecture": 3' in s and '"request_id": 9' in s for s in fake.view.scripts))
+
+    def test_concurrent_session_lock_and_picker_write_do_not_deadlock(self):
+        from threading import Event
+
+        vault = AccountVault(self.root / "conc-vault", store=MemoryStore())
+        acct_id = "chatgpt:sub-c:oaiapp_conc"
+        vault.upsert_account(
+            AccountMeta(
+                id=acct_id,
+                provider="chatgpt_plan",
+                label="Concurrent ChatGPT",
+                status="connected",
+                billing_note=provider_info("chatgpt_plan")["billing_note"],
+                scopes=(REQUIRED_CHATGPT_SCOPE,),
+                available_models=("m1", "m2"),
+                model="m1",
+            ),
+            secret_payload={"access_token": "tok_c", "refresh_token": "ref_c"},
+            select=True,
+        )
+        entered = Event()
+        release = Event()
+        errors: list[Exception] = []
+
+        def session_worker():
+            try:
+                with vault.session_lock(acct_id):
+                    entered.set()
+                    release.wait(timeout=2.0)
+                    vault.update_secret(acct_id, {"access_token": "tok_c2", "refresh_token": "ref_c2"})
+            except Exception as exc:
+                errors.append(exc)
+
+        def picker_worker():
+            try:
+                entered.wait(timeout=2.0)
+                vault.update_model(acct_id, "m2")
+                vault.select(acct_id)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = Thread(target=session_worker, daemon=True)
+        t2 = Thread(target=picker_worker, daemon=True)
+        t1.start()
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive(), "session_worker deadlocked")
+        self.assertFalse(t2.is_alive(), "picker_worker deadlocked")
+        self.assertEqual(errors, [])
+        self.assertEqual(vault.get_account(acct_id).model, "m2")
+        self.assertEqual(vault.get_secret(acct_id)["access_token"], "tok_c2")
 
     def test_loopback_local_model_succeeds_and_refuses_redirects_and_remote_urls(self):
         for bad in (

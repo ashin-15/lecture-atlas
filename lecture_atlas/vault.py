@@ -255,14 +255,18 @@ class AccountVault:
 
     @contextmanager
     def session_lock(self, account_id: str):
-        """Serialize refresh, reconnect, and disconnect across threads and processes."""
-        with self._lock:
-            lock = self._session_locks.get(account_id)
-            if lock is None:
-                lock = RLock()
-                self._session_locks[account_id] = lock
-        with lock, self._vault_lock():
-            yield
+        """Serialize refresh, reconnect, and disconnect across threads and processes.
+
+        Lock order is always _vault_lock() -> _lock so workers and UI writers never invert.
+        """
+        with self._vault_lock():
+            with self._lock:
+                lock = self._session_locks.get(account_id)
+                if lock is None:
+                    lock = RLock()
+                    self._session_locks[account_id] = lock
+            with lock:
+                yield
 
     @property
     def backend_name(self) -> str:
@@ -339,7 +343,7 @@ class AccountVault:
 
     def host_id(self) -> str:
         """Return a stable opaque host identifier persisted for this installation."""
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             hid = str(state.get("host_id") or "")
             if not hid:
@@ -378,7 +382,7 @@ class AccountVault:
             )
 
     def select(self, account_id: str | None) -> None:
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             if account_id is not None and not any(a.id == account_id for a in accounts):
@@ -392,7 +396,7 @@ class AccountVault:
         *,
         select: bool = False,
     ) -> AccountMeta:
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             existing = next((a for a in accounts if a.id == meta.id), None)
@@ -432,7 +436,7 @@ class AccountVault:
             return meta
 
     def update_model(self, account_id: str, model: str) -> AccountMeta:
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             target = next((a for a in accounts if a.id == account_id), None)
@@ -489,7 +493,7 @@ class AccountVault:
             self._save(state["host_id"], state["selected_id"], updated)
 
     def record_error(self, account_id: str, message: str) -> None:
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             acct = next((a for a in accounts if a.id == account_id), None)
@@ -510,7 +514,7 @@ class AccountVault:
             self._save(state["host_id"], state["selected_id"], updated)
 
     def clear_error(self, account_id: str) -> None:
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             updated = [
@@ -521,7 +525,7 @@ class AccountVault:
 
     def disconnect(self, account_id: str) -> None:
         """Delete credential from its owning backend before removing account metadata."""
-        with self._lock, self._vault_lock():
+        with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
             target = next((a for a in accounts if a.id == account_id), None)
