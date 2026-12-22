@@ -266,14 +266,15 @@ async function openChapter(id, target, auto = false) {
   const ticket = ++request;
   if (chapter?.id !== id) {
     if (auto && hasActiveHandoff()) return;
+    if (!auto) navEpoch++;
     const prevNav = navEpoch;
     const [passages, mapData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
     ]);
     if (ticket !== request) return;
-    if (auto && (hasActiveHandoff() || navEpoch !== prevNav)) {
-      notice('Lecture imported. Finish your open dialog before opening it.');
+    if (hasActiveHandoff() || navEpoch !== prevNav) {
+      if (auto) notice('Lecture imported. Finish your open dialog before opening it.');
       return;
     }
     navEpoch++;

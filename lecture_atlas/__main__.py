@@ -417,13 +417,13 @@ class Desktop:
                 )
             models = client.fetch_models(secret_record["access_token"])
 
-            def _commit_login() -> bool:
+            def _commit_login() -> str:
                 with self.vault.session_lock(account_id):
                     if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
-                        return False
+                        return "discarded"
                     current = self.vault.get_account(account_id)
                     if existing_id and not current:
-                        return False
+                        return "discarded"
                     chosen_model = (
                         current.model
                         if current and current.model in models
@@ -450,11 +450,11 @@ class Desktop:
                         secret_payload=secret_record,
                         select=should_select,
                     )
-                    return should_select
+                    return "selected" if should_select else "unselected"
 
             # Commit through the drained account executor so close() never orphans a token mid-write.
-            committed_select = self._account_executor.submit(_commit_login).result()
-            if existing_id and self._disconnect_epochs.get(existing_id, 0) != start_disconnect_epoch:
+            commit_outcome = self._account_executor.submit(_commit_login).result()
+            if commit_outcome == "discarded":
                 self._idle_notify(
                     "account_notice",
                     "Reconnect was discarded because the account was disconnected.",
@@ -464,7 +464,7 @@ class Desktop:
             self._idle_notify(
                 "account_notice",
                 "ChatGPT plan connected."
-                if committed_select
+                if commit_outcome == "selected"
                 else "ChatGPT plan connected without replacing your current selection.",
             )
         except (ProviderError, ValueError, OSError) as error:
