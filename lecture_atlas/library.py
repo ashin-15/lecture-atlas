@@ -26,6 +26,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(text, tag, content=passages)
 CREATE TRIGGER IF NOT EXISTS index_passage AFTER INSERT ON passages BEGIN
     INSERT INTO words(rowid, text, tag) VALUES(new.id, new.text, new.tag);
 END;
+CREATE TABLE IF NOT EXISTS concept_maps (
+    lecture INTEGER PRIMARY KEY REFERENCES lectures,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    consent_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    nodes_json TEXT NOT NULL,
+    verified_count INTEGER NOT NULL,
+    flagged_count INTEGER NOT NULL
+);
 """
 
 
@@ -115,6 +125,77 @@ class Library:
                 (lecture, p.start, min(seconds, p.end) if audio else p.end, p.text, p.tag, p.label),
             )
         return lecture
+
+    def get_lecture(self, lecture: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id, course, title, day, seconds, sample FROM lectures WHERE id=?",
+                (lecture,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_concept_map(
+        self,
+        lecture: int,
+        *,
+        provider: str,
+        model: str,
+        consent_sha256: str,
+        data: dict,
+    ) -> dict:
+        from datetime import datetime, timezone
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        nodes_json = json.dumps(data["nodes"])
+        with self.connect() as db:
+            db.execute(
+                """
+                INSERT INTO concept_maps(
+                    lecture, provider, model, consent_sha256, created_at,
+                    nodes_json, verified_count, flagged_count
+                ) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(lecture) DO UPDATE SET
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    consent_sha256=excluded.consent_sha256,
+                    created_at=excluded.created_at,
+                    nodes_json=excluded.nodes_json,
+                    verified_count=excluded.verified_count,
+                    flagged_count=excluded.flagged_count
+                """,
+                (
+                    lecture,
+                    provider,
+                    model,
+                    consent_sha256,
+                    created_at,
+                    nodes_json,
+                    int(data["verified_count"]),
+                    int(data["flagged_count"]),
+                ),
+            )
+        return self.concept_map(lecture)
+
+    def concept_map(self, lecture: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT lecture, provider, model, consent_sha256, created_at,
+                          nodes_json, verified_count, flagged_count
+                   FROM concept_maps WHERE lecture=?""",
+                (lecture,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "lecture": row["lecture"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "consent_sha256": row["consent_sha256"],
+            "created_at": row["created_at"],
+            "nodes": json.loads(row["nodes_json"]),
+            "verified_count": row["verified_count"],
+            "flagged_count": row["flagged_count"],
+        }
 
     def catalog(self):
         with self.connect() as db:

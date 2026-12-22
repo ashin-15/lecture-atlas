@@ -10,7 +10,7 @@
   <header>
     <div class="brand">
       <svg viewBox="0 0 28 28" aria-hidden="true"><path d="M2 5q6-1 12 3 6-4 12-3v16q-6-1-12 3-6-4-12-3zM14 8v16M6 10l4 1.5M6 15l4 1.5M22 10l-4 1.5M22 15l-4 1.5"/></svg>
-      Lecture Atlas <span class="badge">Offline core</span>
+      Lecture Atlas <span class="badge">Local audio</span>
     </div>
     <div class="tools">
       <button aria-controls="courses" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>Courses</button>
@@ -19,7 +19,9 @@
         <svg viewBox="0 0 20 20"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
         <input type="search" id="search" disabled aria-label="Search all passages" placeholder="Search lectures" maxlength="200">
       </label>
-      <button id="choose" disabled class="primary"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>Import file</button>
+      <button id="open-accounts" disabled><svg viewBox="0 0 20 20"><circle cx="10" cy="7" r="3"/><path d="M4 16c0-3 2.7-5 6-5s6 2 6 5"/></svg><span id="account-chip">No account</span></button>
+      <button id="open-mapper" disabled><svg viewBox="0 0 20 20"><circle cx="5" cy="5" r="2.2"/><circle cx="15" cy="6" r="2.2"/><circle cx="10" cy="15" r="2.2"/><path d="m7 5.5 6 .3M6.2 6.8l2.8 6.4M13.8 7.8l-2.6 5.5"/></svg>Map</button>
+      <button id="choose" disabled class="primary"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>Import</button>
     </div>
   </header>
   <div id="notice" role="status" hidden><span></span><button aria-label="Dismiss message">Dismiss</button></div>
@@ -49,11 +51,19 @@
       </footer>
     </main>
     <aside id="context" aria-label="Context links">
-      <h2>Context <small>Inspect only</small></h2>
+      <div class="aside-head">
+        <h2>Context <small>Inspect only</small></h2>
+        <div class="segmented" role="tablist" aria-label="Context view">
+          <button id="tab-timeline" role="tab" aria-selected="true">Timeline</button>
+          <button id="tab-map" role="tab" aria-selected="false">Concept map</button>
+        </div>
+      </div>
       <div id="timeline"></div>
+      <div id="concept-map" hidden></div>
     </aside>
   </div>
-  <dialog>
+
+  <dialog id="import-dialog">
     <form id="details">
       <h1>Import lecture</h1>
       <p id="filename"></p>
@@ -64,6 +74,90 @@
       <p id="privacy"></p>
       <div class="actions"><button type="button" id="cancel">Cancel</button><button class="primary">Import</button></div>
     </form>
+  </dialog>
+
+  <dialog id="accounts-dialog" class="wide">
+    <div class="dialog-head">
+      <div>
+        <h1>AI mapping accounts</h1>
+        <p>Use plans and local models. No preset account, no paid API keys, no imported credentials, and no automatic switching.</p>
+      </div>
+      <span id="vault-badge" class="badge"></span>
+    </div>
+    <div id="account-list" class="stack"></div>
+    <div class="divider"></div>
+    <div class="setup-grid">
+      <section class="setup-card">
+        <h3>ChatGPT plan</h3>
+        <p>Independent Sign in with ChatGPT (PKCE, text only, store=false). Shares your plan allowance and may draw enabled credits.</p>
+        <button type="button" id="btn-connect-chatgpt">Sign in with ChatGPT</button>
+      </section>
+      <section class="setup-card">
+        <h3>Local model (loopback)</h3>
+        <p>OpenAI-compatible server on 127.0.0.1, localhost, or ::1. Remote hosts are blocked.</p>
+        <label>Loopback URL<input id="local-url" type="url" placeholder="http://127.0.0.1:11434/v1"></label>
+        <label>Model name<input id="local-model" type="text" placeholder="llama3.2"></label>
+        <button type="button" id="btn-connect-local">Save local model</button>
+      </section>
+      <section class="setup-card">
+        <h3>Claude Prompt Pack</h3>
+        <p>Manual export and validated JSON import. Stores zero Claude credentials and makes no network calls.</p>
+        <button type="button" id="btn-connect-pack">Use manual Prompt Pack</button>
+      </section>
+      <section class="setup-card">
+        <h3>Offline grouping</h3>
+        <p>Built-in rule-based grouping in class order at $0 with zero network calls or accounts.</p>
+        <button type="button" id="btn-select-offline">Use offline grouping</button>
+      </section>
+    </div>
+    <p class="policy-note">Excluded by policy: Claude subscription login, paid Claude/OpenAI/Gemini API keys, and reading credentials from other apps or environment variables. Audio transcription stays strictly local.</p>
+    <div class="actions"><button type="button" id="close-accounts">Done</button></div>
+  </dialog>
+
+  <dialog id="consent-dialog" class="wide">
+    <h1>Review outgoing text before mapping</h1>
+    <p id="consent-dest"></p>
+    <div class="redaction-controls">
+      <label class="check"><input type="checkbox" id="red-qa" checked> Redact Q&amp;A / student lines</label>
+      <label class="check"><input type="checkbox" id="red-emails" checked> Redact emails</label>
+      <label class="check"><input type="checkbox" id="red-phones" checked> Redact phones</label>
+      <label class="check"><input type="checkbox" id="red-urls" checked> Redact URLs</label>
+      <label class="check"><input type="checkbox" id="red-ids" checked> Redact IDs</label>
+    </div>
+    <label>Redact custom names or terms (comma-separated)
+      <input type="text" id="red-custom" placeholder="e.g. Dr. Patel, Asha">
+    </label>
+    <div class="preview-meta">
+      <span id="preview-stats"></span>
+      <span id="preview-digest" class="mono"></span>
+    </div>
+    <pre id="consent-preview" tabindex="0" aria-label="Exact outgoing text preview"></pre>
+    <p class="policy-note">Local audio never leaves this device. Any names left in the preview above will be sent or copied to the selected destination. Stopping on error never switches providers.</p>
+    <div class="actions">
+      <button type="button" id="cancel-consent">Cancel</button>
+      <button type="button" id="open-pack-import">Import Prompt Pack JSON</button>
+      <button type="button" id="approve-map" class="primary">Approve &amp; map</button>
+    </div>
+  </dialog>
+
+  <dialog id="pack-dialog" class="wide">
+    <h1>Claude Prompt Pack</h1>
+    <p>Copy the approved redacted prompt into your own Claude.ai chat, then paste the returned JSON below to validate every span and timestamp.</p>
+    <div class="pack-section">
+      <div class="row-between">
+        <strong>1. Approved outgoing prompt</strong>
+        <button type="button" id="copy-pack">Copy prompt</button>
+      </div>
+      <textarea id="pack-prompt" readonly rows="7" aria-label="Approved prompt text"></textarea>
+    </div>
+    <div class="pack-section">
+      <strong>2. Paste JSON reply</strong>
+      <textarea id="pack-reply" rows="7" placeholder='{"concepts": [...]}' aria-label="JSON reply from Claude"></textarea>
+    </div>
+    <div class="actions">
+      <button type="button" id="close-pack">Close</button>
+      <button type="button" id="submit-pack" class="primary">Validate &amp; save map</button>
+    </div>
   </dialog>
 </body>
 </html>

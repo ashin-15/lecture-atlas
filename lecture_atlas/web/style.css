@@ -18,7 +18,7 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { display: flex; flex-direction: column; height: 100vh; margin: 0; overflow: hidden; }
-button, input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+button, input, textarea { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; font-weight: 550; cursor: pointer; text-align: left; }
 button:hover { border-color: var(--accent); background: var(--tint); }
 button:disabled { opacity: .55; cursor: default; }
@@ -93,6 +93,44 @@ dialog h1 { margin: 0; font-size: 21px; }
 form label { display: grid; gap: 6px; margin: 14px 0; font-size: 13px; }
 form input { min-width: 0; }
 .actions { justify-content: flex-end; gap: 10px; margin-top: 22px; }
+dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
+.dialog-head, .row-between, .preview-meta, .map-node-top, .account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dialog-head p { margin: 4px 0 0; }
+.divider { height: 1px; background: var(--line); margin: 16px 0; }
+.stack { display: grid; gap: 8px; margin-top: 12px; }
+.account-row { padding: 11px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.account-row.active { border-color: var(--accent); background: #0e202e; }
+.account-info { display: grid; gap: 4px; min-width: 0; }
+.account-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.account-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.setup-card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); display: grid; gap: 8px; align-content: start; }
+.setup-card h3 { margin: 0; font-size: 14px; }
+.setup-card p { margin: 0; font-size: 12px; }
+.setup-card label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.setup-card input { padding: 6px 9px; font-size: 12.5px; }
+.policy-note { font-size: 12px; color: var(--muted); margin: 12px 0 0; }
+.redaction-controls { display: flex; flex-wrap: wrap; gap: 10px 16px; margin: 10px 0 12px; }
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--body); }
+.check input { margin: 0; padding: 0; }
+.preview-meta { margin: 12px 0 6px; font-size: 12px; color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 11px; }
+#consent-preview { max-height: 220px; overflow: auto; white-space: pre-wrap; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font: 12px/1.5 var(--mono); color: var(--body); }
+.pack-section { display: grid; gap: 6px; margin-top: 12px; }
+.pack-section textarea { width: 100%; resize: vertical; background: var(--bg); font: 12px/1.45 var(--mono); }
+.aside-head { position: sticky; top: 0; z-index: 1; background: var(--rail); padding-bottom: 10px; }
+.aside-head h2 { position: static; padding-bottom: 8px; }
+.segmented { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+.segmented button { padding: 5px 8px; font-size: 12px; border: none; background: transparent; border-radius: 6px; justify-content: center; }
+.segmented button[aria-selected=true] { background: var(--tint); color: var(--accent); }
+.empty-note { padding: 10px 8px; font-size: 12.5px; color: var(--muted); }
+.map-summary { padding: 4px 6px 8px; }
+.map-node { display: grid; gap: 6px; padding: 11px 12px; margin-bottom: 9px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.map-node.flagged, .map-node.gap { border-color: #945d32; background: #221b19; }
+.map-node p { margin: 0; font-size: 12.5px; color: var(--body); }
+.span-link { display: flex; align-items: center; gap: 8px; padding: 5px 8px; font-size: 12px; border-radius: 7px; background: var(--bg); }
+.span-link.qual time { color: var(--warn); }
+.warn-text { color: var(--warn); font-size: 11.5px; }
 @media (max-width: 1000px) {
   header { padding-inline: 14px; }
   .brand { font-size: 16px; gap: 6px; }
