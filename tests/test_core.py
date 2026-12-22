@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -205,6 +206,24 @@ The decline started earlier in some regions.
             )
         decoder.assert_not_called()
         self.assertEqual(list(self.library.directory.glob("*.wav")), [])
+
+    def test_failed_transcription_removes_decoded_audio_and_leaves_no_chapter(self):
+        before = self.library.catalog()
+
+        def fail_after_decode(path):
+            self.assertEqual(path.parent, self.library.directory)
+            with wave.open(str(path)) as replay:
+                self.assertGreater(replay.getnframes(), 0)
+            raise RuntimeError("Transcription interrupted")
+
+        speech = Mock(spec=asr.TranscriptionHook)
+        speech.transcribe.side_effect = fail_after_decode
+        with self.assertRaisesRegex(RuntimeError, "Transcription interrupted"):
+            self.library.import_file(
+                SAMPLES / "math.wav", "MATH 301", "Bounds", "2026-10-16", speech
+            )
+        self.assertEqual(list(self.library.directory.glob("*.wav")), [])
+        self.assertEqual(self.library.catalog(), before)
 
     def test_http_seek_returns_exact_partial_audio_and_rejects_past_end(self):
         base = self.enterContext(serve(self.library))
