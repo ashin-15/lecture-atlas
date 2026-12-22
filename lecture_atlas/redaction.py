@@ -34,7 +34,12 @@ _PHONE = re.compile(
     r")(?!\w)"
 )
 _LABELLED_PHONE = re.compile(
-    r"\b(?:phone|tel(?:ephone)?|mobile|cell)\s*[:#\-]?\s*\+?\d{7,15}\b",
+    r"\b(?:phone|tel(?:ephone)?|mobile|cell)\s*[:#\-]?\s*"
+    r"(?:\+\d{1,3}[\s.\-]?)?"
+    r"(?:\(\d{2,4}\)[\s.\-]?\d{3,5}[\s.\-]?\d{3,5}"
+    r"|\d{2,5}[\s.\-]\d{3,5}[\s.\-]\d{3,5}"
+    r"|\d{5}[\s.\-]\d{5}"
+    r"|\d{7,15})\b",
     re.IGNORECASE,
 )
 _URL = re.compile(r"\bhttps?://[^\s<>()]+", re.IGNORECASE)

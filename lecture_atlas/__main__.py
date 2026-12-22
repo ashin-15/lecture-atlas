@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import wave
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 from threading import Lock, Thread
@@ -79,6 +80,9 @@ class Desktop:
         self.selection_epoch = 0
         self._disconnect_epochs: dict[str, int] = {}
         self.approved_packs: dict[int, dict] = {}
+        self._account_executor = ThreadPoolExecutor(max_workers=1)
+        self._critical_threads: set[Thread] = set()
+        self._critical_lock = Lock()
         self.window = Gtk.Window(title="Lecture Atlas")
         self.window.set_default_size(1280, 840)
         self.window.set_size_request(820, 540)
@@ -169,13 +173,17 @@ class Desktop:
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
         elif action == "select_account":
-            self._handle_select_account(message.get("id"))
+            self._submit_account_op(self._handle_select_account, message.get("id"))
         elif action == "select_model":
-            self._handle_select_model(message.get("id", ""), message.get("model", ""))
+            self._submit_account_op(
+                self._handle_select_model, message.get("id", ""), message.get("model", "")
+            )
         elif action == "connect_local":
-            self._handle_connect_local(message.get("endpoint", ""), message.get("model", ""))
+            self._submit_account_op(
+                self._handle_connect_local, message.get("endpoint", ""), message.get("model", "")
+            )
         elif action == "connect_prompt_pack":
-            self._handle_connect_prompt_pack()
+            self._submit_account_op(self._handle_connect_prompt_pack)
         elif action == "connect_chatgpt":
             if self.login_busy:
                 self.notify("account_error", "A ChatGPT sign-in is already waiting for your browser.")
@@ -189,11 +197,9 @@ class Desktop:
                 self.notify("account_error", "Another account disconnect is already in progress.")
                 return
             self.disconnect_busy = True
-            Thread(
-                target=self._handle_disconnect_account,
-                args=(str(message.get("id", "")),),
-                daemon=True,
-            ).start()
+            self._start_critical_thread(
+                self._handle_disconnect_account, str(message.get("id", ""))
+            )
         elif action == "open_usage":
             usage_url = provider_info("chatgpt_plan").get("usage_url", "")
             if usage_url and not webbrowser.open(usage_url):
@@ -218,7 +224,7 @@ class Desktop:
                 )
                 return
             self.map_busy = True
-            Thread(target=self._handle_run_map, args=(message,), daemon=True).start()
+            self._start_critical_thread(self._handle_run_map, message)
         elif action == "import_prompt_pack":
             if self.map_busy:
                 self.notify(
@@ -243,6 +249,22 @@ class Desktop:
             existing = self.approved_packs.get(lid)
             if existing and existing.get("pack_id") == pack_id:
                 self.approved_packs.pop(lid, None)
+
+    def _submit_account_op(self, fn, *args):
+        self._account_executor.submit(fn, *args)
+
+    def _start_critical_thread(self, fn, *args):
+        def _runner():
+            try:
+                fn(*args)
+            finally:
+                with self._critical_lock:
+                    self._critical_threads.discard(thread)
+
+        thread = Thread(target=_runner, daemon=False)
+        with self._critical_lock:
+            self._critical_threads.add(thread)
+        thread.start()
 
     def _idle_notify(self, event, value=None, **details):
         # PyGObject GLib.idle_add accepts positional args and priority only, not arbitrary kwargs.
@@ -290,16 +312,16 @@ class Desktop:
                     self.vault.select(None)
             else:
                 self.vault.select(str(account_id))
-            self.notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
         except (ValueError, OSError) as error:
-            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
 
     def _handle_select_model(self, account_id: str, model: str):
         try:
             self.vault.update_model(str(account_id), str(model).strip())
-            self.notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
         except (ValueError, OSError) as error:
-            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_local(self, endpoint: str, model: str):
         try:
@@ -320,9 +342,9 @@ class Desktop:
                 ),
                 select=True,
             )
-            self.notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
         except (ValueError, OSError) as error:
-            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_prompt_pack(self):
         try:
@@ -339,9 +361,9 @@ class Desktop:
                 ),
                 select=True,
             )
-            self.notify("accounts", self.accounts_payload())
+            self._idle_notify_accounts()
         except (ValueError, OSError) as error:
-            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_chatgpt(self, start_epoch: int, existing_id: str | None = None):
         server = None
@@ -538,7 +560,7 @@ class Desktop:
                     lecture=lecture_id,
                     request_id=req_id,
                 )
-        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
             self._idle_notify(
                 "map_error",
                 scrub_secrets(str(error)),
@@ -590,7 +612,7 @@ class Desktop:
             if pack:
                 self.approved_packs.pop(lecture_id, None)
             self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id, source="pack_import")
-        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
             self._idle_notify(
                 "pack_error",
                 scrub_secrets(str(error)),
@@ -631,6 +653,12 @@ class Desktop:
             self.job.cancel()
         if self.import_thread and self.import_thread.is_alive():
             self.import_thread.join(timeout=5.0)
+        self._account_executor.shutdown(wait=True, cancel_futures=False)
+        with self._critical_lock:
+            pending = list(self._critical_threads)
+        for thread in pending:
+            if thread.is_alive():
+                thread.join(timeout=5.0)
         Gtk.main_quit()
 
 

@@ -532,7 +532,7 @@ class AccountVault:
             if target and target.credential_backend:
                 store = self._store_for_backend(target.credential_backend)
                 removed = store.delete(account_id)
-                if not removed:
+                if not removed and store.get(account_id) is not None:
                     raise ValueError(
                         f"Could not remove credential from '{target.credential_backend}'. Account remains listed."
                     )

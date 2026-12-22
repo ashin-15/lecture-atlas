@@ -14,7 +14,7 @@ let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog
 let currentMap = null, contextTab = 'timeline';
 let previewRequest = 0, consentPreview = null, consentBinding = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
-let activePackLecture = null, activePackId = '';
+let activePackLecture = null, activePackId = '', packDialogGen = 0;
 let importBusy = false, loginBusy = false, navEpoch = 0;
 
 function element(tag, text, style) {
@@ -235,6 +235,7 @@ async function loadLibrary(selected) {
 }
 
 function clearPackState() {
+  packDialogGen++;
   if (activePackLecture != null && activePackId) send({ action: 'clear_pack', lecture: activePackLecture, pack_id: activePackId });
   activePackLecture = null;
   activePackId = '';
@@ -244,18 +245,28 @@ function clearPackState() {
   dialogFeedback('#pack-feedback', '');
 }
 
+function invalidateConsentDialog() {
+  previewRequest++;
+  consentPreview = null;
+  consentBinding = null;
+  $('#confirm-sharing').checked = false;
+  $('#confirm-sharing').disabled = true;
+  if (consentDialog.open) consentDialog.close();
+}
+
 async function openChapter(id, target) {
   const ticket = ++request;
   if (chapter?.id !== id) {
     navEpoch++;
     clearPackState();
-    if (consentDialog.open) consentDialog.close();
+    invalidateConsentDialog();
     if (packDialog.open) packDialog.close();
     const [passages, mapData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
     ]);
     if (ticket !== request) return;
+    invalidateConsentDialog();
     chapter = chapters.find(c => c.id === id);
     rows = passages;
     currentMap = mapData;
@@ -599,7 +610,13 @@ $('#open-pack-import').onclick = () => {
   packDialog.showModal();
 };
 $('#approve-map').onclick = () => {
-  if (!consentBinding || !consentPreview || activeModelRequest != null) return;
+  if (
+    !consentBinding ||
+    !consentPreview ||
+    activeModelRequest != null ||
+    consentBinding.lecture !== chapter?.id ||
+    consentPreview.lecture_id !== chapter?.id
+  ) return;
   const reqId = ++mapRequest;
   activeModelRequest = { id: reqId, lecture: consentBinding.lecture, nav: navEpoch };
   const bound = consentBinding;
@@ -636,7 +653,7 @@ packDialog.addEventListener('close', () => clearPackState());
 $('#submit-pack').onclick = () => {
   if (!chapter || activePackLecture !== chapter.id || activePackImportRequest != null) return;
   const reqId = ++mapRequest;
-  activePackImportRequest = { id: reqId, lecture: activePackLecture, pack_id: activePackId };
+  activePackImportRequest = { id: reqId, lecture: activePackLecture, pack_id: activePackId, gen: packDialogGen };
   $('#submit-pack').disabled = true;
   send({
     action: 'import_prompt_pack',
@@ -669,8 +686,13 @@ window.receive = message => {
   } else if (message.event === 'imported') {
     importBusy = false;
     $('#choose').disabled = false;
-    notice('');
-    loadLibrary(message.value).catch(showError);
+    if (packDialog.open || activePackImportRequest != null || consentDialog.open) {
+      notice('Lecture imported. Finish your open dialog before opening it.');
+      refreshCatalog().catch(showError);
+    } else {
+      notice('');
+      loadLibrary(message.value).catch(showError);
+    }
   } else if (message.event === 'import_error') {
     importBusy = false;
     $('#choose').disabled = false;
@@ -678,9 +700,14 @@ window.receive = message => {
   } else if (message.event === 'accounts') {
     accountState = message.value;
     renderAccounts();
-    if (consentDialog.open && consentBinding) {
+    if (consentDialog.open) {
       const current = selectedAccount();
-      if (!current || current.id !== consentBinding.account_id || current.model !== consentBinding.model || current.endpoint !== consentBinding.endpoint) {
+      if (!consentBinding && current) {
+        requestPreview();
+      } else if (
+        consentBinding &&
+        (!current || current.id !== consentBinding.account_id || current.model !== consentBinding.model || current.endpoint !== consentBinding.endpoint)
+      ) {
         requestPreview();
       }
     }
@@ -738,8 +765,13 @@ window.receive = message => {
       if (consentDialog.open) updateApproveButton();
     }
     if (matchesPack) {
+      const sameDialog = packDialogGen === activePackImportRequest.gen;
       activePackImportRequest = null;
       $('#submit-pack').disabled = false;
+      if (isPackImport && sameDialog && packDialog.open) {
+        clearPackState();
+        packDialog.close();
+      }
     }
     if (!matchesModel && !matchesPack) return;
     if (message.lecture !== chapter?.id) {
@@ -748,10 +780,6 @@ window.receive = message => {
     }
     notice(`Concept map saved (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
     currentMap = message.value;
-    if (isPackImport && matchesPack && packDialog.open) {
-      clearPackState();
-      packDialog.close();
-    }
     renderConceptMap();
     setContextTab('map');
   } else if (message.event === 'copied') {
@@ -761,13 +789,17 @@ window.receive = message => {
     notice('Approved Prompt Pack copied to clipboard.');
   } else if (message.event === 'pack_error') {
     const matchesImport = activePackImportRequest && message.request_id === activePackImportRequest.id;
+    let sameDialog = false;
     if (matchesImport) {
+      sameDialog = packDialogGen === activePackImportRequest.gen;
       activePackImportRequest = null;
       $('#submit-pack').disabled = false;
     } else if (!message.pack_id || message.pack_id !== activePackId || message.lecture !== activePackLecture) {
       return;
+    } else {
+      sameDialog = true;
     }
-    if (packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
+    if (sameDialog && packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'map_error') {
     if (activeModelRequest && message.request_id === activeModelRequest.id) {

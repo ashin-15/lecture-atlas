@@ -229,6 +229,12 @@ def validate_concept_map(
                         and q_start < earliest_start
                     ):
                         order_msg = f"Qualification timestamp {q_start:.3f}s precedes the concept's source time."
+                    elif q_order == earliest_order and (
+                        earliest_start is None
+                        or not _is_finite_number(q_start)
+                        or q_start <= earliest_start
+                    ):
+                        order_msg = f"Qualification on passage {cleaned['passage_id']} does not cite a later occurrence."
                     if order_msg:
                         cleaned["verified"] = False
                         cleaned["issues"].append(order_msg)

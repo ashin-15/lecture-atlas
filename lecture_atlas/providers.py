@@ -667,7 +667,7 @@ class ChatGPTPlanClient:
             raise ProviderError(
                 f"Request failed (HTTP {code}).", status=code, secrets_to_scrub=scrub
             ) from None
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError) as err:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError) as err:
             raise ProviderError(f"Connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("Endpoint returned a non-object JSON payload.")
@@ -695,7 +695,7 @@ class ChatGPTPlanClient:
                 status=code,
                 secrets_to_scrub=scrub,
             ) from None
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError) as err:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError) as err:
             raise ProviderError(f"OAuth connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("OAuth endpoint returned a non-object JSON payload.")
@@ -724,7 +724,7 @@ def parse_responses_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()
             break
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise ProviderError("Malformed JSON in SSE stream. Stopped cleanly.") from exc
         if not isinstance(data, dict):
             raise ProviderError("Malformed event payload in SSE stream. Stopped cleanly.")
@@ -807,7 +807,7 @@ class LocalModelClient:
                 f"Local model returned HTTP {code}. No fallback provider ran.",
                 status=code,
             ) from None
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError):
             raise ProviderError(
                 f"Cannot reach local model at {safe_base}. Start your loopback server and retry."
             ) from None
@@ -846,7 +846,7 @@ def _parse_json_object(text: str, label: str) -> dict:
         stripped = "\n".join(lines).strip()
     try:
         data = json.loads(stripped)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ProviderError(f"{label} is not valid JSON.") from exc
     if not isinstance(data, dict) or not isinstance(data.get("concepts"), list):
         raise ProviderError(f"{label} must be a JSON object with a 'concepts' list.")
