@@ -7,6 +7,20 @@ import re
 import time
 
 from .models import Passage, annotate
+from .audio_notes import (
+    GEMMA_MODEL_LABEL,
+    AudioNotesError,
+    LocalGemmaAudioClient,
+    ManagedLlamaServer,
+    build_clip_prompt,
+    compute_coverage,
+    derive_excluded_audio_ranges,
+    extract_clip_wav_bytes,
+    find_local_gemma_status,
+    merge_clip_results,
+    plan_audio_clips,
+    probe_audio_capability,
+)
 from .providers import (
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
@@ -17,16 +31,27 @@ from .providers import (
     parse_prompt_pack_reply,
 )
 from .redaction import (
+    JOINT_AUDIO_CLIP_INSTRUCTIONS,
     RedactedPreview,
     RedactionOptions,
     build_preview,
     is_redaction_placeholder,
+    redact_text,
     verify_consent_digest,
 )
 from .vault import AccountVault
 
 ALLOWED_KINDS = {"claim", "definition", "example", "caveat", "gap"}
 ALLOWED_STEP_KINDS = {"transition", "step", "result", "gap", "caveat", "unclear"}
+ALLOWED_NOTE_ITEM_KINDS = {
+    "definition", "formula", "derivation", "example", "explanation",
+    "caveat", "gap", "unclear", "conflict",
+}
+ALLOWED_RELATION_KINDS = {"builds_on", "qualifies", "contrasts", "sequence"}
+_QUESTION_START_RE = re.compile(
+    r"^\s*(?:can|could|would|should|do|does|did|is|are|was|were|what|why|how|when|where|which|who|prove|show|find|calculate|solve|quiz)\b",
+    re.IGNORECASE,
+)
 ALLOWED_MATH_OPERATORS = {
     "=", "≠", "≈", "≡", "<", ">", "≤", "≥", "+", "-", "−", "±", "∓",
     "×", "·", "÷", "/", "(", ")", "[", "]", "{", "}", ",", ".", ";", ":",
@@ -799,3 +824,729 @@ def import_prompt_pack(
         consent_sha256=server_consent_sha256,
         data=validated,
     )
+
+
+def _validate_note_item(
+    item: object,
+    by_id: dict[int, dict],
+    order_index: dict[int, int],
+    seconds: float | None,
+    *,
+    section_title: str,
+    item_idx: int,
+    default_attribution: str = "paraphrase",
+) -> tuple[dict, list[str]]:
+    label = f"{section_title} item {item_idx + 1}"
+    issues: list[str] = []
+    if not isinstance(item, dict):
+        raise ValueError(f"{label} must be an object.")
+    raw_kind = str(item.get("kind", "explanation")).strip().lower()
+    if raw_kind not in ALLOWED_NOTE_ITEM_KINDS:
+        issues.append(f"{label} has unsupported kind {raw_kind!r}.")
+        kind = "explanation"
+    else:
+        kind = raw_kind
+    raw_text = item.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    if not text:
+        issues.append(f"{label} is missing text.")
+
+    raw_sources = item.get("sources")
+    if raw_sources is None:
+        raw_sources = []
+    if not isinstance(raw_sources, list):
+        raise ValueError(f"{label} sources must be a list.")
+
+    sources: list[dict] = []
+    if not raw_sources:
+        issues.append(f"{label} has no cited source passages.")
+    else:
+        for src in raw_sources:
+            cleaned_src, src_issues = _validate_span(
+                src, by_id, order_index, seconds, label=f"{label} source"
+            )
+            cleaned_src.pop("order", None)
+            sources.append(cleaned_src)
+            issues.extend(src_issues)
+
+    verified_sources = [s for s in sources if s["verified"]]
+    if kind == "gap" and not any(
+        isinstance(s.get("passage_id"), int)
+        and s["passage_id"] in by_id
+        and _passage_supports_gap(by_id[s["passage_id"]])
+        for s in verified_sources
+    ):
+        issues.append(f"{label} marked as gap has no supported gap passage.")
+
+    math_obj = None
+    if item.get("math") is not None:
+        math_obj, math_issues = validate_math_ast(item.get("math"))
+        issues.extend(math_issues)
+
+    conflict_obj = None
+    if kind == "conflict" or isinstance(item.get("conflict"), dict):
+        raw_cf = item.get("conflict") if isinstance(item.get("conflict"), dict) else {}
+        conflict_obj = {
+            "transcript_reading": str(raw_cf.get("transcript_reading", "")).strip(),
+            "audio_reading": str(raw_cf.get("audio_reading", "")).strip(),
+            "note": str(raw_cf.get("note", "")).strip(),
+        }
+
+    verified = bool(text) and bool(sources) and not issues
+    withheld = kind not in ("gap", "unclear", "conflict") and not verified_sources
+
+    if kind == "gap":
+        attribution = "gap"
+    elif kind == "unclear":
+        attribution = "unclear"
+    elif kind == "conflict":
+        attribution = "conflict"
+    elif default_attribution == "excerpt" and verified_sources and any(
+        _norm_exact(text) == _norm_exact(s["quote"]) for s in verified_sources
+    ):
+        attribution = "excerpt"
+    elif text and verified_sources and any(
+        _norm_exact(text) == _norm_exact(s["quote"]) for s in verified_sources
+    ):
+        attribution = "verbatim"
+    else:
+        attribution = "paraphrase"
+
+    cleaned = {
+        "kind": kind,
+        "text": text,
+        "attribution": attribution,
+        "sources": sources,
+        "verified": verified,
+        "withheld": withheld,
+        "issues": issues,
+    }
+    if math_obj is not None:
+        cleaned["math"] = math_obj
+    if conflict_obj is not None:
+        cleaned["conflict"] = conflict_obj
+    return cleaned, issues
+
+
+def validate_study_notes(
+    raw: dict,
+    passages: list[dict],
+    seconds: float | None,
+    *,
+    mode: str = "notes",
+    coverage: dict | None = None,
+    excluded_ranges: list[dict] | None = None,
+    default_attribution: str = "paraphrase",
+) -> tuple[dict, dict]:
+    """Validate structured study notes document and return (document, matching_map_data)."""
+    if not isinstance(raw, dict):
+        raise ValueError("Study notes payload must be a JSON object.")
+
+    by_id = {int(p["id"]): p for p in passages}
+    order_index = {int(p["id"]): idx for idx, p in enumerate(passages)}
+
+    # Validate concepts using existing strict validator.
+    raw_concepts = raw.get("concepts") if isinstance(raw.get("concepts"), list) else []
+    map_data = validate_concept_map(
+        {"concepts": raw_concepts},
+        passages,
+        seconds,
+        reject_empty=False,
+        default_attribution=default_attribution,
+    )
+
+    # Validate ordered concept relationships (sequence != causation).
+    cleaned_relations: list[dict] = []
+    for rel in raw.get("concept_relations", []) if isinstance(raw.get("concept_relations"), list) else []:
+        if not isinstance(rel, dict):
+            continue
+        r_from = str(rel.get("from", "")).strip()
+        r_to = str(rel.get("to", "")).strip()
+        r_kind = str(rel.get("relation", "sequence")).strip().lower()
+        if r_kind not in ALLOWED_RELATION_KINDS:
+            r_kind = "sequence"
+        if r_from and r_to:
+            cleaned_relations.append(
+                {
+                    "from": r_from,
+                    "to": r_to,
+                    "relation": r_kind,
+                    "note": str(rel.get("note", "")).strip(),
+                }
+            )
+
+    # Validate ordered teaching sections.
+    cleaned_sections: list[dict] = []
+    valid_section_ids: set[str] = set()
+    raw_sections = raw.get("sections") if isinstance(raw.get("sections"), list) else []
+    verified_items = 0
+    flagged_items = 0
+    for s_idx, sec in enumerate(raw_sections):
+        if not isinstance(sec, dict):
+            continue
+        sec_title = str(sec.get("title", "")).strip() or f"Section {s_idx + 1}"
+        sec_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(sec.get("id", f"sec-{s_idx + 1}")).strip()).strip("-")
+        if not sec_id or sec_id in valid_section_ids:
+            sec_id = f"sec-{s_idx + 1}"
+        valid_section_ids.add(sec_id)
+
+        raw_items = sec.get("items") if isinstance(sec.get("items"), list) else []
+        cleaned_items: list[dict] = []
+        sec_issues: list[str] = []
+        for i_idx, item in enumerate(raw_items):
+            cleaned_item, item_issues = _validate_note_item(
+                item,
+                by_id,
+                order_index,
+                seconds,
+                section_title=sec_title,
+                item_idx=i_idx,
+                default_attribution=default_attribution,
+            )
+            if cleaned_item["verified"]:
+                verified_items += 1
+            else:
+                flagged_items += 1
+            cleaned_items.append(cleaned_item)
+            sec_issues.extend(item_issues)
+
+        depends_on = [str(d).strip() for d in (sec.get("depends_on") or []) if str(d).strip()]
+        cleaned_sections.append(
+            {
+                "id": sec_id,
+                "title": sec_title,
+                "summary": str(sec.get("summary", "")).strip(),
+                "depends_on": depends_on,
+                "next_reason": str(sec.get("next_reason", "")).strip(),
+                "items": cleaned_items,
+                "verified": bool(cleaned_items) and not sec_issues,
+                "issues": sec_issues,
+            }
+        )
+
+    # Validate audio-vs-transcript conflicts.
+    cleaned_conflicts: list[dict] = []
+    for cf in raw.get("conflicts", []) if isinstance(raw.get("conflicts"), list) else []:
+        if not isinstance(cf, dict):
+            continue
+        pid = cf.get("passage_id")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid not in by_id:
+            continue
+        passage = by_id[pid]
+        cleaned_conflicts.append(
+            {
+                "passage_id": pid,
+                "start": passage["start"],
+                "end": passage["end"],
+                "transcript_reading": str(cf.get("transcript_reading", "")).strip() or passage["text"],
+                "audio_reading": str(cf.get("audio_reading", "")).strip(),
+                "note": str(cf.get("note", "")).strip(),
+            }
+        )
+
+    # Validate consolidated deduplicated formula sheet (omit empty for non-math lectures).
+    cleaned_formulas: list[dict] = []
+    seen_formula_texts: set[str] = set()
+    for f_idx, f in enumerate(raw.get("formula_sheet", []) if isinstance(raw.get("formula_sheet"), list) else []):
+        if not isinstance(f, dict):
+            continue
+        math_obj, math_issues = validate_math_ast(f.get("math"))
+        if math_obj is None or math_issues:
+            continue
+        norm_key = _norm_exact(math_obj["text"]).lower()
+        if norm_key in seen_formula_texts:
+            continue
+        sources: list[dict] = []
+        for src in f.get("sources", []) if isinstance(f.get("sources"), list) else []:
+            cleaned_src, _ = _validate_span(src, by_id, order_index, seconds, label=f"Formula {f_idx + 1} source")
+            cleaned_src.pop("order", None)
+            sources.append(cleaned_src)
+        verified_srcs = [s for s in sources if s["verified"]]
+        if not verified_srcs:
+            continue
+        seen_formula_texts.add(norm_key)
+        sec_ref = str(f.get("section_id", "")).strip()
+        if sec_ref not in valid_section_ids:
+            sec_ref = cleaned_sections[0]["id"] if cleaned_sections else ""
+        cleaned_formulas.append(
+            {
+                "id": f"formula-{len(cleaned_formulas) + 1}",
+                "label": str(f.get("label", "")).strip() or math_obj["text"],
+                "conditions": str(f.get("conditions", "")).strip(),
+                "section_id": sec_ref,
+                "math": math_obj,
+                "sources": verified_srcs,
+                "verified": True,
+            }
+        )
+
+    # Validate learning checklist as statements (NEVER quiz questions).
+    cleaned_checklist: list[dict] = []
+    for c_idx, ch in enumerate(raw.get("learning_checklist", []) if isinstance(raw.get("learning_checklist"), list) else []):
+        if not isinstance(ch, dict):
+            continue
+        text = str(ch.get("text", "")).strip()
+        if not text:
+            continue
+        if text.endswith("?") or _QUESTION_START_RE.match(text):
+            continue
+        sources = []
+        for src in ch.get("sources", []) if isinstance(ch.get("sources"), list) else []:
+            cleaned_src, _ = _validate_span(src, by_id, order_index, seconds, label=f"Checklist {c_idx + 1} source")
+            cleaned_src.pop("order", None)
+            sources.append(cleaned_src)
+        verified_srcs = [s for s in sources if s["verified"]]
+        if not verified_srcs:
+            continue
+        sec_ref = str(ch.get("section_id", "")).strip()
+        if sec_ref not in valid_section_ids:
+            sec_ref = cleaned_sections[0]["id"] if cleaned_sections else ""
+        cid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(ch.get("id", f"check-{len(cleaned_checklist) + 1}")).strip()).strip("-")
+        if not cid:
+            cid = f"check-{len(cleaned_checklist) + 1}"
+        cleaned_checklist.append(
+            {
+                "id": cid,
+                "text": text,
+                "section_id": sec_ref,
+                "sources": verified_srcs,
+                "verified": True,
+            }
+        )
+
+    if not cleaned_sections and not map_data["nodes"]:
+        raise ValueError("Study notes contained no sections or concepts. Existing notes were kept.")
+
+    label = {
+        "notes": "Audio + transcript",
+        "notes_text_only": "Transcript only",
+        "notes_offline": "Offline excerpts · not AI study notes",
+    }.get(mode, str(raw.get("label", "Audio + transcript")))
+
+    document = {
+        "label": label,
+        "mode": mode,
+        "concept_relations": cleaned_relations,
+        "sections": cleaned_sections,
+        "conflicts": cleaned_conflicts,
+        "formula_sheet": cleaned_formulas,
+        "learning_checklist": cleaned_checklist,
+        "excluded_ranges": list(excluded_ranges or []),
+        "coverage": coverage or raw.get("coverage") or {},
+        "verified_items": verified_items,
+        "flagged_items": flagged_items,
+    }
+    return document, map_data
+
+
+def build_offline_study_notes(
+    passages: list[dict],
+    seconds: float | None = None,
+) -> dict:
+    """Deterministic zero-network excerpts structured for the notes-first reader."""
+    base_map = build_offline_map(passages, include_explanations=True)
+    sections: list[dict] = []
+    relations: list[dict] = []
+    prev_title = ""
+    for idx, row in enumerate(passages):
+        tag = str(row.get("tag", ""))
+        label = str(row.get("label", "")).strip()
+        text = str(row["text"])
+        if tag == "Gap":
+            kind = "gap"
+        elif re.search(r"qualification|caveat|tentative", tag, re.IGNORECASE):
+            kind = "caveat"
+        elif re.search(r"\bdefinition\b|\bdefined as\b", text, re.IGNORECASE):
+            kind = "definition"
+        elif re.search(r"\bexample\b|\btake a\b", text, re.IGNORECASE):
+            kind = "example"
+        else:
+            kind = "explanation"
+        title = label or (text[:48].rstrip() + ("…" if len(text) > 48 else ""))
+        sec_id = f"sec-{idx + 1}"
+        span = {
+            "passage_id": int(row["id"]),
+            "start": row["start"],
+            "end": row["end"],
+            "quote": text,
+        }
+        sections.append(
+            {
+                "id": sec_id,
+                "title": title,
+                "summary": "",
+                "depends_on": [f"sec-{idx}"] if idx > 0 else [],
+                "next_reason": "sequence" if idx > 0 else "",
+                "items": [
+                    {
+                        "kind": kind,
+                        "text": text,
+                        "sources": [span],
+                    }
+                ],
+            }
+        )
+        if prev_title:
+            relations.append(
+                {
+                    "from": prev_title,
+                    "to": title,
+                    "relation": "sequence",
+                    "note": "Follows in class order.",
+                }
+            )
+        prev_title = title
+
+    return {
+        "label": "Offline excerpts · not AI study notes",
+        "concepts": base_map["concepts"],
+        "concept_relations": relations,
+        "sections": sections,
+        "conflicts": [],
+        "formula_sheet": [],
+        "learning_checklist": [],
+        "coverage": {
+            "total_seconds": float(seconds) if seconds else 0.0,
+            "allowed_seconds": float(seconds) if seconds else 0.0,
+            "covered_seconds": float(seconds) if seconds else 0.0,
+            "excluded_ranges": [],
+            "missing_ranges": [],
+            "complete": True,
+        },
+    }
+
+
+def prepare_notes_consent_preview(
+    library,
+    lecture_id: int,
+    redaction_options: dict | None = None,
+    *,
+    mode: str = "notes",
+    account_id: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    model: str = "",
+    manual_exclusions: list[dict] | None = None,
+    max_clip_seconds: float = 28.0,
+    overlap_seconds: float = 2.0,
+    compute_hashes: bool = True,
+) -> RedactedPreview:
+    """Build exact pre-send review binding both outgoing text and actual audio clip bytes."""
+    lecture = library.get_lecture(lecture_id)
+    if not lecture:
+        raise ValueError("Lecture not found.")
+    passages = library.passages(lecture_id)
+    options = RedactionOptions.from_dict(redaction_options)
+    seconds = lecture.get("seconds")
+
+    if mode == "notes":
+        audio_path = library.audio(lecture_id)
+        excluded_ranges, ambiguous_cuts = derive_excluded_audio_ranges(
+            passages,
+            options,
+            manual_exclusions=manual_exclusions,
+            total_seconds=seconds,
+        )
+        clips = plan_audio_clips(
+            audio_path,
+            passages,
+            excluded_ranges,
+            total_seconds=seconds,
+            max_clip_seconds=max_clip_seconds,
+            overlap_seconds=overlap_seconds,
+            compute_hashes=compute_hashes,
+        )
+        coverage = compute_coverage(seconds, excluded_ranges, clips, [])
+        estimated_cost = "$0 · offline local Gemma 4 E4B"
+        retention_note = "Local only · zero retention · request logging disabled · temporary audio cleared"
+    else:
+        excluded_ranges = []
+        ambiguous_cuts = []
+        clips = []
+        coverage = compute_coverage(seconds, [], [], [])
+        estimated_cost = "$0 · offline" if provider in ("offline", "local_model", "local_gemma") else "See selected provider"
+        retention_note = (
+            "Text only (no audio sent). "
+            + ("Stays on this device." if provider in ("offline", "local_model", "local_gemma") else "Subject to selected provider retention.")
+        )
+
+    return build_preview(
+        lecture,
+        passages,
+        options,
+        account_id=account_id,
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+        mode=mode,
+        audio_clips=clips,
+        excluded_ranges=excluded_ranges,
+        ambiguous_cuts=ambiguous_cuts,
+        coverage=coverage,
+        estimated_cost=estimated_cost,
+        retention_note=retention_note,
+    )
+
+
+def run_study_notes(
+    library,
+    vault: AccountVault,
+    lecture_id: int,
+    *,
+    mode: str = "notes",
+    account_id: str | None = None,
+    redaction_options: dict | None = None,
+    manual_exclusions: list[dict] | None = None,
+    approved_sha256: str = "",
+    expected_provider: str = "",
+    expected_endpoint: str = "",
+    expected_model: str = "",
+    voice_permission_confirmed: bool = False,
+    sharing_confirmed: bool = False,
+    gemma_model_path: str = "",
+    gemma_mmproj_path: str = "",
+    llama_server_bin: str = "",
+    max_clip_seconds: float = 28.0,
+    overlap_seconds: float = 2.0,
+    cancel_event=None,
+    progress_callback=None,
+    chatgpt_config: ChatGPTAuthConfig | None = None,
+    audio_client_factory=None,
+    server_factory=None,
+) -> dict:
+    """Run reviewed study notes generation with strict consent, audio redaction, and safe recovery."""
+    lecture = library.get_lecture(lecture_id)
+    if not lecture:
+        raise ValueError("Lecture not found.")
+    passages = library.passages(lecture_id)
+    seconds = lecture.get("seconds")
+    options = RedactionOptions.from_dict(redaction_options)
+
+    preview = prepare_notes_consent_preview(
+        library,
+        lecture_id,
+        redaction_options,
+        mode=mode,
+        account_id=account_id or "",
+        provider=expected_provider,
+        endpoint=expected_endpoint,
+        model=expected_model,
+        manual_exclusions=manual_exclusions,
+        max_clip_seconds=max_clip_seconds,
+        overlap_seconds=overlap_seconds,
+        compute_hashes=True,
+    )
+    verify_consent_digest(
+        lecture_id,
+        preview.outgoing_text,
+        approved_sha256,
+        account_id=account_id or "",
+        provider=expected_provider,
+        endpoint=expected_endpoint,
+        model=expected_model,
+        mode=mode,
+        audio_clips=preview.audio_clips,
+        excluded_ranges=preview.excluded_ranges,
+    )
+
+    if mode == "notes_offline" or account_id == "offline":
+        if expected_provider != "offline":
+            raise ValueError("Selected destination changed after preview. Review and approve again.")
+        raw = build_offline_study_notes(passages, seconds=seconds)
+        doc, map_data = validate_study_notes(
+            raw,
+            passages,
+            seconds,
+            mode="notes_offline",
+            coverage=raw["coverage"],
+            default_attribution="excerpt",
+        )
+        return library.save_study_notes(
+            lecture_id,
+            mode="notes_offline",
+            provider="offline",
+            model="deterministic-rules",
+            consent_sha256=preview.sha256,
+            document=doc,
+            coverage=raw["coverage"],
+            map_data=map_data,
+        )
+
+    if mode == "notes":
+        if not voice_permission_confirmed:
+            raise ValueError(
+                "Confirm affirmative permission to process these lecture audio clips before running joint analysis."
+            )
+        if preview.ambiguous_cuts:
+            raise ValueError(
+                "Joint audio analysis is blocked until ambiguous redacted audio cuts are resolved: "
+                + preview.ambiguous_cuts[0]["reason"]
+            )
+        audio_path = library.audio(lecture_id)
+        if not audio_path or not audio_path.is_file():
+            raise ValueError(
+                "This lecture has no local audio file. Choose Transcript only explicitly if you want text-only notes."
+            )
+        if not preview.audio_clips:
+            raise ValueError(
+                "No allowed audio intervals remain after exclusions. Adjust exclusions or cancel."
+            )
+
+        # Prepare redacted passage lookup so excluded text never leaks into any clip prompt.
+        redacted_by_id = {p.passage_id: p.to_dict() for p in preview.passages}
+        server = None
+        completed_clip_ids: list[str] = []
+        clip_results: list[dict] = []
+
+        try:
+            if audio_client_factory is not None:
+                client = audio_client_factory()
+            else:
+                if expected_provider == "local_gemma":
+                    status = find_local_gemma_status(
+                        model_path=gemma_model_path,
+                        mmproj_path=gemma_mmproj_path,
+                        llama_server_bin=llama_server_bin,
+                    )
+                    if not status["ready"]:
+                        raise AudioNotesError(
+                            "Local Gemma 4 E4B is not ready (missing: "
+                            + ", ".join(status["missing"])
+                            + "). No weights are downloaded automatically."
+                        )
+                    factory = server_factory or ManagedLlamaServer
+                    server = factory(
+                        server_binary=status["server_binary"],
+                        model_path=status["model_path"],
+                        mmproj_path=status["mmproj_path"],
+                    )
+                    base_url = server.start(cancel_event=cancel_event)
+                    ok, msg = probe_audio_capability(base_url, api_key=server.api_key)
+                    if not ok:
+                        raise AudioNotesError(msg)
+                    client = LocalGemmaAudioClient(
+                        base_url,
+                        model=expected_model or GEMMA_MODEL_LABEL,
+                        api_key=server.api_key,
+                    )
+                elif expected_provider == "local_model":
+                    account = vault.get_account(account_id or "")
+                    if not account or not account.endpoint:
+                        raise ValueError("Selected local model is unavailable.")
+                    ok, msg = probe_audio_capability(account.endpoint)
+                    if not ok:
+                        raise AudioNotesError(msg)
+                    client = LocalGemmaAudioClient(
+                        account.endpoint,
+                        model=account.model or GEMMA_MODEL_LABEL,
+                    )
+                else:
+                    raise AudioNotesError(
+                        "Selected provider does not support paired local audio + transcript analysis. "
+                        "Use Local Gemma 4 E4B or explicitly choose Transcript only."
+                    )
+
+            total_clips = len(preview.audio_clips)
+            for idx, clip in enumerate(preview.audio_clips):
+                if cancel_event and cancel_event.is_set():
+                    coverage = compute_coverage(
+                        seconds,
+                        list(preview.excluded_ranges),
+                        list(preview.audio_clips),
+                        completed_clip_ids,
+                    )
+                    raise AudioNotesError(
+                        f"Cancelled after {len(completed_clip_ids)}/{total_clips} clips. Existing notes were kept."
+                    )
+                if progress_callback:
+                    progress_callback(idx, total_clips, clip)
+
+                aligned = [
+                    redacted_by_id[pid]
+                    for pid in clip["passage_ids"]
+                    if pid in redacted_by_id
+                ]
+                clip_prompt = build_clip_prompt(JOINT_AUDIO_CLIP_INSTRUCTIONS, clip, aligned)
+                wav_bytes = extract_clip_wav_bytes(audio_path, clip["start"], clip["end"])
+                try:
+                    reply = client.analyze_clip(
+                        clip=clip,
+                        wav_bytes=wav_bytes,
+                        prompt_text=clip_prompt,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    del wav_bytes
+                clip_results.append(reply)
+                completed_clip_ids.append(clip["clip_id"])
+                if progress_callback:
+                    progress_callback(idx + 1, total_clips, clip)
+
+            coverage = compute_coverage(
+                seconds,
+                list(preview.excluded_ranges),
+                list(preview.audio_clips),
+                completed_clip_ids,
+            )
+            merged = merge_clip_results(clip_results, coverage, label="Audio + transcript")
+            doc, map_data = validate_study_notes(
+                merged,
+                passages,
+                seconds,
+                mode="notes",
+                coverage=coverage,
+                excluded_ranges=list(preview.excluded_ranges),
+            )
+            return library.save_study_notes(
+                lecture_id,
+                mode="notes",
+                provider=expected_provider or "local_gemma",
+                model=expected_model or GEMMA_MODEL_LABEL,
+                consent_sha256=preview.sha256,
+                document=doc,
+                coverage=coverage,
+                map_data=map_data,
+            )
+        finally:
+            if server is not None:
+                server.stop()
+
+    # Explicit Transcript-only fallback (never silent downgrade).
+    if mode == "notes_text_only":
+        account = vault.get_account(account_id or "")
+        if not account:
+            raise ValueError("Selected account is no longer connected. Choose another option.")
+        if account.provider != expected_provider:
+            raise ValueError("Selected provider changed after preview. Review and approve again.")
+        if account.provider in ("chatgpt_plan", "prompt_pack") and not sharing_confirmed:
+            raise ValueError(
+                "Confirm you have permission to share this text and that it excludes prohibited children's data."
+            )
+        if account.provider == "local_model":
+            raw = LocalModelClient().map_text(account.endpoint, account.model, preview)
+        elif account.provider == "chatgpt_plan":
+            client = ChatGPTPlanClient(chatgpt_config)
+            token = _ensure_chatgpt_token(vault, account, client)
+            raw = client.map_text_sse(token, preview, model=account.model)
+        else:
+            raise ValueError(f"Unsupported provider for transcript-only notes: {account.provider}")
+        coverage = compute_coverage(seconds, [], [], [])
+        doc, map_data = validate_study_notes(
+            raw,
+            passages,
+            seconds,
+            mode="notes_text_only",
+            coverage=coverage,
+        )
+        return library.save_study_notes(
+            lecture_id,
+            mode="notes_text_only",
+            provider=account.provider,
+            model=account.model,
+            consent_sha256=preview.sha256,
+            document=doc,
+            coverage=coverage,
+            map_data=map_data,
+        )
+
+    raise ValueError(f"Unsupported study notes mode: {mode!r}")

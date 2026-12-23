@@ -20,9 +20,16 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 from .asr import FasterWhisper
+from .audio_notes import GEMMA_MODEL_LABEL, AudioNotesError, find_local_gemma_status
 from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
-from .mapper import import_prompt_pack, prepare_consent_preview, run_mapping
+from .mapper import (
+    import_prompt_pack,
+    prepare_consent_preview,
+    prepare_notes_consent_preview,
+    run_mapping,
+    run_study_notes,
+)
 from .providers import (
     PROVIDER_CATALOG,
     ChatGPTPlanClient,
@@ -151,6 +158,8 @@ class Desktop:
         self.job = None
         self.import_thread = None
         self.map_busy = False
+        self.notes_busy = False
+        self._notes_cancel = Event()
         self.login_busy = False
         self.disconnect_busy = False
         self._closing = False
@@ -257,6 +266,36 @@ class Desktop:
                 "chatgpt_signin_state",
                 self._pending_signin_payload(),
                 attempt_seq=self._current_signin_seq(),
+            )
+        elif action == "gemma_status":
+            self.notify("gemma_status", self._gemma_status_payload())
+        elif action == "configure_gemma":
+            self._handle_configure_gemma(
+                str(message.get("model_path", "")),
+                str(message.get("mmproj_path", "")),
+            )
+        elif action == "preview_notes_consent":
+            self._handle_preview_notes_consent(message)
+        elif action == "run_study_notes":
+            if self.notes_busy or self.map_busy:
+                self.notify(
+                    "notes_error",
+                    "A study notes or mapping operation is already running.",
+                    lecture=message.get("lecture"),
+                    request_id=message.get("request_id"),
+                )
+                return
+            self.notes_busy = True
+            self._notes_cancel = Event()
+            self._start_critical_thread(self._handle_run_study_notes, message)
+        elif action == "cancel_notes":
+            self._notes_cancel.set()
+            self.notify("notes_progress", {"status": "cancelling", "message": "Cancelling… Preserving previous notes."})
+        elif action == "toggle_checklist":
+            self._handle_toggle_checklist(
+                message.get("lecture"),
+                str(message.get("item_id", "")),
+                bool(message.get("checked", False)),
             )
         elif action == "select_account":
             self._submit_account_op(self._handle_select_account, message.get("id"))
@@ -882,6 +921,151 @@ class Desktop:
         finally:
             self.disconnect_busy = False
 
+    def _gemma_config_path(self) -> Path:
+        return self.library.directory / "gemma_config.json"
+
+    def _read_gemma_config(self) -> dict:
+        path = self._gemma_config_path()
+        if not path.is_file():
+            return {"model_path": "", "mmproj_path": ""}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "model_path": str(data.get("model_path", "")).strip(),
+                    "mmproj_path": str(data.get("mmproj_path", "")).strip(),
+                }
+        except (OSError, ValueError):
+            pass
+        return {"model_path": "", "mmproj_path": ""}
+
+    def _gemma_status_payload(self) -> dict:
+        cfg = self._read_gemma_config()
+        status = find_local_gemma_status(
+            model_path=cfg["model_path"],
+            mmproj_path=cfg["mmproj_path"],
+        )
+        status["configured_model_path"] = cfg["model_path"]
+        status["configured_mmproj_path"] = cfg["mmproj_path"]
+        return status
+
+    def _handle_configure_gemma(self, model_path: str, mmproj_path: str):
+        try:
+            mp = model_path.strip()
+            mm = mmproj_path.strip()
+            self._gemma_config_path().write_text(
+                json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
+                encoding="utf-8",
+            )
+            status = self._gemma_status_payload()
+            if status["ready"]:
+                info = provider_info("local_gemma")
+                self.selection_epoch += 1
+                self.vault.upsert_account(
+                    AccountMeta(
+                        id="local_gemma",
+                        provider="local_gemma",
+                        label=GEMMA_MODEL_LABEL,
+                        status="connected",
+                        billing_note=info["billing_note"],
+                        usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local",
+                        model=GEMMA_MODEL_LABEL,
+                    ),
+                    select=True,
+                )
+                self._idle_notify_accounts()
+            self.notify("gemma_status", status)
+        except (ValueError, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
+
+    def _handle_preview_notes_consent(self, message: dict):
+        try:
+            lecture_id = int(message["lecture"])
+            mode = str(message.get("mode", "notes"))
+            preview = prepare_notes_consent_preview(
+                self.library,
+                lecture_id,
+                message.get("options"),
+                mode=mode,
+                account_id=str(message.get("account_id", "")),
+                provider=str(message.get("provider", "")),
+                endpoint=str(message.get("endpoint", "")),
+                model=str(message.get("model", "")),
+                manual_exclusions=message.get("manual_exclusions"),
+                compute_hashes=True,
+            )
+            payload = preview.to_dict()
+            payload["request_id"] = message.get("request_id")
+            payload["gemma_status"] = self._gemma_status_payload()
+            self.notify("notes_consent_preview", payload)
+        except (AudioNotesError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+            self.notify("notes_consent_error", scrub_secrets(str(error)))
+
+    def _handle_run_study_notes(self, message: dict):
+        lecture_id = None
+        req_id = message.get("request_id")
+        try:
+            lecture_id = int(message["lecture"])
+            mode = str(message.get("mode", "notes"))
+            cfg = self._read_gemma_config()
+
+            def on_progress(done, total, clip):
+                self._idle_notify(
+                    "notes_progress",
+                    {
+                        "status": "running",
+                        "done": done,
+                        "total": total,
+                        "clip_id": clip.get("clip_id", ""),
+                        "message": f"Analyzing clip {min(done + 1, total)} of {total} ({clip.get('clip_id', '')})…",
+                    },
+                    lecture=lecture_id,
+                    request_id=req_id,
+                )
+
+            saved = run_study_notes(
+                self.library,
+                self.vault,
+                lecture_id,
+                mode=mode,
+                account_id=message.get("account_id"),
+                redaction_options=message.get("options"),
+                manual_exclusions=message.get("manual_exclusions"),
+                approved_sha256=str(message.get("approved_sha256", "")),
+                expected_provider=str(message.get("expected_provider", "")),
+                expected_endpoint=str(message.get("expected_endpoint", "")),
+                expected_model=str(message.get("expected_model", "")),
+                voice_permission_confirmed=bool(message.get("voice_permission_confirmed", False)),
+                sharing_confirmed=bool(message.get("sharing_confirmed", False)),
+                gemma_model_path=cfg["model_path"],
+                gemma_mmproj_path=cfg["mmproj_path"],
+                cancel_event=self._notes_cancel,
+                progress_callback=on_progress,
+            )
+            concept_map = self.library.concept_map(lecture_id)
+            self._idle_notify(
+                "notes_saved",
+                {"notes": saved, "concept_map": concept_map},
+                lecture=lecture_id,
+                request_id=req_id,
+            )
+        except (AudioNotesError, ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
+            self._idle_notify(
+                "notes_error",
+                scrub_secrets(str(error)),
+                lecture=lecture_id,
+                request_id=req_id,
+            )
+        finally:
+            self.notes_busy = False
+
+    def _handle_toggle_checklist(self, lecture_id, item_id: str, checked: bool):
+        try:
+            updated = self.library.set_checklist_tick(int(lecture_id), item_id, checked)
+            self.notify("checklist_updated", updated, lecture=int(lecture_id))
+        except (ValueError, TypeError, sqlite3.Error) as error:
+            self.notify("notes_error", scrub_secrets(str(error)))
+
     def _handle_preview_consent(
         self,
         lecture_id,
@@ -1048,6 +1232,9 @@ class Desktop:
             owner.destroy()
         if self.job:
             self.job.cancel()
+        notes_cancel = getattr(self, "_notes_cancel", None)
+        if notes_cancel is not None:
+            notes_cancel.set()
         if self.import_thread and self.import_thread.is_alive():
             self.import_thread.join(timeout=5.0)
         self._account_executor.shutdown(wait=True, cancel_futures=False)

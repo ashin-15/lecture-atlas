@@ -39,6 +39,51 @@ EXPLANATION_INSTRUCTIONS = (
     "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
 )
 
+STUDY_NOTES_INSTRUCTIONS = (
+    "Return ONLY valid JSON matching the schema below. Transform the lecture into a structured, "
+    "revision-friendly study document in class order — NOT a verbatim transcript or a list of summaries. "
+    "Stay strictly faithful to the lecture. Do NOT invent claims, textbook verification, citations, "
+    "missing algebra steps, quizzes, practice questions, or exercises. "
+    "Mark skipped steps as kind \"gap\" (or \"unclear\" only with unclear-audio evidence); never silently fill them. "
+    "Mark mere ordering as relation \"sequence\", never causation. "
+    "Preserve lecturer caveats, later qualifications, and conflicts. "
+    "Every concept span, qualification, section item source, formula sheet entry, and checklist entry "
+    "MUST cite an existing passage_id and a non-empty verbatim quote substring from that passage. "
+    "Never cite redaction placeholders. Never include HTML; represent formulas only with the structured math AST. "
+    "Omit formula_sheet items for non-math lectures. Write learning_checklist items as study statements, NEVER questions.\n"
+    'Schema: {"concept_relations": [{"from": str, "to": str, "relation": "builds_on"|"qualifies"|"contrasts"|"sequence", "note": str}], '
+    '"concepts": [{"title": str, "summary": str, "kind": "claim"|"definition"|"example"|"caveat"|"gap", '
+    '"spans": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
+    '"qualifications": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str, "relation": str}], '
+    '"gaps": [{"passage_id": int, "note": str}]}], '
+    '"sections": [{"id": str, "title": str, "summary": str, "depends_on": [str], "next_reason": str, '
+    '"items": [{"kind": "definition"|"formula"|"derivation"|"example"|"explanation"|"caveat"|"gap"|"unclear"|"conflict", '
+    '"text": str, "sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
+    '"math": {"expr": <AST>, "text": str, "spoken": str, "boxed": bool}|null, '
+    '"conflict": {"transcript_reading": str, "audio_reading": str, "note": str}|null}]}], '
+    '"conflicts": [{"passage_id": int, "transcript_reading": str, "audio_reading": str, "note": str}], '
+    '"formula_sheet": [{"label": str, "conditions": str, "section_id": str, '
+    '"math": {"expr": <AST>, "text": str, "spoken": str, "boxed": bool}, '
+    '"sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}]}], '
+    '"learning_checklist": [{"id": str, "text": str, "section_id": str, '
+    '"sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}]}]}\n'
+    "Math AST nodes: mrow{items}, mi{value}, mn{value}, mo{value}, mtext{value}, "
+    "mfrac{num,den}, msub{base,sub}, msup{base,sup}, msubsup{base,sub,sup}, "
+    "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
+)
+
+JOINT_AUDIO_CLIP_INSTRUCTIONS = (
+    "You are listening to one lecture audio clip paired with its aligned transcript passages. "
+    "Compare what is heard in the audio with the aligned words. "
+    "If speech disagrees with the transcript (for example a minus sign vs plus sign or an uncertain symbol), "
+    "do NOT silently rewrite the transcript or invent a quote; record it in \"conflicts\" and as an item with kind \"conflict\" "
+    "citing the exact passage_id and verbatim transcript quote. "
+    "Only mark audio unclear when the audio itself is unclear, muffled, or unintelligible. "
+    "A skipped board step is a \"gap\", not automatically inaudible. "
+    "Use ONLY the provided passage_ids and verbatim quotes; never guess timestamps.\n"
+    + STUDY_NOTES_INSTRUCTIONS
+)
+
 REDACTION_PLACEHOLDER_RE = re.compile(
     r"\[(?:Q&A redacted|email redacted|phone redacted|url redacted|id redacted|redacted)\]",
     re.IGNORECASE,
@@ -150,9 +195,18 @@ class RedactedPreview:
     sha256: str
     redacted_counts: dict[str, int]
     include_explanations: bool = False
+    mode: str = "map"
+    audio_clips: tuple[dict, ...] = ()
+    excluded_ranges: tuple[dict, ...] = ()
+    ambiguous_cuts: tuple[dict, ...] = ()
+    coverage: dict | None = None
+    audio_bytes: int = 0
+    audio_seconds: float = 0.0
+    estimated_cost: str = "$0 · offline"
+    retention_note: str = "Local only · zero retention · request logging disabled"
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "lecture_id": self.lecture_id,
             "seconds": self.seconds,
             "passage_count": len(self.passages),
@@ -161,7 +215,23 @@ class RedactedPreview:
             "sha256": self.sha256,
             "redacted_counts": self.redacted_counts,
             "include_explanations": self.include_explanations,
+            "mode": self.mode,
         }
+        if self.mode in ("notes", "notes_text_only", "notes_offline"):
+            data.update(
+                {
+                    "audio_clips": list(self.audio_clips),
+                    "clip_count": len(self.audio_clips),
+                    "excluded_ranges": list(self.excluded_ranges),
+                    "ambiguous_cuts": list(self.ambiguous_cuts),
+                    "coverage": self.coverage,
+                    "audio_bytes": self.audio_bytes,
+                    "audio_seconds": round(self.audio_seconds, 4),
+                    "estimated_cost": self.estimated_cost,
+                    "retention_note": self.retention_note,
+                }
+            )
+        return data
 
 
 def redact_text(text: str, options: RedactionOptions) -> tuple[str, dict[str, int]]:
@@ -210,8 +280,16 @@ def build_preview(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    mode: str = "",
+    audio_clips: list[dict] | None = None,
+    excluded_ranges: list[dict] | None = None,
+    ambiguous_cuts: list[dict] | None = None,
+    coverage: dict | None = None,
+    estimated_cost: str = "$0 · offline",
+    retention_note: str = "Local only · zero retention · request logging disabled",
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
+    effective_mode = mode or ("explain" if include_explanations else "map")
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
     redacted_rows: list[RedactedPassage] = []
     formatted_lines: list[str] = []
@@ -237,8 +315,22 @@ def build_preview(
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
-    instructions = EXPLANATION_INSTRUCTIONS if include_explanations else MAPPER_INSTRUCTIONS
+    if effective_mode == "notes":
+        instructions = JOINT_AUDIO_CLIP_INSTRUCTIONS
+    elif effective_mode in ("notes_text_only", "notes_offline"):
+        instructions = STUDY_NOTES_INSTRUCTIONS
+    elif effective_mode == "explain":
+        instructions = EXPLANATION_INSTRUCTIONS
+    else:
+        instructions = MAPPER_INSTRUCTIONS
+
     outgoing = f"{instructions}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
+    clips_tuple = tuple(audio_clips or ())
+    excl_tuple = tuple(excluded_ranges or ())
+    ambig_tuple = tuple(ambiguous_cuts or ())
+    audio_bytes = sum(int(c.get("size_bytes", 0)) for c in clips_tuple)
+    audio_seconds = sum(float(c.get("duration", 0.0)) for c in clips_tuple)
+
     digest = compute_consent_digest(
         int(lecture["id"]),
         outgoing,
@@ -247,6 +339,9 @@ def build_preview(
         endpoint=endpoint,
         model=model,
         include_explanations=include_explanations,
+        mode=effective_mode,
+        audio_clips=clips_tuple,
+        excluded_ranges=excl_tuple,
     )
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
@@ -256,7 +351,28 @@ def build_preview(
         sha256=digest,
         redacted_counts=totals,
         include_explanations=include_explanations,
+        mode=effective_mode,
+        audio_clips=clips_tuple,
+        excluded_ranges=excl_tuple,
+        ambiguous_cuts=ambig_tuple,
+        coverage=coverage,
+        audio_bytes=audio_bytes,
+        audio_seconds=audio_seconds,
+        estimated_cost=estimated_cost,
+        retention_note=retention_note,
     )
+
+
+def _audio_binding_bytes(audio_clips: tuple[dict, ...], excluded_ranges: tuple[dict, ...]) -> str:
+    clip_sig = "|".join(
+        f"{c.get('clip_id','')}:{c.get('start','')}:{c.get('end','')}:{c.get('sha256','')}"
+        for c in audio_clips
+    )
+    excl_sig = "|".join(
+        f"{r.get('start','')}:{r.get('end','')}:{r.get('reason','')}"
+        for r in excluded_ranges
+    )
+    return f"{clip_sig}\0{excl_sig}"
 
 
 def compute_consent_digest(
@@ -268,13 +384,21 @@ def compute_consent_digest(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    mode: str = "",
+    audio_clips: tuple[dict, ...] = (),
+    excluded_ranges: tuple[dict, ...] = (),
 ) -> str:
-    mode = "explain" if include_explanations else "map"
-    payload = (
-        f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
-        if mode == "map"
-        else f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{mode}\0{outgoing_text}".encode("utf-8")
-    )
+    effective_mode = mode or ("explain" if include_explanations else "map")
+    if effective_mode == "map":
+        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
+    elif effective_mode == "explain":
+        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}".encode("utf-8")
+    else:
+        audio_sig = _audio_binding_bytes(audio_clips, excluded_ranges)
+        payload = (
+            f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0"
+            f"{effective_mode}\0{audio_sig}\0{outgoing_text}"
+        ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -288,6 +412,9 @@ def verify_consent_digest(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    mode: str = "",
+    audio_clips: tuple[dict, ...] = (),
+    excluded_ranges: tuple[dict, ...] = (),
 ) -> None:
     expected = compute_consent_digest(
         lecture_id,
@@ -297,6 +424,9 @@ def verify_consent_digest(
         endpoint=endpoint,
         model=model,
         include_explanations=include_explanations,
+        mode=mode,
+        audio_clips=audio_clips,
+        excluded_ranges=excluded_ranges,
     )
     if not approved_sha256:
         raise ValueError("Approve the exact outgoing text before sending or exporting.")

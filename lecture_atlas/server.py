@@ -65,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "search":
                 query = parse_qs(url.query).get("q", [""])[0]
                 data = library.search(query[:200]) if query.strip() else []
-            elif match := re.fullmatch(r"(passages|audio|concept-map)/([0-9]{1,18})", route):
+            elif match := re.fullmatch(r"(passages|audio|concept-map|study-notes)/([0-9]{1,18})", route):
                 lecture = int(match[2])
                 if match[1] == "audio":
                     audio = library.audio(lecture)
@@ -74,6 +74,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.stream(audio)
                 if match[1] == "concept-map":
                     data = library.concept_map(lecture)
+                elif match[1] == "study-notes":
+                    data = library.study_notes(lecture)
                 else:
                     data = library.passages(lecture)
             else:
