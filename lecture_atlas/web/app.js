@@ -12,6 +12,7 @@ const fields = $('#details').elements;
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, contextTab = 'timeline';
+let readerMode = 'transcript', activeConceptIndex = null, returnTarget = null;
 let previewRequest = 0, consentPreview = null, consentBinding = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
@@ -321,6 +322,9 @@ async function openChapter(id, target, auto = false) {
     chapter = chapters.find(c => c.id === id);
     rows = passages;
     currentMap = mapData;
+    activeConceptIndex = null;
+    returnTarget = null;
+    $('#return-bar').hidden = true;
     active = rows[0];
     audio.pause();
     pendingSeek = null;
@@ -338,6 +342,8 @@ async function openChapter(id, target, auto = false) {
     $(`#chapter-${id}`).scrollIntoView({ block: 'nearest' });
     renderTimeline();
     renderConceptMap();
+    renderExplanation();
+    setReaderMode('transcript');
   }
   search.value = '';
   showPassages();
@@ -351,6 +357,333 @@ function setContextTab(tab) {
   $('#tab-map').setAttribute('aria-selected', tab === 'map');
   $('#timeline').hidden = tab !== 'timeline';
   $('#concept-map').hidden = tab !== 'map';
+}
+
+function setReaderMode(mode) {
+  readerMode = mode === 'explanation' ? 'explanation' : 'transcript';
+  $('#view-explanation').setAttribute('aria-selected', readerMode === 'explanation');
+  $('#view-transcript').setAttribute('aria-selected', readerMode === 'transcript');
+  $('#explanation').hidden = readerMode !== 'explanation';
+  $('#passages').hidden = readerMode !== 'transcript';
+  if (readerMode === 'explanation') {
+    $('#return-bar').hidden = true;
+  }
+  document.querySelectorAll('.map-read-btn').forEach(btn => {
+    const idx = Number(btn.dataset.conceptIndex);
+    const isActive = readerMode === 'explanation' && activeConceptIndex === idx;
+    btn.classList.toggle('active', isActive);
+    btn.textContent = isActive ? 'Reading explanation' : 'Read explanation';
+  });
+}
+
+function openExplanationForConcept(index) {
+  activeConceptIndex = index;
+  search.value = '';
+  setReaderMode('explanation');
+  document.querySelectorAll('.exp-section').forEach(sec => {
+    sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === index);
+  });
+  const targetSec = document.getElementById(`exp-concept-${index}`);
+  if (targetSec) {
+    targetSec.scrollIntoView({ block: 'nearest' });
+    const heading = targetSec.querySelector('h3');
+    if (heading) heading.focus({ preventScroll: true });
+  }
+}
+
+function viewSource(target, exactStart, origin) {
+  returnTarget = {
+    conceptIndex: origin.conceptIndex,
+    scrollTop: $('#reader').scrollTop,
+    focusId: origin.focusId,
+    title: origin.title,
+  };
+  setReaderMode('transcript');
+  $('#return-label').textContent = `Checking source for: ${origin.title}`;
+  $('#return-bar').hidden = false;
+  jump(target, exactStart);
+  const passageEl = document.getElementById(`passage-${target.id}`);
+  if (passageEl) passageEl.focus({ preventScroll: true });
+}
+
+function returnToExplanation() {
+  if (!returnTarget) return setReaderMode('explanation');
+  const saved = returnTarget;
+  returnTarget = null;
+  activeConceptIndex = saved.conceptIndex;
+  setReaderMode('explanation');
+  $('#reader').scrollTop = saved.scrollTop;
+  document.querySelectorAll('.exp-section').forEach(sec => {
+    sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === saved.conceptIndex);
+  });
+  const btn = saved.focusId ? document.getElementById(saved.focusId) : null;
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+const SAFE_MATH_OPS = new Set([
+  '=', '≠', '≈', '≡', '<', '>', '≤', '≥', '+', '-', '−', '±', '∓',
+  '×', '·', '÷', '/', '(', ')', '[', ']', '{', '}', ',', '.', ';', ':',
+  '∫', '∑', '∏', '∞', '→', '⇒', '⇔', '∂', '∇', '√', '∈', '∉', '⊂', '⊆',
+  '|', '‖', '!', '′', "'"
+]);
+
+function mEl(tag, text) {
+  const node = document.createElementNS(MATH_NS, tag);
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function buildMathNode(ast, depth = 0) {
+  if (!ast || typeof ast !== 'object' || depth > 12) return mEl('mtext', '');
+  switch (ast.type) {
+    case 'mi': return mEl('mi', String(ast.value ?? ''));
+    case 'mn': return mEl('mn', String(ast.value ?? ''));
+    case 'mtext': return mEl('mtext', String(ast.value ?? ''));
+    case 'mo': {
+      const op = String(ast.value ?? '').trim();
+      return mEl('mo', SAFE_MATH_OPS.has(op) ? op : '');
+    }
+    case 'mrow': {
+      const row = mEl('mrow');
+      (Array.isArray(ast.items) ? ast.items : []).forEach(child => row.append(buildMathNode(child, depth + 1)));
+      return row;
+    }
+    case 'mfrac': {
+      const frac = mEl('mfrac');
+      frac.append(buildMathNode(ast.num, depth + 1), buildMathNode(ast.den, depth + 1));
+      return frac;
+    }
+    case 'msub': {
+      const sub = mEl('msub');
+      sub.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sub, depth + 1));
+      return sub;
+    }
+    case 'msup': {
+      const sup = mEl('msup');
+      sup.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sup, depth + 1));
+      return sup;
+    }
+    case 'msubsup': {
+      const ss = mEl('msubsup');
+      ss.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sub, depth + 1), buildMathNode(ast.sup, depth + 1));
+      return ss;
+    }
+    case 'parens': {
+      const row = mEl('mrow');
+      const open = mEl('mo', '(');
+      open.setAttribute('stretchy', 'true');
+      const close = mEl('mo', ')');
+      close.setAttribute('stretchy', 'true');
+      row.append(open, buildMathNode(ast.inner, depth + 1), close);
+      return row;
+    }
+    case 'int': {
+      const row = mEl('mrow');
+      const op = mEl('mo', '∫');
+      op.setAttribute('largeop', 'true');
+      op.setAttribute('symmetric', 'true');
+      if (ast.lower && ast.upper) {
+        const limits = mEl('msubsup');
+        limits.append(op, buildMathNode(ast.lower, depth + 1), buildMathNode(ast.upper, depth + 1));
+        row.append(limits);
+      } else if (ast.lower) {
+        const sub = mEl('msub');
+        sub.append(op, buildMathNode(ast.lower, depth + 1));
+        row.append(sub);
+      } else if (ast.upper) {
+        const sup = mEl('msup');
+        sup.append(op, buildMathNode(ast.upper, depth + 1));
+        row.append(sup);
+      } else {
+        row.append(op);
+      }
+      row.append(buildMathNode(ast.body, depth + 1));
+      return row;
+    }
+    case 'cases': {
+      const row = mEl('mrow');
+      const brace = mEl('mo', '{');
+      brace.setAttribute('stretchy', 'true');
+      const table = mEl('mtable');
+      table.setAttribute('columnalign', 'left left');
+      (Array.isArray(ast.rows) ? ast.rows : []).forEach(r => {
+        const tr = mEl('mtr');
+        const td1 = mEl('mtd');
+        td1.append(buildMathNode(r.expr, depth + 1));
+        const td2 = mEl('mtd');
+        td2.append(buildMathNode(r.cond, depth + 1));
+        tr.append(td1, td2);
+        table.append(tr);
+      });
+      row.append(brace, table);
+      return row;
+    }
+    default:
+      return mEl('mtext', '');
+  }
+}
+
+function renderMathBlock(mathObj) {
+  const wrap = element('div', null, 'exp-math-wrap');
+  const box = element('div', null, mathObj.boxed ? 'exp-math-box' : '');
+  const math = mEl('math');
+  math.setAttribute('display', 'block');
+  math.setAttribute('aria-label', mathObj.spoken || mathObj.text || 'Equation');
+  math.append(buildMathNode(mathObj.expr, 0));
+  box.append(math);
+  wrap.append(box);
+
+  if (mathObj.text) {
+    const details = element('details', null, 'exp-math-fallback');
+    details.append(element('summary', 'Plain text'), element('code', mathObj.text));
+    wrap.append(details);
+  }
+  return wrap;
+}
+
+function sourceTimeLabel(span, target) {
+  if (span.start != null) return time(span.start);
+  if (target) {
+    const idx = rows.findIndex(r => r.id === target.id);
+    if (idx >= 0) return `Note ${idx + 1}`;
+  }
+  return 'Untimed';
+}
+
+function makeSourceButton(span, { id, labelPrefix = 'View source', isQual = false, origin }) {
+  const target = rows.find(r => r.id === span.passage_id);
+  const btn = element('button', null, 'exp-source-btn' + (isQual ? ' qual' : ''));
+  btn.type = 'button';
+  if (id) btn.id = id;
+  const label = span.verified ? labelPrefix : 'Flagged source';
+  btn.append(element('span', label), element('time', sourceTimeLabel(span, target)));
+  btn.disabled = !span.verified || !target;
+  if (span.verified && target) {
+    btn.onclick = () => viewSource(target, span.start, origin);
+  }
+  return btn;
+}
+
+function attrLabel(attr) {
+  return {
+    paraphrase: 'AI paraphrase of lecture',
+    verbatim: 'Verbatim quote',
+    excerpt: 'Source excerpt',
+    gap: 'Missing explanation',
+    unclear: 'Notation unclear',
+  }[attr] || 'AI paraphrase of lecture';
+}
+
+function renderExplanation() {
+  const container = $('#explanation');
+  if (!currentMap || !currentMap.nodes?.length) {
+    container.replaceChildren(
+      element('p', 'No explanation saved for this lecture yet. Use Map and check Include explanations to generate lecture-only steps from the reviewed text.', 'empty-note')
+    );
+    return;
+  }
+  const hasSteps = currentMap.nodes.some(n => Array.isArray(n.steps) && n.steps.length > 0);
+  const isOffline = currentMap.provider === 'offline';
+  const summaryText = hasSteps
+    ? `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged · Lecture-only steps (jumps flagged)`
+    : `${currentMap.provider} · ${currentMap.model} · Older map without worked steps. Re-run Map with Include explanations enabled to add lecture-only steps.`;
+  const items = [element('div', summaryText, 'exp-summary')];
+
+  currentMap.nodes.forEach((node, cIdx) => {
+    const sec = element('section', null, 'exp-section' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : '') + (activeConceptIndex === cIdx ? ' active' : ''));
+    sec.id = `exp-concept-${cIdx}`;
+    sec.dataset.conceptIndex = String(cIdx);
+
+    const head = element('div', null, 'exp-section-head');
+    const h3 = element('h3', node.title);
+    h3.tabIndex = -1;
+    head.append(h3);
+    head.append(element('span', node.verified ? node.kind : 'unverified', 'tag' + (!node.verified || node.kind === 'caveat' || node.kind === 'gap' ? ' caveat' : '')));
+    sec.append(head);
+
+    const steps = Array.isArray(node.steps) ? node.steps : [];
+    if (steps.length > 0) {
+      steps.forEach((step, sIdx) => {
+        const isWithheld = Boolean(step.withheld);
+        const stepCls = 'exp-step'
+          + (isWithheld ? ' withheld' : step.kind === 'result' ? ' result' : (step.kind === 'gap' || step.kind === 'unclear') ? ' ' + step.kind : '');
+        const stepEl = element('div', null, stepCls);
+        const top = element('div', null, 'exp-step-top');
+        if (step.kind === 'result' && !isWithheld) {
+          top.append(element('span', 'RESULT', 'exp-result-kicker'));
+        }
+        const aClass = isWithheld ? 'gap' : (step.attribution || 'paraphrase');
+        const aLabel = isWithheld ? 'Source unverified · withheld' : attrLabel(step.attribution);
+        top.append(element('span', aLabel, 'exp-attr ' + aClass));
+        stepEl.append(top);
+
+        if (isWithheld) {
+          stepEl.append(element('p', 'This claim or result was withheld because its source link could not be verified against this lecture.'));
+        } else {
+          if (step.text) stepEl.append(element('p', step.text));
+          if (step.math && step.math.expr) stepEl.append(renderMathBlock(step.math));
+        }
+
+        const sources = Array.isArray(step.sources) ? step.sources : [];
+        sources.forEach((src, srcIdx) => {
+          if (src.verified && src.quote && !isWithheld && step.attribution !== 'verbatim' && step.attribution !== 'excerpt') {
+            stepEl.append(element('blockquote', `“${src.quote}”`, 'exp-quote'));
+          }
+          const srcRow = element('div', null, 'exp-sources');
+          srcRow.append(makeSourceButton(src, {
+            id: `exp-src-${cIdx}-${sIdx}-${srcIdx}`,
+            labelPrefix: 'View source',
+            origin: { conceptIndex: cIdx, focusId: `exp-src-${cIdx}-${sIdx}-${srcIdx}`, title: node.title },
+          }));
+          stepEl.append(srcRow);
+        });
+
+        (step.issues || []).forEach(issue => stepEl.append(element('small', issue, 'warn-text')));
+        sec.append(stepEl);
+      });
+    } else {
+      if (node.summary) {
+        const meta = element('div', null, 'exp-step-top');
+        meta.append(element('span', isOffline ? 'Source excerpt' : 'AI paraphrase of lecture', 'exp-attr ' + (isOffline ? 'excerpt' : 'paraphrase')));
+        sec.append(meta, element('p', node.summary));
+      }
+      const srcRow = element('div', null, 'exp-sources');
+      (node.spans || []).forEach((span, sIdx) => {
+        srcRow.append(makeSourceButton(span, {
+          id: `exp-span-${cIdx}-${sIdx}`,
+          labelPrefix: 'View source',
+          origin: { conceptIndex: cIdx, focusId: `exp-span-${cIdx}-${sIdx}`, title: node.title },
+        }));
+      });
+      if (srcRow.childNodes.length) sec.append(srcRow);
+    }
+
+    (node.qualifications || []).forEach((q, qIdx) => {
+      const qualWrap = element('div', null, 'exp-sources');
+      qualWrap.append(makeSourceButton(q, {
+        id: `exp-qual-${cIdx}-${qIdx}`,
+        labelPrefix: `Later qualification: ${q.quote.slice(0, 40)}${q.quote.length > 40 ? '…' : ''}`,
+        isQual: true,
+        origin: { conceptIndex: cIdx, focusId: `exp-qual-${cIdx}-${qIdx}`, title: node.title },
+      }));
+      sec.append(qualWrap);
+    });
+
+    (node.gaps || []).forEach(g => {
+      sec.append(element('small', `Gap flag: ${g.note || 'Missing material'}${g.verified === false ? ' (unverified)' : ''}`, 'warn-text'));
+    });
+
+    (node.issues || []).forEach(issue => {
+      if (!steps.some(st => (st.issues || []).includes(issue))) {
+        sec.append(element('small', issue, 'warn-text'));
+      }
+    });
+
+    items.push(sec);
+  });
+
+  container.replaceChildren(...items);
 }
 
 function renderTimeline() {
@@ -385,13 +718,19 @@ function renderConceptMap() {
   const summary = element('div', null, 'map-summary');
   summary.append(element('small', `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged`));
   const items = [summary];
-  currentMap.nodes.forEach(node => {
+  currentMap.nodes.forEach((node, idx) => {
     const card = element('div', null, 'map-node' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : ''));
     const top = element('div', null, 'map-node-top');
     top.append(element('strong', node.title));
     top.append(element('span', node.verified ? node.kind : 'unverified', 'tag' + (!node.verified || node.kind === 'caveat' || node.kind === 'gap' ? ' caveat' : '')));
     card.append(top);
     if (node.summary) card.append(element('p', node.summary));
+    const isReading = readerMode === 'explanation' && activeConceptIndex === idx;
+    const readBtn = element('button', isReading ? 'Reading explanation' : 'Read explanation', 'map-read-btn' + (isReading ? ' active' : ''));
+    readBtn.type = 'button';
+    readBtn.dataset.conceptIndex = String(idx);
+    readBtn.onclick = () => openExplanationForConcept(idx);
+    card.append(readBtn);
     node.spans.forEach(span => {
       const target = rows.find(r => r.id === span.passage_id);
       const btn = element('button', null, 'span-link');
@@ -464,6 +803,8 @@ async function filter() {
   const ticket = ++request;
   const query = search.value.trim();
   if (!query) return showPassages();
+  setReaderMode('transcript');
+  $('#return-bar').hidden = true;
   const matches = await read(`search?q=${encodeURIComponent(query)}`);
   if (ticket !== request) return;
   if (matches.some(hit => !chapters.some(c => c.id === hit.lecture))) {
@@ -550,6 +891,13 @@ for (const button of document.querySelectorAll('[aria-controls]')) {
 
 $('#tab-timeline').onclick = () => setContextTab('timeline');
 $('#tab-map').onclick = () => setContextTab('map');
+$('#view-explanation').onclick = () => setReaderMode('explanation');
+$('#view-transcript').onclick = () => {
+  returnTarget = null;
+  $('#return-bar').hidden = true;
+  setReaderMode('transcript');
+};
+$('#back-to-explanation').onclick = returnToExplanation;
 
 function redactionOptions() {
   return {
@@ -600,6 +948,15 @@ function requestPreview() {
     'No account selected. Choose an account or Offline grouping first.';
   const showGate = needsSharingConfirm(acct);
   $('#sharing-gate').hidden = !showGate;
+  const includeExp = $('#include-explanations').checked;
+  const replaceWarn = $('#replace-warning');
+  if (currentMap && currentMap.has_explanations) {
+    replaceWarn.textContent = 'This lecture already has saved explanations. Remapping will replace them only after a valid reply is saved.';
+    replaceWarn.hidden = false;
+  } else {
+    replaceWarn.hidden = true;
+    replaceWarn.textContent = '';
+  }
   $('#approve-map').textContent = acct?.provider === 'prompt_pack' ? 'Approve & export Prompt Pack' : 'Approve & map';
   dialogFeedback('#consent-feedback', '');
   updateApproveButton();
@@ -607,6 +964,7 @@ function requestPreview() {
     action: 'preview_consent',
     lecture: chapter.id,
     options: redactionOptions(),
+    include_explanations: includeExp,
     request_id: reqId,
     account_id: acct?.id || '',
     provider: acct?.provider || '',
@@ -615,7 +973,7 @@ function requestPreview() {
   });
 }
 
-for (const sel of ['#red-qa', '#red-emails', '#red-phones', '#red-urls', '#red-ids']) {
+for (const sel of ['#red-qa', '#red-emails', '#red-phones', '#red-urls', '#red-ids', '#include-explanations']) {
   $(sel).onchange = requestPreview;
 }
 $('#red-custom').oninput = requestPreview;
@@ -696,6 +1054,7 @@ $('#approve-map').onclick = () => {
     expected_endpoint: bound.endpoint,
     expected_model: bound.model,
     options: redactionOptions(),
+    include_explanations: $('#include-explanations').checked,
     approved_sha256: preview.sha256,
     sharing_confirmed: $('#confirm-sharing').checked,
     request_id: reqId,
@@ -882,7 +1241,9 @@ window.receive = message => {
     }
     notice(`Concept map saved (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
     currentMap = message.value;
+    activeConceptIndex = null;
     renderConceptMap();
+    renderExplanation();
     setContextTab('map');
   } else if (message.event === 'copied') {
     if (message.lecture === activePackLecture && message.pack_id && message.pack_id === activePackId) {

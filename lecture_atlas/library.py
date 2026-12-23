@@ -186,15 +186,17 @@ class Library:
             ).fetchone()
         if not row:
             return None
+        nodes = json.loads(row["nodes_json"])
         return {
             "lecture": row["lecture"],
             "provider": row["provider"],
             "model": row["model"],
             "consent_sha256": row["consent_sha256"],
             "created_at": row["created_at"],
-            "nodes": json.loads(row["nodes_json"]),
+            "nodes": nodes,
             "verified_count": row["verified_count"],
             "flagged_count": row["flagged_count"],
+            "has_explanations": any(isinstance(n, dict) and bool(n.get("steps")) for n in nodes),
         }
 
     def catalog(self):

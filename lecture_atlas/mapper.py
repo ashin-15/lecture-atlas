@@ -16,10 +16,26 @@ from .providers import (
     export_prompt_pack,
     parse_prompt_pack_reply,
 )
-from .redaction import RedactedPreview, RedactionOptions, build_preview, verify_consent_digest
+from .redaction import (
+    RedactedPreview,
+    RedactionOptions,
+    build_preview,
+    is_redaction_placeholder,
+    verify_consent_digest,
+)
 from .vault import AccountVault
 
 ALLOWED_KINDS = {"claim", "definition", "example", "caveat", "gap"}
+ALLOWED_STEP_KINDS = {"transition", "step", "result", "gap", "caveat", "unclear"}
+ALLOWED_MATH_OPERATORS = {
+    "=", "≠", "≈", "≡", "<", ">", "≤", "≥", "+", "-", "−", "±", "∓",
+    "×", "·", "÷", "/", "(", ")", "[", "]", "{", "}", ",", ".", ";", ":",
+    "∫", "∑", "∏", "∞", "→", "⇒", "⇔", "∂", "∇", "√", "∈", "∉", "⊂", "⊆",
+    "|", "‖", "!", "′", "'",
+}
+MAX_MATH_DEPTH = 12
+MAX_MATH_NODES = 120
+MAX_MATH_TEXT_LEN = 240
 
 
 def _norm_exact(text: str) -> str:
@@ -113,6 +129,8 @@ def _validate_span(
     quote = raw_quote.strip() if isinstance(raw_quote, str) else ""
     if not quote:
         issues.append(f"{label} is missing a verbatim quote from passage {pid}.")
+    elif is_redaction_placeholder(quote):
+        issues.append(f"{label} cannot use a redaction placeholder as evidence from passage {pid}.")
     elif _norm_exact(quote) not in _norm_exact(passage["text"]):
         issues.append(f"{label} quote does not appear verbatim in passage {pid}.")
 
@@ -132,6 +150,206 @@ def _validate_span(
     return cleaned, issues
 
 
+def _clean_math_node(node: object, *, depth: int, counter: list[int]) -> dict:
+    if depth > MAX_MATH_DEPTH:
+        raise ValueError("Math expression exceeds maximum nesting depth.")
+    counter[0] += 1
+    if counter[0] > MAX_MATH_NODES:
+        raise ValueError("Math expression exceeds maximum node count.")
+    if not isinstance(node, dict):
+        raise ValueError("Math AST node must be an object.")
+    ntype = node.get("type")
+    if ntype in ("mi", "mn", "mtext"):
+        val = node.get("value")
+        if not isinstance(val, str) or not val.strip() or len(val) > 80:
+            raise ValueError(f"Math {ntype} node must have a short non-empty text value.")
+        return {"type": ntype, "value": val}
+    if ntype == "mo":
+        val = node.get("value")
+        if not isinstance(val, str) or val.strip() not in ALLOWED_MATH_OPERATORS:
+            raise ValueError(f"Disallowed math operator {val!r}.")
+        return {"type": "mo", "value": val.strip()}
+    if ntype == "mrow":
+        items = node.get("items")
+        if not isinstance(items, list) or not items:
+            raise ValueError("Math mrow node must contain a non-empty items list.")
+        return {"type": "mrow", "items": [_clean_math_node(i, depth=depth + 1, counter=counter) for i in items]}
+    if ntype == "mfrac":
+        return {
+            "type": "mfrac",
+            "num": _clean_math_node(node.get("num"), depth=depth + 1, counter=counter),
+            "den": _clean_math_node(node.get("den"), depth=depth + 1, counter=counter),
+        }
+    if ntype == "msub":
+        return {
+            "type": "msub",
+            "base": _clean_math_node(node.get("base"), depth=depth + 1, counter=counter),
+            "sub": _clean_math_node(node.get("sub"), depth=depth + 1, counter=counter),
+        }
+    if ntype == "msup":
+        return {
+            "type": "msup",
+            "base": _clean_math_node(node.get("base"), depth=depth + 1, counter=counter),
+            "sup": _clean_math_node(node.get("sup"), depth=depth + 1, counter=counter),
+        }
+    if ntype == "msubsup":
+        return {
+            "type": "msubsup",
+            "base": _clean_math_node(node.get("base"), depth=depth + 1, counter=counter),
+            "sub": _clean_math_node(node.get("sub"), depth=depth + 1, counter=counter),
+            "sup": _clean_math_node(node.get("sup"), depth=depth + 1, counter=counter),
+        }
+    if ntype == "int":
+        cleaned = {
+            "type": "int",
+            "body": _clean_math_node(node.get("body"), depth=depth + 1, counter=counter),
+        }
+        if node.get("lower") is not None:
+            cleaned["lower"] = _clean_math_node(node.get("lower"), depth=depth + 1, counter=counter)
+        if node.get("upper") is not None:
+            cleaned["upper"] = _clean_math_node(node.get("upper"), depth=depth + 1, counter=counter)
+        return cleaned
+    if ntype == "parens":
+        return {
+            "type": "parens",
+            "inner": _clean_math_node(node.get("inner"), depth=depth + 1, counter=counter),
+        }
+    if ntype == "cases":
+        rows = node.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Math cases node must contain a non-empty rows list.")
+        cleaned_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Math cases row must be an object.")
+            cleaned_rows.append(
+                {
+                    "expr": _clean_math_node(row.get("expr"), depth=depth + 1, counter=counter),
+                    "cond": _clean_math_node(row.get("cond"), depth=depth + 1, counter=counter),
+                }
+            )
+        return {"type": "cases", "rows": cleaned_rows}
+    raise ValueError(f"Unsupported math AST node type {ntype!r}.")
+
+
+def validate_math_ast(raw_math: object) -> tuple[dict | None, list[str]]:
+    """Validate structured math AST payload for safe local MathML rendering."""
+    if raw_math is None:
+        return None, []
+    if not isinstance(raw_math, dict):
+        return None, ["Math payload must be an object."]
+    plain_text = raw_math.get("text")
+    spoken = raw_math.get("spoken")
+    if not isinstance(plain_text, str) or not plain_text.strip() or len(plain_text) > MAX_MATH_TEXT_LEN:
+        return None, ["Math payload requires a short non-empty plain-text fallback."]
+    if not isinstance(spoken, str) or not spoken.strip() or len(spoken) > MAX_MATH_TEXT_LEN * 2:
+        spoken_clean = plain_text.strip()
+    else:
+        spoken_clean = spoken.strip()
+    try:
+        expr = _clean_math_node(raw_math.get("expr"), depth=0, counter=[0])
+    except ValueError as err:
+        return None, [str(err)]
+    return {
+        "expr": expr,
+        "text": plain_text.strip(),
+        "spoken": spoken_clean,
+        "boxed": bool(raw_math.get("boxed", False)),
+    }, []
+
+
+def _validate_step(
+    step: object,
+    by_id: dict[int, dict],
+    order_index: dict[int, int],
+    seconds: float | None,
+    *,
+    concept_idx: int,
+    step_idx: int,
+    default_attribution: str = "paraphrase",
+) -> tuple[dict, list[str]]:
+    label = f"Step {step_idx + 1}"
+    if not isinstance(step, dict):
+        raise ValueError(f"Concept entry {concept_idx} {label.lower()} must be an object.")
+    raw_kind = str(step.get("kind", "step")).strip().lower()
+    issues: list[str] = []
+    if raw_kind not in ALLOWED_STEP_KINDS:
+        issues.append(f"{label} has unsupported kind {raw_kind!r}.")
+        kind = "step"
+    else:
+        kind = raw_kind
+
+    raw_text = step.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        issues.append(f"{label} is missing explanation text.")
+        text = ""
+    else:
+        text = raw_text.strip()
+
+    raw_sources = step.get("sources")
+    if raw_sources is None:
+        raw_sources = []
+    if not isinstance(raw_sources, list):
+        raise ValueError(f"Concept entry {concept_idx} {label.lower()} sources must be a list.")
+
+    sources: list[dict] = []
+    if not raw_sources:
+        issues.append(f"{label} has no cited source passages.")
+    else:
+        for src in raw_sources:
+            cleaned_src, src_issues = _validate_span(
+                src, by_id, order_index, seconds, label=f"{label} source"
+            )
+            cleaned_src.pop("order", None)
+            sources.append(cleaned_src)
+            issues.extend(src_issues)
+
+    verified_sources = [s for s in sources if s["verified"]]
+    if kind == "gap" and not any(
+        isinstance(s.get("passage_id"), int)
+        and s["passage_id"] in by_id
+        and _passage_supports_gap(by_id[s["passage_id"]])
+        for s in verified_sources
+    ):
+        issues.append(f"{label} marked as gap has no supported gap passage.")
+
+    math_obj = None
+    if step.get("math") is not None:
+        math_obj, math_issues = validate_math_ast(step.get("math"))
+        issues.extend(math_issues)
+
+    verified = bool(text) and bool(sources) and not issues
+    withheld = (kind in ("step", "result")) and not verified_sources
+
+    if kind == "gap":
+        attribution = "gap"
+    elif kind == "unclear":
+        attribution = "unclear"
+    elif default_attribution == "excerpt" and verified_sources and any(
+        _norm_exact(text) == _norm_exact(s["quote"]) for s in verified_sources
+    ):
+        attribution = "excerpt"
+    elif text and verified_sources and any(
+        _norm_exact(text) == _norm_exact(s["quote"]) for s in verified_sources
+    ):
+        attribution = "verbatim"
+    else:
+        attribution = "paraphrase"
+
+    cleaned = {
+        "kind": kind,
+        "text": text,
+        "attribution": attribution,
+        "sources": sources,
+        "verified": verified,
+        "withheld": withheld,
+        "issues": issues,
+    }
+    if math_obj is not None:
+        cleaned["math"] = math_obj
+    return cleaned, issues
+
+
 def validate_concept_map(
     raw: dict,
     passages: list[dict],
@@ -139,6 +357,7 @@ def validate_concept_map(
     *,
     reject_empty: bool = False,
     reject_unverified: bool = False,
+    default_attribution: str = "paraphrase",
 ) -> dict:
     """Validate every concept node, source span, qualification order, and gap support."""
     if not isinstance(raw, dict) or not isinstance(raw.get("concepts"), list):
@@ -265,24 +484,44 @@ def validate_concept_map(
         for item in quals:
             item.pop("order", None)
 
+        raw_steps = entry.get("steps")
+        has_steps = raw_steps is not None
+        cleaned_steps: list[dict] = []
+        if has_steps:
+            if not isinstance(raw_steps, list):
+                raise ValueError(f"Concept entry {idx} steps must be a list.")
+            for step_idx, step in enumerate(raw_steps):
+                cleaned_step, step_issues = _validate_step(
+                    step,
+                    by_id,
+                    order_index,
+                    seconds,
+                    concept_idx=idx,
+                    step_idx=step_idx,
+                    default_attribution=default_attribution,
+                )
+                cleaned_steps.append(cleaned_step)
+                node_issues.extend(step_issues)
+
         verified = bool(spans) and not node_issues
         if verified:
             verified_nodes += 1
         else:
             flagged_nodes += 1
 
-        nodes.append(
-            {
-                "title": title,
-                "summary": summary,
-                "kind": kind,
-                "spans": spans,
-                "qualifications": quals,
-                "gaps": gaps,
-                "verified": verified,
-                "issues": node_issues,
-            }
-        )
+        node_record = {
+            "title": title,
+            "summary": summary,
+            "kind": kind,
+            "spans": spans,
+            "qualifications": quals,
+            "gaps": gaps,
+            "verified": verified,
+            "issues": node_issues,
+        }
+        if has_steps:
+            node_record["steps"] = cleaned_steps
+        nodes.append(node_record)
 
     if reject_unverified and flagged_nodes > 0:
         first_issue = next((n["issues"][0] for n in nodes if n["issues"]), "Unverified source link.")
@@ -295,7 +534,7 @@ def validate_concept_map(
     }
 
 
-def build_offline_map(passages: list[dict]) -> dict:
+def build_offline_map(passages: list[dict], *, include_explanations: bool = False) -> dict:
     """Deterministic zero-network rule-based grouping preserving exact lecture order and gaps."""
     concepts: list[dict] = []
     for row in passages:
@@ -311,27 +550,34 @@ def build_offline_map(passages: list[dict]) -> dict:
         else:
             kind = "claim"
         title = label or (text[:46].rstrip() + ("…" if len(text) > 46 else ""))
-        concepts.append(
-            {
-                "title": title,
-                "summary": text,
-                "kind": kind,
-                "spans": [
-                    {
-                        "passage_id": int(row["id"]),
-                        "start": row["start"],
-                        "end": row["end"],
-                        "quote": text,
-                    }
-                ],
-                "qualifications": [],
-                "gaps": (
-                    [{"passage_id": int(row["id"]), "note": "Flagged missing or unclear material."}]
-                    if kind == "gap"
-                    else []
-                ),
-            }
-        )
+        span = {
+            "passage_id": int(row["id"]),
+            "start": row["start"],
+            "end": row["end"],
+            "quote": text,
+        }
+        node = {
+            "title": title,
+            "summary": text,
+            "kind": kind,
+            "spans": [span],
+            "qualifications": [],
+            "gaps": (
+                [{"passage_id": int(row["id"]), "note": "Flagged missing or unclear material."}]
+                if kind == "gap"
+                else []
+            ),
+        }
+        if include_explanations:
+            step_kind = "gap" if kind == "gap" else "caveat" if kind == "caveat" else "step"
+            node["steps"] = [
+                {
+                    "kind": step_kind,
+                    "text": text,
+                    "sources": [dict(span)],
+                }
+            ]
+        concepts.append(node)
     return {"concepts": concepts}
 
 
@@ -344,6 +590,7 @@ def prepare_consent_preview(
     provider: str = "",
     endpoint: str = "",
     model: str = "",
+    include_explanations: bool = False,
 ) -> RedactedPreview:
     lecture = library.get_lecture(lecture_id)
     if not lecture:
@@ -357,6 +604,7 @@ def prepare_consent_preview(
         provider=provider,
         endpoint=endpoint,
         model=model,
+        include_explanations=include_explanations,
     )
 
 
@@ -418,6 +666,7 @@ def run_mapping(
     expected_model: str = "",
     sharing_confirmed: bool = False,
     chatgpt_config: ChatGPTAuthConfig | None = None,
+    include_explanations: bool = False,
 ) -> dict:
     """Execute one explicit mapping action bound to the previewed destination and payload."""
     lecture = library.get_lecture(lecture_id)
@@ -432,6 +681,7 @@ def run_mapping(
         provider=expected_provider,
         endpoint=expected_endpoint,
         model=expected_model,
+        include_explanations=include_explanations,
     )
     verify_consent_digest(
         lecture_id,
@@ -441,6 +691,7 @@ def run_mapping(
         provider=expected_provider,
         endpoint=expected_endpoint,
         model=expected_model,
+        include_explanations=include_explanations,
     )
 
     if not account_id:
@@ -449,8 +700,14 @@ def run_mapping(
     if account_id == "offline":
         if expected_provider != "offline":
             raise ValueError("Selected destination changed after preview. Review and approve again.")
-        raw = build_offline_map(passages)
-        validated = validate_concept_map(raw, passages, lecture.get("seconds"), reject_empty=True)
+        raw = build_offline_map(passages, include_explanations=include_explanations)
+        validated = validate_concept_map(
+            raw,
+            passages,
+            lecture.get("seconds"),
+            reject_empty=True,
+            default_attribution="excerpt",
+        )
         return library.save_concept_map(
             lecture_id,
             provider="offline",

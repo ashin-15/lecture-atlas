@@ -313,6 +313,7 @@ class Desktop:
                 provider=str(message.get("provider", "")),
                 endpoint=str(message.get("endpoint", "")),
                 model=str(message.get("model", "")),
+                include_explanations=bool(message.get("include_explanations", False)),
             )
         elif action == "run_map":
             if self.map_busy:
@@ -891,6 +892,7 @@ class Desktop:
         provider: str = "",
         endpoint: str = "",
         model: str = "",
+        include_explanations: bool = False,
     ):
         try:
             preview = prepare_consent_preview(
@@ -901,6 +903,7 @@ class Desktop:
                 provider=provider,
                 endpoint=endpoint,
                 model=model,
+                include_explanations=include_explanations,
             )
             payload = preview.to_dict()
             payload["request_id"] = request_id
@@ -924,6 +927,7 @@ class Desktop:
                 expected_endpoint=str(message.get("expected_endpoint", "")),
                 expected_model=str(message.get("expected_model", "")),
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
+                include_explanations=bool(message.get("include_explanations", False)),
             )
             if isinstance(result, dict) and result.get("kind") == "prompt_pack":
                 pack = dict(result["pack"])

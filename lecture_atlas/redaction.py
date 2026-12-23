@@ -18,6 +18,36 @@ MAPPER_INSTRUCTIONS = (
     '"gaps": [{"passage_id": int, "note": str}]}]}'
 )
 
+EXPLANATION_INSTRUCTIONS = (
+    "Return ONLY valid JSON matching the schema below. Stay strictly faithful to the lecture text. "
+    "Do NOT invent claims, links, tutoring explanations, quizzes, or missing algebra steps. "
+    "When the lecturer skips a step or board work is missing or notation is unclear, keep the jump and flag it "
+    "with kind \"gap\" or \"unclear\" citing the original passage. Preserve lecturer caveats, uncertainty, and "
+    "later qualifications in class order. Every span, qualification, and step source MUST cite an existing "
+    "passage_id and a non-empty verbatim quote substring from that passage. Never cite redaction placeholders. "
+    "Never include HTML; represent formulas only with the structured math AST.\n"
+    'Schema: {"concepts": [{"title": str, "summary": str, '
+    '"kind": "claim"|"definition"|"example"|"caveat"|"gap", '
+    '"spans": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
+    '"qualifications": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str, "relation": str}], '
+    '"gaps": [{"passage_id": int, "note": str}], '
+    '"steps": [{"kind": "transition"|"step"|"result"|"gap"|"caveat"|"unclear", "text": str, '
+    '"sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
+    '"math": {"expr": <AST>, "text": str, "spoken": str, "boxed": bool}|null}]}]}\n'
+    "Math AST nodes: mrow{items}, mi{value}, mn{value}, mo{value}, mtext{value}, "
+    "mfrac{num,den}, msub{base,sub}, msup{base,sup}, msubsup{base,sub,sup}, "
+    "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
+)
+
+REDACTION_PLACEHOLDER_RE = re.compile(
+    r"\[(?:Q&A redacted|email redacted|phone redacted|url redacted|id redacted|redacted)\]",
+    re.IGNORECASE,
+)
+
+
+def is_redaction_placeholder(text: str) -> bool:
+    return bool(REDACTION_PLACEHOLDER_RE.search(text))
+
 _QA_LINE = re.compile(
     r"^\s*(?:student(?:\s+\d+)?|question(?:\s+\d+)?|answer(?:\s+\d+)?|q\d*|a\d+|"
     r"audience(?:\s+member)?(?:\s+\d+)?|participant(?:\s+\d+)?|caller(?:\s+\d+)?|ask(?:er)?(?:\s+\d+)?)\s*[:\-]\s*.*$"
@@ -119,6 +149,7 @@ class RedactedPreview:
     outgoing_text: str
     sha256: str
     redacted_counts: dict[str, int]
+    include_explanations: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -129,6 +160,7 @@ class RedactedPreview:
             "outgoing_text": self.outgoing_text,
             "sha256": self.sha256,
             "redacted_counts": self.redacted_counts,
+            "include_explanations": self.include_explanations,
         }
 
 
@@ -177,6 +209,7 @@ def build_preview(
     provider: str = "",
     endpoint: str = "",
     model: str = "",
+    include_explanations: bool = False,
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
@@ -204,7 +237,8 @@ def build_preview(
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
-    outgoing = f"{MAPPER_INSTRUCTIONS}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
+    instructions = EXPLANATION_INSTRUCTIONS if include_explanations else MAPPER_INSTRUCTIONS
+    outgoing = f"{instructions}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
     digest = compute_consent_digest(
         int(lecture["id"]),
         outgoing,
@@ -212,6 +246,7 @@ def build_preview(
         provider=provider,
         endpoint=endpoint,
         model=model,
+        include_explanations=include_explanations,
     )
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
@@ -220,6 +255,7 @@ def build_preview(
         outgoing_text=outgoing,
         sha256=digest,
         redacted_counts=totals,
+        include_explanations=include_explanations,
     )
 
 
@@ -231,8 +267,14 @@ def compute_consent_digest(
     provider: str = "",
     endpoint: str = "",
     model: str = "",
+    include_explanations: bool = False,
 ) -> str:
-    payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
+    mode = "explain" if include_explanations else "map"
+    payload = (
+        f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
+        if mode == "map"
+        else f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{mode}\0{outgoing_text}".encode("utf-8")
+    )
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -245,6 +287,7 @@ def verify_consent_digest(
     provider: str = "",
     endpoint: str = "",
     model: str = "",
+    include_explanations: bool = False,
 ) -> None:
     expected = compute_consent_digest(
         lecture_id,
@@ -253,6 +296,7 @@ def verify_consent_digest(
         provider=provider,
         endpoint=endpoint,
         model=model,
+        include_explanations=include_explanations,
     )
     if not approved_sha256:
         raise ValueError("Approve the exact outgoing text before sending or exporting.")

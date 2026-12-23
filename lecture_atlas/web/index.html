@@ -33,10 +33,21 @@
     <main>
       <div id="reader">
         <div class="heading">
-          <div id="kicker"></div>
+          <div class="heading-top">
+            <div id="kicker"></div>
+            <div class="segmented reader-tabs" role="tablist" aria-label="Reader view">
+              <button id="view-explanation" role="tab" aria-selected="false">Explanation</button>
+              <button id="view-transcript" role="tab" aria-selected="true">Transcript</button>
+            </div>
+          </div>
           <h1></h1>
           <div id="meta"></div>
         </div>
+        <div id="return-bar" class="return-bar" hidden>
+          <span id="return-label"></span>
+          <button type="button" id="back-to-explanation">Back to explanation</button>
+        </div>
+        <div id="explanation" hidden></div>
         <div id="passages"></div>
       </div>
       <footer>
@@ -123,6 +134,11 @@
       <span id="preview-digest" class="mono"></span>
     </div>
     <pre id="consent-preview" tabindex="0" aria-label="Exact outgoing text preview"></pre>
+    <label class="check explain-toggle">
+      <input type="checkbox" id="include-explanations">
+      Include explanations (lecture-only steps, structured equations, and flagged jumps)
+    </label>
+    <p id="replace-warning" class="dialog-feedback error" hidden></p>
     <label id="sharing-gate" class="check sharing-confirm" hidden>
       <input type="checkbox" id="confirm-sharing">
       I have permission to share this text and it excludes prohibited children's information.
