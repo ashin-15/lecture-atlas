@@ -378,7 +378,8 @@ class Desktop:
                 if existing and existing.credential_backend
                 else None
             )
-            existing_client_id = existing.client_id if existing else None
+            pending_client_id = None if existing_id else self.vault.pop_pending_registration()
+            expected_client_id = existing.client_id if existing else pending_client_id
             id_token_hint = (existing_secret or {}).get("id_token") or None
 
             state = secrets.token_urlsafe(24)
@@ -391,25 +392,31 @@ class Desktop:
                 state=state,
                 nonce=nonce,
                 code_challenge=challenge,
-                existing_client_id=existing_client_id,
-                id_token_hint=id_token_hint,
+                existing_client_id=expected_client_id,
+                id_token_hint=id_token_hint if existing else None,
             )
             if not webbrowser.open(auth_url):
                 raise ProviderError("Could not open your browser for Sign in with ChatGPT.")
             start_disconnect_epoch = self._disconnect_epochs.get(existing_id, 0) if existing_id else 0
             code, issued_client_id, resource = client.wait_for_callback(
                 callback_result,
-                expected_client_id=existing_client_id,
+                expected_client_id=expected_client_id,
                 timeout=180.0,
             )
-            secret_record, identity = client.exchange_code(
-                client_id=issued_client_id,
-                code=code,
-                redirect_uri=redirect_uri,
-                code_verifier=verifier,
-                resource=resource,
-                expected_nonce=nonce,
-            )
+            try:
+                secret_record, identity = client.exchange_code(
+                    client_id=issued_client_id,
+                    code=code,
+                    redirect_uri=redirect_uri,
+                    code_verifier=verifier,
+                    resource=resource,
+                    expected_nonce=nonce,
+                )
+            except ProviderError as exchange_error:
+                if not existing and exchange_error.error_code == "invalid_grant":
+                    # Retain only the issued client_id outside verified accounts so the next attempt requests a fresh code.
+                    self.vault.save_pending_registration(issued_client_id)
+                raise
             account_id = f"chatgpt:{identity['sub']}:{issued_client_id}"
             if existing and existing.id != account_id:
                 raise ProviderError(

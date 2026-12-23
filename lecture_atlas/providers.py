@@ -84,9 +84,98 @@ def provider_info(provider_id: str) -> dict:
 class ProviderError(RuntimeError):
     """Safe, bounded error raised without retrying or switching providers/accounts."""
 
-    def __init__(self, message: str, *, status: int | None = None, secrets_to_scrub: tuple[str, ...] = ()):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        error_code: str | None = None,
+        secrets_to_scrub: tuple[str, ...] = (),
+    ):
         super().__init__(scrub_secrets(message, secrets_to_scrub))
         self.status = status
+        self.error_code = error_code
+
+
+_MAX_OAUTH_ERROR_BYTES = 4096
+
+_OAUTH_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
+
+_OAUTH_EXCHANGE_ERROR_MESSAGES = {
+    "invalid_request": "OAuth token exchange failed: invalid_request (HTTP {status}). The sign-in request was rejected.",
+    "invalid_client": "OAuth token exchange failed: invalid_client (HTTP {status}). The client registration was rejected.",
+    "invalid_grant": "OAuth token exchange failed: invalid_grant (HTTP {status}). The authorization code was rejected; try signing in again with a fresh authorization.",
+    "unauthorized_client": "OAuth token exchange failed: unauthorized_client (HTTP {status}). This client is not authorized for this sign-in method.",
+    "unsupported_grant_type": "OAuth token exchange failed: unsupported_grant_type (HTTP {status}). This sign-in grant type is not supported.",
+    "invalid_scope": "OAuth token exchange failed: invalid_scope (HTTP {status}). The requested sign-in scopes were rejected.",
+}
+
+_OAUTH_REFRESH_ERROR_MESSAGES = {
+    "invalid_request": "OAuth token refresh failed: invalid_request (HTTP {status}). Reconnect your ChatGPT account.",
+    "invalid_client": "OAuth token refresh failed: invalid_client (HTTP {status}). Reconnect your ChatGPT account.",
+    "invalid_grant": "OAuth token refresh failed: invalid_grant (HTTP {status}). Reconnect your ChatGPT account.",
+    "unauthorized_client": "OAuth token refresh failed: unauthorized_client (HTTP {status}). Reconnect your ChatGPT account.",
+    "unsupported_grant_type": "OAuth token refresh failed: unsupported_grant_type (HTTP {status}). Reconnect your ChatGPT account.",
+    "invalid_scope": "OAuth token refresh failed: invalid_scope (HTTP {status}). Reconnect your ChatGPT account.",
+}
+
+
+def _read_bounded_oauth_error_code(err: urllib.error.HTTPError) -> str | None:
+    """Read a bounded JSON OAuth error body and return an exact allowlisted RFC 6749 code."""
+    try:
+        headers = getattr(err, "headers", None)
+        if headers is not None:
+            content_type = str(headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+            if content_type and content_type != "application/json" and not content_type.endswith("+json"):
+                return None
+        raw = err.read(_MAX_OAUTH_ERROR_BYTES + 1)
+        if not raw or len(raw) > _MAX_OAUTH_ERROR_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    code = data.get("error")
+    if isinstance(code, str) and code in _OAUTH_ERROR_CODES:
+        return code
+    return None
+
+
+def _oauth_token_http_error(
+    err: urllib.error.HTTPError,
+    *,
+    operation: str,
+    secrets_to_scrub: tuple[str, ...] = (),
+) -> ProviderError:
+    """Classify an OAuth token HTTPError with fixed allowlisted messages and status-only fallback."""
+    status = err.code
+    try:
+        error_code = _read_bounded_oauth_error_code(err)
+    finally:
+        err.close()
+    if operation == "refresh":
+        messages = _OAUTH_REFRESH_ERROR_MESSAGES
+        fallback = f"OAuth token refresh failed (HTTP {status})."
+    else:
+        messages = _OAUTH_EXCHANGE_ERROR_MESSAGES
+        fallback = f"OAuth token exchange failed (HTTP {status})."
+    message = messages[error_code].format(status=status) if error_code in messages else fallback
+    return ProviderError(
+        message,
+        status=status,
+        error_code=error_code,
+        secrets_to_scrub=secrets_to_scrub,
+    )
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -450,6 +539,7 @@ class ChatGPTPlanClient:
                 "code_verifier": code_verifier,
                 "resource": resource,
             },
+            operation="exchange",
         )
         access_token = tokens.get("access_token")
         id_token = tokens.get("id_token")
@@ -517,6 +607,7 @@ class ChatGPTPlanClient:
                 "resource": resource,
             },
             scrub=(refresh_token,),
+            operation="refresh",
         )
         access_token = tokens.get("access_token")
         if not access_token or not isinstance(access_token, str):
@@ -673,7 +764,14 @@ class ChatGPTPlanClient:
             raise ProviderError("Endpoint returned a non-object JSON payload.")
         return data
 
-    def _post_form(self, url: str, fields: dict[str, str], *, scrub: tuple[str, ...] = ()) -> dict:
+    def _post_form(
+        self,
+        url: str,
+        fields: dict[str, str],
+        *,
+        scrub: tuple[str, ...] = (),
+        operation: str = "exchange",
+    ) -> dict:
         body = urllib.parse.urlencode(fields).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -688,15 +786,10 @@ class ChatGPTPlanClient:
             with self.opener.open(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
-            code = err.code
-            err.close()
-            raise ProviderError(
-                f"OAuth token request failed (HTTP {code}).",
-                status=code,
-                secrets_to_scrub=scrub,
-            ) from None
+            raise _oauth_token_http_error(err, operation=operation, secrets_to_scrub=scrub) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError) as err:
-            raise ProviderError(f"OAuth connection failed: {err}", secrets_to_scrub=scrub) from None
+            label = "OAuth refresh connection failed" if operation == "refresh" else "OAuth connection failed"
+            raise ProviderError(f"{label}: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
             raise ProviderError("OAuth endpoint returned a non-object JSON payload.")
         return data

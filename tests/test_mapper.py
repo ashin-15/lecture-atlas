@@ -1516,3 +1516,259 @@ class MapperTests(unittest.TestCase):
             ]
         }
         self.assertIn("later occurrence", " ".join(validate_concept_map(self_link, self.passages, seconds)["nodes"][0]["issues"]))
+
+    def test_oauth_token_error_classification_is_bounded_and_distinguishes_refresh(self):
+        """LEA-18: allowlisted RFC 6749 codes map to fixed messages without leaking bodies or secrets."""
+        import io
+        from unittest.mock import patch
+        from urllib.request import HTTPSHandler
+        from urllib.response import addinfourl
+
+        secret_desc = "SECRET_DESCRIPTION_LEAK_TOKEN_987654321"
+        secret_refresh = "refresh_secret_value_123456789"
+        client = ChatGPTPlanClient(ChatGPTAuthConfig(auth_base="https://auth.openai.com"))
+
+        def make_http_response(req, status, payload: bytes, content_type: str = "application/json"):
+            reply = addinfourl(io.BytesIO(payload), {"Content-Type": content_type}, req.full_url, status)
+            reply.msg = "Bad Request"
+            return reply
+
+        cases = (
+            "invalid_request",
+            "invalid_client",
+            "invalid_grant",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_scope",
+        )
+        exchange_messages = set()
+        for code in cases:
+            body = json.dumps(
+                {
+                    "error": code,
+                    "error_description": secret_desc,
+                    "error_uri": "https://example.invalid/leak?token=abc",
+                }
+            ).encode("utf-8")
+            with patch.object(HTTPSHandler, "https_open", lambda _h, req, b=body: make_http_response(req, 400, b)):
+                with self.assertRaises(ProviderError) as ex:
+                    client.exchange_code(
+                        client_id="oaiapp_test",
+                        code="code-1",
+                        redirect_uri="http://127.0.0.1:12345/callback",
+                        code_verifier="v" * 43,
+                        resource="https://api.openai.com/v1",
+                        expected_nonce="n1",
+                        jwks={"keys": []},
+                    )
+            msg = str(ex.exception)
+            self.assertEqual(ex.exception.status, 400)
+            self.assertEqual(ex.exception.error_code, code)
+            self.assertIn(f"OAuth token exchange failed: {code} (HTTP 400).", msg)
+            self.assertNotIn(secret_desc, msg)
+            self.assertNotIn("example.invalid", msg)
+            exchange_messages.add(msg)
+
+            with patch.object(HTTPSHandler, "https_open", lambda _h, req, b=body: make_http_response(req, 400, b)):
+                with self.assertRaises(ProviderError) as rf:
+                    client.refresh_tokens(
+                        client_id="oaiapp_test",
+                        refresh_token=secret_refresh,
+                        resource="https://api.openai.com/v1",
+                    )
+            rf_msg = str(rf.exception)
+            self.assertEqual(rf.exception.status, 400)
+            self.assertEqual(rf.exception.error_code, code)
+            self.assertIn(f"OAuth token refresh failed: {code} (HTTP 400).", rf_msg)
+            self.assertNotIn(secret_desc, rf_msg)
+            self.assertNotIn(secret_refresh, rf_msg)
+            self.assertNotEqual(rf_msg, msg)
+
+        self.assertEqual(len(exchange_messages), len(cases))
+
+        fallback_cases = (
+            (json.dumps({"error": "unknown_code", "error_description": secret_desc}).encode("utf-8"), "application/json"),
+            (json.dumps({"error": "INVALID_GRANT", "error_description": secret_desc}).encode("utf-8"), "application/json"),
+            (b'{"error": "invalid_grant", "error_description": "' + b"x" * 5000 + b'"}', "application/json"),
+            (b"<html>invalid_grant " + secret_desc.encode("utf-8") + b"</html>", "text/html"),
+            (b"{not valid json " + secret_desc.encode("utf-8"), "application/json"),
+            (json.dumps(["invalid_grant"]).encode("utf-8"), "application/json"),
+            (json.dumps({"error": 123}).encode("utf-8"), "application/json"),
+        )
+        for payload, ctype in fallback_cases:
+            with patch.object(
+                HTTPSHandler,
+                "https_open",
+                lambda _h, req, b=payload, c=ctype: make_http_response(req, 400, b, c),
+            ):
+                with self.assertRaises(ProviderError) as ex:
+                    client.exchange_code(
+                        client_id="oaiapp_test",
+                        code="code-1",
+                        redirect_uri="http://127.0.0.1:12345/callback",
+                        code_verifier="v" * 43,
+                        resource="https://api.openai.com/v1",
+                        expected_nonce="n1",
+                        jwks={"keys": []},
+                    )
+            self.assertEqual(str(ex.exception), "OAuth token exchange failed (HTTP 400).")
+            self.assertIsNone(ex.exception.error_code)
+
+            with patch.object(
+                HTTPSHandler,
+                "https_open",
+                lambda _h, req, b=payload, c=ctype: make_http_response(req, 400, b, c),
+            ):
+                with self.assertRaises(ProviderError) as rf:
+                    client.refresh_tokens(
+                        client_id="oaiapp_test",
+                        refresh_token=secret_refresh,
+                        resource="https://api.openai.com/v1",
+                    )
+            self.assertEqual(str(rf.exception), "OAuth token refresh failed (HTTP 400).")
+            self.assertIsNone(rf.exception.error_code)
+
+    def test_invalid_grant_retains_isolated_pending_registration_for_fresh_retry(self):
+        """LEA-18: invalid_grant keeps only issued client_id outside verified accounts and replays no code."""
+        import io
+        import stat
+        from concurrent.futures import ThreadPoolExecutor
+        from http.client import HTTPConnection
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlencode, urlsplit
+        from urllib.request import HTTPSHandler
+        from urllib.response import addinfourl
+
+        from lecture_atlas.__main__ import Desktop
+
+        ec_priv, ec_jwk = _generate_ec_jwk()
+        issued = "oaiapp_pending_retry_123"
+        issuer = "https://auth.openai.com"
+        resource = "https://api.openai.com/v1"
+        scopes = f"openid profile email offline_access resource.invoke {REQUIRED_CHATGPT_SCOPE}"
+
+        vault_dir = self.root / "retry_vault"
+        vault = AccountVault(vault_dir, store=MemoryStore())
+        seen_auth = []
+        seen_codes = []
+        step = {"mode": "invalid_grant", "code": "code-first-1"}
+        events = []
+
+        def browser(url):
+            parsed = urlsplit(url)
+            qs = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
+            seen_auth.append(qs)
+            cb = urlsplit(qs["redirect_uri"])
+            query = {"state": qs["state"], "scope": scopes, "code": step["code"]}
+            if step["mode"] not in ("reconnect_invalid_grant",):
+                query["client_id"] = issued
+            conn = HTTPConnection(cb.hostname, cb.port, timeout=3)
+            try:
+                conn.request("GET", cb.path + "?" + urlencode(query))
+                conn.getresponse().read()
+            finally:
+                conn.close()
+            return True
+
+        def https(_handler, req):
+            def make_reply(status, obj):
+                reply = addinfourl(io.BytesIO(json.dumps(obj).encode("utf-8")), {"Content-Type": "application/json"}, req.full_url, status)
+                reply.msg = "OK" if status == 200 else "Bad Request"
+                return reply
+
+            qs = seen_auth[-1]
+            if req.full_url == issuer + "/api/accounts/oauth/token":
+                form = {k: v[0] for k, v in parse_qs(req.data.decode("ascii"), keep_blank_values=True).items()}
+                seen_codes.append(form["code"])
+                if step["mode"] in ("invalid_grant", "invalid_grant_again", "reconnect_invalid_grant"):
+                    return make_reply(400, {"error": "invalid_grant", "error_description": "LEAK_ME_NOT"})
+                if step["mode"] == "invalid_client":
+                    return make_reply(400, {"error": "invalid_client", "error_description": "LEAK_ME_NOT"})
+                id_token = _sign_jwt(
+                    ec_priv,
+                    {"iss": issuer, "aud": issued, "nonce": qs["nonce"], "sub": "user-retry", "exp": time.time() + 180},
+                    kid=ec_jwk["kid"],
+                    alg="ES256",
+                )
+                return make_reply(200, {"id_token": id_token, "access_token": "tok_retry_ok", "scope": scopes, "expires_in": 3600})
+            if req.full_url == issuer + "/.well-known/openid-configuration":
+                return make_reply(200, {"jwks_uri": issuer + "/.well-known/jwks.json"})
+            if req.full_url == issuer + "/.well-known/jwks.json":
+                return make_reply(200, {"keys": [ec_jwk]})
+            return make_reply(200, {"models": [{"slug": "model-a", "visibility": "list"}]})
+
+        with ThreadPoolExecutor(1) as pool, patch("webbrowser.open", browser), patch.object(HTTPSHandler, "https_open", https):
+            desktop = object.__new__(Desktop)
+            desktop.vault = vault
+            desktop._account_executor = pool
+            desktop._disconnect_epochs = {}
+            desktop.selection_epoch = 0
+            desktop._idle_notify_accounts = lambda: None
+            desktop._idle_notify = lambda event, msg=None: events.append((event, msg))
+
+            # 1) Initial sign-in fails with invalid_grant: isolate pending client_id outside verified accounts.
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, None)
+            self.assertEqual(seen_auth[-1]["client_id"], "dynamic_agent_client")
+            self.assertEqual(seen_auth[-1]["agent_name_hint"], "Lecture Atlas")
+            self.assertEqual(vault.list_accounts(), [])
+            self.assertEqual(vault.public_state()["accounts"], [])
+            self.assertTrue(vault.pending_registration_path.exists())
+            self.assertEqual(stat.S_IMODE(vault.pending_registration_path.stat().st_mode), 0o600)
+            pending_data = json.loads(vault.pending_registration_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(pending_data.keys()), {"client_id", "host_id"})
+            self.assertEqual(pending_data["client_id"], issued)
+            self.assertIn("invalid_grant", events[0][1])
+            self.assertNotIn("LEAK_ME_NOT", events[0][1])
+
+            # 2) Repeated invalid_grant reuses issued client_id with fresh params and keeps pending registration.
+            events.clear()
+            step.update(mode="invalid_grant_again", code="code-second-2")
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, None)
+            self.assertEqual(seen_auth[-1]["client_id"], issued)
+            self.assertNotIn("agent_name_hint", seen_auth[-1])
+            self.assertNotIn("id_token_hint", seen_auth[-1])
+            self.assertNotEqual(seen_auth[-1]["state"], seen_auth[-2]["state"])
+            self.assertNotEqual(seen_auth[-1]["nonce"], seen_auth[-2]["nonce"])
+            self.assertNotEqual(seen_auth[-1]["code_challenge"], seen_auth[-2]["code_challenge"])
+            self.assertEqual(seen_codes, ["code-first-1", "code-second-2"])
+            self.assertTrue(vault.pending_registration_path.exists())
+
+            # 3) invalid_client on retry clears pending registration so next attempt starts fresh dynamically.
+            events.clear()
+            step.update(mode="invalid_client", code="code-third-3")
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, None)
+            self.assertEqual(seen_auth[-1]["client_id"], issued)
+            self.assertFalse(vault.pending_registration_path.exists())
+            self.assertIn("invalid_client", events[0][1])
+
+            # 4) Next attempt uses dynamic registration again; invalid_grant saves pending registration, then success clears it.
+            step.update(mode="invalid_grant", code="code-fourth-4")
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, None)
+            self.assertEqual(seen_auth[-1]["client_id"], "dynamic_agent_client")
+            self.assertTrue(vault.pending_registration_path.exists())
+
+            step.update(mode="success", code="code-fifth-5")
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, None)
+            self.assertEqual(seen_auth[-1]["client_id"], issued)
+            self.assertFalse(vault.pending_registration_path.exists())
+            self.assertEqual(len(vault.list_accounts()), 1)
+
+            # 5) Reconnect invalid_grant must not create pending_registration.json.
+            step.update(mode="reconnect_invalid_grant", code="code-sixth-6")
+            desktop.login_busy = True
+            desktop._handle_connect_chatgpt(0, vault.selected_account().id)
+            self.assertFalse(vault.pending_registration_path.exists())
+
+        # 6) Mismatched host_id in pending_registration.json is ignored and removed.
+        vault.pending_registration_path.write_text(
+            json.dumps({"client_id": "oaiapp_stale", "host_id": "urn:uuid:00000000-0000-4000-8000-000000000000"}),
+            encoding="utf-8",
+        )
+        os.chmod(vault.pending_registration_path, 0o600)
+        self.assertIsNone(vault.pop_pending_registration())
+        self.assertFalse(vault.pending_registration_path.exists())

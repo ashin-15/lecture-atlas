@@ -233,6 +233,7 @@ class AccountVault:
         self.directory = directory
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.meta_path = directory / "accounts.json"
+        self.pending_registration_path = directory / "pending_registration.json"
         self.file_store = FileStore(directory / "credentials.vault.json")
         self._explicit_store = store
         self._secret_store_factory = secret_store_factory
@@ -367,6 +368,42 @@ class AccountVault:
                     hid = migrated
                     self._save(hid, state["selected_id"], self._parse_accounts(state["accounts"]))
             return hid
+
+    def save_pending_registration(self, client_id: str) -> None:
+        """Store an unverified issued client_id isolated from verified accounts for retry."""
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ValueError("Pending client_id must be a non-empty string.")
+        with self._vault_lock(), self._lock:
+            payload = {
+                "client_id": client_id.strip(),
+                "host_id": self.host_id(),
+            }
+            _atomic_write_private(
+                self.pending_registration_path,
+                json.dumps(payload, indent=2, sort_keys=True),
+            )
+
+    def pop_pending_registration(self) -> str | None:
+        """Consume and return the pending issued client_id for the current host, if any."""
+        with self._vault_lock(), self._lock:
+            if not self.pending_registration_path.exists():
+                return None
+            try:
+                data = _read_private_json(self.pending_registration_path, require_0600=True)
+            except (ValueError, OSError):
+                self.pending_registration_path.unlink(missing_ok=True)
+                return None
+            self.pending_registration_path.unlink(missing_ok=True)
+            client_id = data.get("client_id")
+            host_id = data.get("host_id")
+            if (
+                isinstance(client_id, str)
+                and client_id.strip()
+                and isinstance(host_id, str)
+                and host_id == self.host_id()
+            ):
+                return client_id.strip()
+            return None
 
     def list_accounts(self) -> list[AccountMeta]:
         with self._lock:
