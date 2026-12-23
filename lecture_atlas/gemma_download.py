@@ -287,16 +287,35 @@ def _write_state_atomic(path: Path, payload: dict) -> None:
     _atomic_write_private(path, json.dumps(payload, indent=2, sort_keys=True))
 
 
-def _read_state(path: Path) -> dict:
+def _read_state(path: Path, *, stop_at: Path | None = None) -> dict:
+    try:
+        _check_no_symlink_components(path, stop_at=stop_at)
+    except GemmaDownloadError:
+        return {}
     if not path.exists():
         return {}
-    if path.is_symlink():
-        raise GemmaDownloadError("Refusing to read symlinked download state file.")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, flags)
+    except OSError:
+        return {}
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            data = json.loads(handle.read())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _safe_file_size(path: Path) -> int:
@@ -446,12 +465,16 @@ class GemmaDownloader:
         launcher_ok = bool(server_bin) and Path(server_bin).is_file() and os.access(server_bin, os.X_OK)
         installed = self.is_installed()
         total_bytes = self._total_bytes()
-        saved_state = {}
-        try:
-            saved_state = _read_state(self.state_path)
-        except GemmaDownloadError:
-            saved_state = {}
-        saved_files = saved_state.get("files", {}) if saved_state.get("revision") == self.revision else {}
+        saved_state = _read_state(self.state_path, stop_at=self.data_dir)
+        raw_files = saved_state.get("files") if saved_state.get("revision") == self.revision else None
+        saved_files = raw_files if isinstance(raw_files, dict) else {}
+        integrity_failed = (
+            saved_state.get("revision") == self.revision
+            and saved_state.get("state") == "failed"
+            and bool(saved_state.get("integrity_failed"))
+        )
+        if integrity_failed:
+            installed = False
 
         files_progress: list[dict] = []
         downloaded_bytes = 0
@@ -472,6 +495,8 @@ class GemmaDownloader:
                     got = int(live.get("downloaded_bytes", got))
                     fstatus = str(live.get("status", fstatus))
             downloaded_bytes += got
+            f_meta = saved_files.get(item.filename)
+            saved_val = str(f_meta.get("validator", "")) if isinstance(f_meta, dict) else ""
             files_progress.append(
                 {
                     "role": item.role,
@@ -480,7 +505,7 @@ class GemmaDownloader:
                     "total_bytes": item.size_bytes,
                     "sha256": item.sha256,
                     "status": fstatus,
-                    "validator": saved_files.get(item.filename, {}).get("validator", ""),
+                    "validator": saved_val,
                 }
             )
 
@@ -576,11 +601,39 @@ class GemmaDownloader:
             }
         )
 
+    def record_integrity_failure(self, reason: str) -> None:
+        try:
+            _ensure_private_dir(self.staging_dir, base=self.data_dir)
+            state = _read_state(self.state_path, stop_at=self.data_dir)
+            state.update(
+                {
+                    "revision": self.revision,
+                    "state": "failed",
+                    "integrity_failed": True,
+                    "error": scrub_download_error(reason),
+                }
+            )
+            if not isinstance(state.get("files"), dict):
+                state["files"] = {}
+            _write_state_atomic(self.state_path, state)
+        except (GemmaDownloadError, OSError):
+            pass
+        with self._mem_lock:
+            self._active_state = "failed"
+            self._active_error = scrub_download_error(reason)
+
     def _publish_staged_pair(self, ready_dir: Path) -> None:
         """Atomically swap the complete verified pair directory into dest_dir."""
         backup_dir = None
         if self.dest_dir.exists() or self.dest_dir.is_symlink():
             _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
+            if self.dest_dir.is_dir():
+                allowed_names = {item.filename for item in self.manifest}
+                unexpected = [p.name for p in self.dest_dir.iterdir() if p.name not in allowed_names]
+                if unexpected:
+                    raise GemmaDownloadError(
+                        f"Refusing to replace {self.dest_dir.name}: contains unexpected entry '{unexpected[0]}'."
+                    )
             backup_dir = self.root_dir / f".replaced-{self.revision}-{uuid4().hex[:8]}"
             os.replace(self.dest_dir, backup_dir)
         try:
@@ -622,11 +675,11 @@ class GemmaDownloader:
 
             _ensure_private_dir(self.staging_dir, base=self.data_dir)
 
-            saved_state = _read_state(self.state_path)
+            saved_state = _read_state(self.state_path, stop_at=self.data_dir)
             for item in self.manifest:
                 _check_no_symlink_components(self._part_path(item), stop_at=self.data_dir)
                 _check_no_symlink_components(self._final_path(item), stop_at=self.data_dir)
-            if saved_state.get("revision") != self.revision:
+            if saved_state.get("revision") != self.revision or not isinstance(saved_state.get("files"), dict):
                 saved_files: dict[str, dict] = {}
                 for item in self.manifest:
                     part = self._part_path(item)
@@ -634,7 +687,7 @@ class GemmaDownloader:
                         _validate_regular_single_link(part, label=item.filename)
                         part.unlink(missing_ok=True)
             else:
-                saved_files = dict(saved_state.get("files") or {})
+                saved_files = dict(saved_state["files"])
 
             existing_partial_bytes = sum(
                 min(f.size_bytes, _safe_file_size(self._part_path(f)))
@@ -729,14 +782,24 @@ class GemmaDownloader:
                         )
 
                 _ensure_private_dir(ready_dir, base=self.data_dir)
+                moved_to_ready: list[tuple[Path, Path]] = []
                 try:
                     for item in self.manifest:
                         part_path = self._part_path(item)
                         target_in_ready = ready_dir / _validate_filename(item.filename)
                         os.chmod(part_path, 0o600)
                         os.replace(part_path, target_in_ready)
+                        moved_to_ready.append((part_path, target_in_ready))
                     self._publish_staged_pair(ready_dir)
-                except OSError as exc:
+                except (OSError, GemmaDownloadError) as exc:
+                    for part_path, target_in_ready in reversed(moved_to_ready):
+                        if target_in_ready.exists():
+                            try:
+                                os.replace(target_in_ready, part_path)
+                            except OSError:
+                                pass
+                    if isinstance(exc, GemmaDownloadError):
+                        raise
                     raise GemmaDownloadError(f"Could not publish verified files atomically: {exc}") from exc
                 finally:
                     if ready_dir.exists():

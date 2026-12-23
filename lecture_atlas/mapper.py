@@ -23,7 +23,7 @@ from .audio_notes import (
     plan_audio_clips,
     probe_audio_capability,
 )
-from .gemma_download import GemmaDownloader
+from .gemma_download import GemmaDownloader, GemmaDownloadError
 from .providers import (
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
@@ -1696,16 +1696,22 @@ def run_study_notes(
                             + "). No weights are downloaded automatically."
                         )
                     if _is_managed_pair_path(library.directory, status["model_path"], status["mmproj_path"]):
-                        ok_int, reason = GemmaDownloader(library.directory).verify_installed_integrity(cancel_event=cancel_event)
+                        dl = GemmaDownloader(library.directory)
+                        try:
+                            ok_int, reason = dl.verify_installed_integrity(cancel_event=cancel_event)
+                        except GemmaDownloadError as exc:
+                            raise AudioNotesError(str(exc)) from exc
                         if not ok_int:
-                            raise AudioNotesError(reason or "Managed Gemma 4 E4B files failed integrity check.")
+                            msg = reason or "Managed Gemma 4 E4B files failed integrity check."
+                            dl.record_integrity_failure(msg)
+                            raise AudioNotesError(msg)
                     if not status["verified"]:
                         raise AudioNotesError(
                             status["verification_message"]
                             or "Local Gemma 4 E4B has not passed the offline joint-input check. Run Test offline in AI Accounts first."
                         )
                     actual_model = pair_model_label(status["model_path"], status["mmproj_path"])
-                    if expected_model and expected_model != actual_model:
+                    if not expected_model or expected_model != actual_model:
                         raise ValueError(
                             "The active Gemma 4 E4B pair changed after your consent preview. Review and approve again."
                         )

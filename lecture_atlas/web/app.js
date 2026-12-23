@@ -29,6 +29,7 @@ let gemmaStatus = {
   download: null,
 };
 let gemmaDownloadLive = null;
+const accountDrafts = { gemmaModel: null, gemmaMmproj: null, localUrl: null, localModel: null };
 let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
 const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
@@ -367,21 +368,31 @@ function renderGemmaCard(card, entry) {
 
   const mc = gemmaStatus.manual_candidate;
   const manual = element('details', null, 'gemma-manual');
-  manual.open = Boolean(gemmaStatus.active_source === 'manual' || mc || (!dl?.installed && gemmaStatus.configured_model_path));
+  manual.open = Boolean(
+    gemmaStatus.active_source === 'manual'
+    || mc
+    || accountDrafts.gemmaModel !== null
+    || accountDrafts.gemmaMmproj !== null
+    || (!dl?.installed && gemmaStatus.configured_model_path)
+  );
   manual.append(element('summary', 'Manual Gemma 4 E4B paths (advanced)'));
   const body = element('div', null, 'gemma-manual-body');
   const modelLabel = element('label', 'Gemma 4 E4B GGUF path');
   const modelInput = element('input');
   modelInput.id = 'gemma-model-path';
   modelInput.type = 'text';
-  modelInput.value = mc?.model_path || gemmaStatus.configured_model_path || '';
+  modelInput.value = accountDrafts.gemmaModel !== null
+    ? accountDrafts.gemmaModel
+    : (mc?.model_path || gemmaStatus.configured_model_path || '');
   modelInput.placeholder = '/path/to/gemma-4-e4b.gguf';
   modelLabel.append(modelInput);
   const mmLabel = element('label', 'Matching mmproj audio path');
   const mmInput = element('input');
   mmInput.id = 'gemma-mmproj-path';
   mmInput.type = 'text';
-  mmInput.value = mc?.mmproj_path || gemmaStatus.configured_mmproj_path || '';
+  mmInput.value = accountDrafts.gemmaMmproj !== null
+    ? accountDrafts.gemmaMmproj
+    : (mc?.mmproj_path || gemmaStatus.configured_mmproj_path || '');
   mmInput.placeholder = '/path/to/mmproj-gemma-4-e4b.gguf';
   mmLabel.append(mmInput);
   if (mc) {
@@ -394,29 +405,52 @@ function renderGemmaCard(card, entry) {
   const saveBtn = element('button', 'Stage manual paths');
   saveBtn.id = 'gemma-stage-manual-btn';
   saveBtn.type = 'button';
-  saveBtn.onclick = () => send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
+  saveBtn.onclick = () => {
+    accountDrafts.gemmaModel = null;
+    accountDrafts.gemmaMmproj = null;
+    send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
+  };
   mActions.append(saveBtn);
-  if (mc?.files_present) {
-    const testManualBtn = element('button', gemmaStatus.checking && gemmaStatus.checking_target === 'manual' ? 'Testing…' : 'Test offline');
+  const testManualBtn = mc?.files_present
+    ? element('button', gemmaStatus.checking && gemmaStatus.checking_target === 'manual' ? 'Testing…' : 'Test offline')
+    : null;
+  const cpuManualBtn = mc?.files_present && mc.verification_state === 'failed'
+    ? element('button', 'Retry on CPU')
+    : null;
+  const useManualBtn = mc?.files_present ? element('button', 'Use this pair') : null;
+  const syncManualCandidateButtons = () => {
+    if (!mc?.files_present) return;
+    const matchesStaged = modelInput.value.trim() === mc.model_path && mmInput.value.trim() === mc.mmproj_path;
+    if (testManualBtn) testManualBtn.disabled = !matchesStaged || Boolean(gemmaStatus.checking);
+    if (cpuManualBtn) cpuManualBtn.disabled = !matchesStaged || Boolean(gemmaStatus.checking);
+    if (useManualBtn) useManualBtn.disabled = !matchesStaged || !mc.verified || Boolean(gemmaStatus.checking);
+  };
+  modelInput.oninput = () => {
+    accountDrafts.gemmaModel = modelInput.value;
+    syncManualCandidateButtons();
+  };
+  mmInput.oninput = () => {
+    accountDrafts.gemmaMmproj = mmInput.value;
+    syncManualCandidateButtons();
+  };
+  if (testManualBtn) {
     testManualBtn.id = 'gemma-verify-manual-btn';
     testManualBtn.type = 'button';
-    testManualBtn.disabled = Boolean(gemmaStatus.checking);
     testManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'manual', device_mode: 'auto' });
     mActions.append(testManualBtn);
-    if (mc.verification_state === 'failed') {
-      const cpuManualBtn = element('button', 'Retry on CPU');
-      cpuManualBtn.type = 'button';
-      cpuManualBtn.disabled = Boolean(gemmaStatus.checking);
-      cpuManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'manual', device_mode: 'cpu' });
-      mActions.append(cpuManualBtn);
-    }
-    const useManualBtn = element('button', 'Use this pair');
+  }
+  if (cpuManualBtn) {
+    cpuManualBtn.type = 'button';
+    cpuManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'manual', device_mode: 'cpu' });
+    mActions.append(cpuManualBtn);
+  }
+  if (useManualBtn) {
     useManualBtn.id = 'gemma-activate-manual-btn';
     useManualBtn.type = 'button';
-    useManualBtn.disabled = !mc.verified || Boolean(gemmaStatus.checking);
     useManualBtn.onclick = () => send({ action: 'activate_gemma_pair', target: 'manual' });
     mActions.append(useManualBtn);
   }
+  syncManualCandidateButtons();
   body.append(modelLabel, mmLabel, mActions);
   manual.append(body);
   card.append(manual);
@@ -451,16 +485,24 @@ function renderProviderGrid() {
       urlInput.id = 'local-url';
       urlInput.type = 'url';
       urlInput.placeholder = 'http://127.0.0.1:11434/v1';
+      if (accountDrafts.localUrl !== null) urlInput.value = accountDrafts.localUrl;
+      urlInput.oninput = () => { accountDrafts.localUrl = urlInput.value; };
       urlLabel.append(urlInput);
       const modelLabel = element('label', 'Model name');
       const modelInput = element('input');
       modelInput.id = 'local-model';
       modelInput.type = 'text';
       modelInput.placeholder = 'llama3.2';
+      if (accountDrafts.localModel !== null) modelInput.value = accountDrafts.localModel;
+      modelInput.oninput = () => { accountDrafts.localModel = modelInput.value; };
       modelLabel.append(modelInput);
       const btn = element('button', 'Save local model');
       btn.type = 'button';
-      btn.onclick = () => send({ action: 'connect_local', endpoint: urlInput.value, model: modelInput.value });
+      btn.onclick = () => {
+        accountDrafts.localUrl = null;
+        accountDrafts.localModel = null;
+        send({ action: 'connect_local', endpoint: urlInput.value, model: modelInput.value });
+      };
       card.append(urlLabel, modelLabel, btn);
     } else if (entry.id === 'prompt_pack') {
       const btn = element('button', 'Use manual Prompt Pack');
@@ -1837,7 +1879,7 @@ function requestNotesPreview() {
     accountId = 'offline';
     model = 'deterministic-rules';
     endpoint = '';
-  } else if (mode === 'notes' && (!acct || acct.provider !== 'local_gemma')) {
+  } else if (mode === 'notes') {
     provider = 'local_gemma';
     accountId = 'local_gemma';
     model = gemmaStatus.model_label || 'Gemma 4 E4B (local offline)';
@@ -2638,13 +2680,18 @@ window.receive = message => {
     }
   } else if (message.event === 'gemma_status') {
     const prevModelLabel = gemmaStatus.model_label;
+    const prevReady = gemmaStatus.ready;
+    const prevFingerprint = gemmaStatus.fingerprint;
     gemmaStatus = message.value || gemmaStatus;
     if (gemmaStatus.download && gemmaStatus.download.state !== 'downloading' && gemmaStatus.download.state !== 'verifying') {
       gemmaDownloadLive = null;
     }
     if (accountsDialog.open) renderProviderGrid();
     if (notesConsentDialog.open) {
-      if (prevModelLabel !== gemmaStatus.model_label && selectedNotesMode() === 'notes') {
+      if (
+        selectedNotesMode() === 'notes'
+        && (prevModelLabel !== gemmaStatus.model_label || prevReady !== gemmaStatus.ready || prevFingerprint !== gemmaStatus.fingerprint)
+      ) {
         requestNotesPreview();
       } else {
         updateNotesApproveButton();

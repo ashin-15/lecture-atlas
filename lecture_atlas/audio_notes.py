@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
-from .gemma_download import GEMMA_E4B_MODEL_LABEL, GEMMA_E4B_REVISION, GemmaDownloader
+from .gemma_download import GEMMA_E4B_MODEL_LABEL, GEMMA_E4B_REVISION, GemmaDownloader, GemmaDownloadError
 from .redaction import RedactionOptions, format_clock, redact_text
 from .vault import _atomic_write_private
 
@@ -429,7 +429,7 @@ def _safe_file_signature(raw: str) -> str:
     try:
         resolved = p.resolve()
         st = resolved.stat()
-        return f"{resolved}|{st.st_size}|{st.st_mtime_ns}"
+        return f"{resolved}|{st.st_dev}|{st.st_ino}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
     except OSError:
         return f"unreadable:{p.name}"
 
@@ -531,8 +531,8 @@ def find_local_gemma_status(
     """Inspect local llama.cpp + Gemma 4 E4B weight and verification readiness without downloading."""
     server_bin = llama_server_bin.strip() or (shutil.which("llama-server") or "")
     server_ok = bool(server_bin) and Path(server_bin).is_file() and os.access(server_bin, os.X_OK)
-    model_ok = bool(model_path) and Path(model_path).is_file() and not Path(model_path).is_symlink()
-    mmproj_ok = bool(mmproj_path) and Path(mmproj_path).is_file() and not Path(mmproj_path).is_symlink()
+    model_ok = bool(model_path) and Path(model_path).is_file()
+    mmproj_ok = bool(mmproj_path) and Path(mmproj_path).is_file()
     model_bytes = _file_size_safe(model_path)
     mmproj_bytes = _file_size_safe(mmproj_path)
     missing: list[str] = []
@@ -847,18 +847,44 @@ def verify_local_gemma_readiness(
     server_bin = status["server_binary"]
     resolved_model = status["model_path"]
     resolved_mmproj = status["mmproj_path"]
-    if _is_managed_pair_path(data_dir, resolved_model, resolved_mmproj):
-        ok_int, reason = GemmaDownloader(data_dir).verify_installed_integrity(cancel_event=cancel_event)
-        if not ok_int:
-            raise AudioNotesError(reason or "Managed Gemma 4 E4B files failed integrity verification.")
-
     mode = "cpu" if device_mode == "cpu" else "auto"
     fingerprint = compute_runtime_fingerprint(server_bin, resolved_model, resolved_mmproj)
     model_label = pair_model_label(resolved_model, resolved_mmproj)
 
+    record: dict = {
+        "state": "failed",
+        "fingerprint": fingerprint,
+        "model_label": model_label,
+        "model_path": resolved_model,
+        "mmproj_path": resolved_mmproj,
+        "server_binary": server_bin,
+        "device_mode": mode,
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "message": "Verification started and did not complete.",
+        "elapsed_seconds": 0.0,
+    }
+    # Invalidate any prior pass for this pair before integrity or startup checks.
+    save_verification_record(data_dir, dict(record, state="checking", message="Offline verification is running."))
+
+    if _is_managed_pair_path(data_dir, resolved_model, resolved_mmproj):
+        dl = GemmaDownloader(data_dir)
+        try:
+            ok_int, reason = dl.verify_installed_integrity(cancel_event=cancel_event)
+        except GemmaDownloadError as exc:
+            msg = str(exc)
+            save_verification_record(data_dir, dict(record, state="failed", message=msg))
+            raise AudioNotesError(msg) from exc
+        if not ok_int:
+            msg = reason or "Managed Gemma 4 E4B files failed integrity verification."
+            dl.record_integrity_failure(msg)
+            save_verification_record(data_dir, dict(record, state="failed", message=msg))
+            raise AudioNotesError(msg)
+
     wav_path = sample_wav_path or (_SAMPLES_DIR / "math.wav")
     if not wav_path.is_file():
-        raise AudioNotesError("Bundled math.wav sample is missing for offline verification.")
+        msg = "Bundled math.wav sample is missing for offline verification."
+        save_verification_record(data_dir, dict(record, state="failed", message=msg))
+        raise AudioNotesError(msg)
     wav_bytes = extract_clip_wav_bytes(wav_path, _VERIFY_CLIP_START, _VERIFY_CLIP_END)
     marker = f"CHECK-{secrets.token_hex(4).upper()}"
     # Keep both spoken numeric answers and the word "two" out of the prompt text.
@@ -877,20 +903,6 @@ def verify_local_gemma_readiness(
     }
 
     server = None
-    record: dict = {
-        "state": "failed",
-        "fingerprint": fingerprint,
-        "model_label": model_label,
-        "model_path": resolved_model,
-        "mmproj_path": resolved_mmproj,
-        "server_binary": server_bin,
-        "device_mode": mode,
-        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "message": "Verification started and did not complete.",
-        "elapsed_seconds": 0.0,
-    }
-    # Invalidate any prior pass for this pair before launching so crashes never leave a stale pass.
-    save_verification_record(data_dir, dict(record, state="checking", message="Offline verification is running."))
     started = time.monotonic()
     try:
         if cancel_event and cancel_event.is_set():
