@@ -7,16 +7,19 @@ const importDialog = $('#import-dialog');
 const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
 const packDialog = $('#pack-dialog');
+const notesConsentDialog = $('#notes-consent-dialog');
 const fields = $('#details').elements;
 
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
-let currentMap = null, contextTab = 'timeline';
-let readerMode = 'transcript', activeConceptIndex = null, returnTarget = null;
+let currentMap = null, currentNotes = null, contextTab = 'timeline';
+let gemmaStatus = { ready: false, missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'] };
+let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
 let previewRequest = 0, consentPreview = null, consentBinding = null;
+let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
-let importBusy = false, loginBusy = false, navEpoch = 0;
+let importBusy = false, loginBusy = false, navEpoch = 0, clipStopTimer = null;
 let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0, maxEndedSeq = 0;
 
 function element(tag, text, style) {
@@ -120,6 +123,7 @@ function updateAccountChip() {
     return;
   }
   const short = {
+    local_gemma: 'Gemma 4 local',
     chatgpt_plan: acct.model ? `ChatGPT · ${acct.model}` : 'ChatGPT',
     local_model: acct.model ? `Local · ${acct.model}` : 'Local LLM',
     prompt_pack: 'Prompt Pack',
@@ -137,7 +141,30 @@ function renderProviderGrid() {
     card.append(element('p', `${entry.auth_kind} · ${entry.cost}`));
     card.append(element('p', entry.billing_note, 'muted-small'));
     card.append(element('p', entry.privacy_note, 'muted-small'));
-    if (entry.id === 'chatgpt_plan') {
+    if (entry.id === 'local_gemma') {
+      const statusText = gemmaStatus.ready
+        ? `Ready (${Math.round((gemmaStatus.total_bytes || 0) / (1024 * 1024))} MiB local)`
+        : `Not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}`;
+      card.append(element('small', statusText, gemmaStatus.ready ? 'exp-attr verbatim' : 'warn-text'));
+      const modelLabel = element('label', 'Gemma 4 E4B GGUF path');
+      const modelInput = element('input');
+      modelInput.id = 'gemma-model-path';
+      modelInput.type = 'text';
+      modelInput.value = gemmaStatus.configured_model_path || '';
+      modelInput.placeholder = '/path/to/gemma-4-e4b.gguf';
+      modelLabel.append(modelInput);
+      const mmLabel = element('label', 'Matching mmproj audio path');
+      const mmInput = element('input');
+      mmInput.id = 'gemma-mmproj-path';
+      mmInput.type = 'text';
+      mmInput.value = gemmaStatus.configured_mmproj_path || '';
+      mmInput.placeholder = '/path/to/mmproj-gemma-4-e4b.gguf';
+      mmLabel.append(mmInput);
+      const btn = element('button', 'Save local Gemma paths');
+      btn.type = 'button';
+      btn.onclick = () => send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
+      card.append(modelLabel, mmLabel, btn);
+    } else if (entry.id === 'chatgpt_plan') {
       const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
       btn.type = 'button';
       btn.disabled = loginBusy;
@@ -262,7 +289,7 @@ async function refreshCatalog() {
 }
 
 function hasActiveHandoff() {
-  return packDialog.open || activePackImportRequest != null || consentDialog.open;
+  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open;
 }
 
 async function loadLibrary(selected, auto = false) {
@@ -278,6 +305,7 @@ async function loadLibrary(selected, auto = false) {
   $('#open-accounts').disabled = false;
   $('#open-mapper').disabled = false;
   send({ action: 'accounts_state' });
+  send({ action: 'gemma_status' });
 }
 
 function clearPackState() {
@@ -306,9 +334,10 @@ async function openChapter(id, target, auto = false) {
     if (auto && hasActiveHandoff()) return;
     if (!auto) navEpoch++;
     const prevNav = navEpoch;
-    const [passages, mapData] = await Promise.all([
+    const [passages, mapData, notesData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
+      read(`study-notes/${id}`).catch(() => null),
     ]);
     if (ticket !== request) return;
     if (hasActiveHandoff() || navEpoch !== prevNav) {
@@ -322,7 +351,9 @@ async function openChapter(id, target, auto = false) {
     chapter = chapters.find(c => c.id === id);
     rows = passages;
     currentMap = mapData;
+    currentNotes = notesData;
     activeConceptIndex = null;
+    activeSectionId = null;
     returnTarget = null;
     $('#return-bar').hidden = true;
     active = rows[0];
@@ -342,13 +373,18 @@ async function openChapter(id, target, auto = false) {
     $(`#chapter-${id}`).scrollIntoView({ block: 'nearest' });
     renderTimeline();
     renderConceptMap();
+    renderStudyNotes();
     renderExplanation();
-    setReaderMode('transcript');
+    setReaderMode('notes');
   }
   search.value = '';
   showPassages();
-  if (target) jump(rows.find(p => p.id === target));
-  else $('#reader').scrollTop = 0;
+  if (target) {
+    setReaderMode('transcript');
+    jump(rows.find(p => p.id === target));
+  } else {
+    $('#reader').scrollTop = 0;
+  }
 }
 
 function setContextTab(tab) {
@@ -360,12 +396,14 @@ function setContextTab(tab) {
 }
 
 function setReaderMode(mode) {
-  readerMode = mode === 'explanation' ? 'explanation' : 'transcript';
+  readerMode = (mode === 'explanation' || mode === 'transcript') ? mode : 'notes';
+  $('#view-notes').setAttribute('aria-selected', readerMode === 'notes');
   $('#view-explanation').setAttribute('aria-selected', readerMode === 'explanation');
   $('#view-transcript').setAttribute('aria-selected', readerMode === 'transcript');
+  $('#study-notes').hidden = readerMode !== 'notes';
   $('#explanation').hidden = readerMode !== 'explanation';
   $('#passages').hidden = readerMode !== 'transcript';
-  if (readerMode === 'explanation') {
+  if (readerMode !== 'transcript') {
     $('#return-bar').hidden = true;
   }
   document.querySelectorAll('.map-read-btn').forEach(btn => {
@@ -374,6 +412,21 @@ function setReaderMode(mode) {
     btn.classList.toggle('active', isActive);
     btn.textContent = isActive ? 'Reading explanation' : 'Read explanation';
   });
+}
+
+function openNotesSection(sectionId) {
+  activeSectionId = sectionId;
+  search.value = '';
+  setReaderMode('notes');
+  document.querySelectorAll('.notes-section').forEach(sec => {
+    sec.classList.toggle('active', sec.dataset.sectionId === sectionId);
+  });
+  const targetSec = document.getElementById(`notes-sec-${sectionId}`);
+  if (targetSec) {
+    targetSec.scrollIntoView({ block: 'nearest' });
+    const heading = targetSec.querySelector('h3');
+    if (heading) heading.focus({ preventScroll: true });
+  }
 }
 
 function openExplanationForConcept(index) {
@@ -392,30 +445,45 @@ function openExplanationForConcept(index) {
 }
 
 function viewSource(target, exactStart, origin) {
+  const fromMode = origin.fromMode || readerMode || 'notes';
   returnTarget = {
+    mode: fromMode,
     conceptIndex: origin.conceptIndex,
+    sectionId: origin.sectionId,
     scrollTop: $('#reader').scrollTop,
     focusId: origin.focusId,
     title: origin.title,
   };
   setReaderMode('transcript');
   $('#return-label').textContent = `Checking source for: ${origin.title}`;
+  $('#back-to-notes').textContent = fromMode === 'explanation' ? 'Back to explanation' : 'Back to notes';
   $('#return-bar').hidden = false;
   jump(target, exactStart);
   const passageEl = document.getElementById(`passage-${target.id}`);
   if (passageEl) passageEl.focus({ preventScroll: true });
 }
 
-function returnToExplanation() {
-  if (!returnTarget) return setReaderMode('explanation');
+function returnToSourceOrigin() {
+  if (!returnTarget) return setReaderMode('notes');
   const saved = returnTarget;
   returnTarget = null;
-  activeConceptIndex = saved.conceptIndex;
-  setReaderMode('explanation');
-  $('#reader').scrollTop = saved.scrollTop;
-  document.querySelectorAll('.exp-section').forEach(sec => {
-    sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === saved.conceptIndex);
-  });
+  if (saved.mode === 'explanation') {
+    activeConceptIndex = saved.conceptIndex;
+    setReaderMode('explanation');
+    $('#reader').scrollTop = saved.scrollTop;
+    document.querySelectorAll('.exp-section').forEach(sec => {
+      sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === saved.conceptIndex);
+    });
+  } else {
+    activeSectionId = saved.sectionId;
+    setReaderMode('notes');
+    $('#reader').scrollTop = saved.scrollTop;
+    if (saved.sectionId) {
+      document.querySelectorAll('.notes-section').forEach(sec => {
+        sec.classList.toggle('active', sec.dataset.sectionId === saved.sectionId);
+      });
+    }
+  }
   const btn = saved.focusId ? document.getElementById(saved.focusId) : null;
   if (btn) btn.focus({ preventScroll: true });
 }
@@ -572,7 +640,205 @@ function attrLabel(attr) {
     excerpt: 'Source excerpt',
     gap: 'Missing explanation',
     unclear: 'Notation unclear',
+    conflict: 'Audio vs transcript mismatch',
   }[attr] || 'AI paraphrase of lecture';
+}
+
+function renderStudyNotes() {
+  const container = $('#study-notes');
+  if (!currentNotes || !currentNotes.document) {
+    const empty = element('div', null, 'notes-empty');
+    empty.append(element('h3', 'No study notes yet for this lecture'));
+    empty.append(element('p', 'Create structured study notes from the local recording and aligned transcript, or open Transcript to read the original passages. Analysis never starts automatically on import.'));
+    const btnRow = element('div', null, 'notes-banner-actions');
+    const createBtn = element('button', 'Create study notes', 'primary');
+    createBtn.type = 'button';
+    createBtn.id = 'create-notes-btn';
+    createBtn.onclick = openNotesConsentDialog;
+    const openTx = element('button', 'Open transcript');
+    openTx.type = 'button';
+    openTx.onclick = () => setReaderMode('transcript');
+    btnRow.append(createBtn, openTx);
+    empty.append(btnRow);
+    container.replaceChildren(empty);
+    return;
+  }
+
+  const doc = currentNotes.document;
+  const cov = currentNotes.coverage || doc.coverage || {};
+  const isPartial = Boolean(cov.missing_ranges && cov.missing_ranges.length > 0);
+  const exclCount = (cov.excluded_ranges || []).length;
+  const parts = [
+    element('span', `${doc.label || 'Audio + transcript'} · v${currentNotes.version} · ${currentNotes.provider}`),
+  ];
+  if (isPartial) {
+    parts.push(element('span', `Partial coverage (${Math.round(cov.covered_seconds || 0)}s / ${Math.round(cov.allowed_seconds || 0)}s)`, 'warn-text'));
+  } else if (exclCount) {
+    parts.push(element('span', `${exclCount} excluded audio range${exclCount === 1 ? '' : 's'}`));
+  }
+  const banner = element('div', null, 'notes-banner' + (isPartial ? ' partial' : ''));
+  const left = element('div', null, 'notes-banner-actions');
+  left.append(...parts);
+  const right = element('div', null, 'notes-banner-actions');
+  const regen = element('button', 'Update notes');
+  regen.type = 'button';
+  regen.onclick = openNotesConsentDialog;
+  const openTx = element('button', 'Open transcript');
+  openTx.type = 'button';
+  openTx.onclick = () => setReaderMode('transcript');
+  right.append(regen, openTx);
+  banner.append(left, right);
+
+  const items = [banner];
+
+  const relations = Array.isArray(doc.concept_relations) ? doc.concept_relations : [];
+  if (relations.length) {
+    const relCard = element('section', null, 'notes-relations');
+    relCard.append(element('h3', 'Concept progression (class order)'));
+    relations.forEach(rel => {
+      const row = element('div', null, 'notes-rel-row');
+      row.append(
+        element('span', rel.from),
+        element('span', rel.relation.replace('_', ' '), 'notes-rel-badge' + (rel.relation === 'sequence' ? ' sequence' : '')),
+        element('span', rel.to)
+      );
+      if (rel.note) row.append(element('small', `· ${rel.note}`));
+      relCard.append(row);
+    });
+    items.push(relCard);
+  }
+
+  const sections = Array.isArray(doc.sections) ? doc.sections : [];
+  sections.forEach(sec => {
+    const secEl = element('section', null, 'notes-section' + (activeSectionId === sec.id ? ' active' : ''));
+    secEl.id = `notes-sec-${sec.id}`;
+    secEl.dataset.sectionId = sec.id;
+    const head = element('div', null, 'notes-section-head');
+    const h3 = element('h3', sec.title);
+    h3.tabIndex = -1;
+    head.append(h3);
+    if (sec.depends_on && sec.depends_on.length) {
+      head.append(element('span', `Follows: ${sec.depends_on.join(', ')}`, 'notes-section-link'));
+    }
+    secEl.append(head);
+    if (sec.summary) secEl.append(element('p', sec.summary));
+
+    (sec.items || []).forEach((it, idx) => {
+      const isWithheld = Boolean(it.withheld);
+      const cls = 'notes-item ' + (isWithheld ? 'withheld' : (it.kind || 'explanation'));
+      const box = element('div', null, cls);
+      const top = element('div', null, 'exp-step-top');
+      top.append(element('span', it.kind || 'note', 'tag' + ((it.kind === 'gap' || it.kind === 'unclear' || it.kind === 'conflict' || it.kind === 'caveat' || isWithheld) ? ' caveat' : '')));
+      top.append(element('span', isWithheld ? 'Source unverified · withheld' : attrLabel(it.attribution), 'exp-attr ' + (isWithheld ? 'gap' : (it.attribution || 'paraphrase'))));
+      box.append(top);
+      if (isWithheld) {
+        box.append(element('p', 'This note item was withheld because its source link could not be verified against this lecture.'));
+      } else {
+        if (it.text) box.append(element('p', it.text));
+        if (it.conflict && (it.conflict.transcript_reading || it.conflict.audio_reading)) {
+          const grid = element('div', null, 'notes-conflict-grid');
+          const txBox = element('div', null, 'notes-conflict-box');
+          txBox.append(element('strong', 'Transcript: '), document.createTextNode(it.conflict.transcript_reading || '—'));
+          const auBox = element('div', null, 'notes-conflict-box');
+          auBox.append(element('strong', 'Audio candidate: '), document.createTextNode(it.conflict.audio_reading || '—'));
+          grid.append(txBox, auBox);
+          box.append(grid);
+        }
+        if (it.math && it.math.expr) box.append(renderMathBlock(it.math));
+      }
+      (it.sources || []).forEach((src, sIdx) => {
+        if (src.verified && src.quote && !isWithheld && it.attribution !== 'verbatim' && it.attribution !== 'excerpt') {
+          box.append(element('blockquote', `“${src.quote}”`, 'exp-quote'));
+        }
+        const row = element('div', null, 'exp-sources');
+        const btnId = `notes-src-${sec.id}-${idx}-${sIdx}`;
+        row.append(makeSourceButton(src, {
+          id: btnId,
+          labelPrefix: it.kind === 'conflict' ? 'Replay & check source' : 'View source',
+          origin: { fromMode: 'notes', sectionId: sec.id, focusId: btnId, title: sec.title },
+        }));
+        box.append(row);
+      });
+      (it.issues || []).forEach(issue => box.append(element('small', issue, 'warn-text')));
+      secEl.append(box);
+    });
+    items.push(secEl);
+  });
+
+  const formulas = Array.isArray(doc.formula_sheet) ? doc.formula_sheet : [];
+  const checklist = Array.isArray(doc.learning_checklist) ? doc.learning_checklist : [];
+  if (formulas.length || checklist.length) {
+    const revGrid = element('div', null, 'notes-revision');
+    if (formulas.length) {
+      const fCard = element('section', null, 'notes-rev-card');
+      fCard.id = 'notes-formula-sheet';
+      fCard.append(element('h3', 'Formula sheet'));
+      formulas.forEach(f => {
+        const row = element('div', null, 'notes-formula-item');
+        row.append(element('strong', f.label));
+        if (f.math && f.math.expr) row.append(renderMathBlock(f.math));
+        if (f.conditions) row.append(element('small', `Conditions: ${f.conditions}`));
+        const linkRow = element('div', null, 'exp-sources');
+        if (f.section_id) {
+          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
+          jumpSec.type = 'button';
+          jumpSec.onclick = () => openNotesSection(f.section_id);
+          linkRow.append(jumpSec);
+        }
+        (f.sources || []).slice(0, 1).forEach(src => {
+          const btnId = `notes-fsrc-${f.id}`;
+          linkRow.append(makeSourceButton(src, {
+            id: btnId,
+            labelPrefix: 'Source',
+            origin: { fromMode: 'notes', sectionId: f.section_id, focusId: btnId, title: f.label },
+          }));
+        });
+        row.append(linkRow);
+        fCard.append(row);
+      });
+      revGrid.append(fCard);
+    }
+    if (checklist.length) {
+      const cCard = element('section', null, 'notes-rev-card');
+      cCard.id = 'notes-checklist';
+      cCard.append(element('h3', 'Learning checklist'));
+      const tickState = currentNotes.checklist_state || {};
+      checklist.forEach(ch => {
+        const row = element('label', null, 'notes-check-item');
+        const box = element('input');
+        box.type = 'checkbox';
+        box.checked = Boolean(tickState[ch.id]);
+        box.onchange = () => send({ action: 'toggle_checklist', lecture: chapter.id, item_id: ch.id, checked: box.checked });
+        const body = element('div', null, 'notes-check-body');
+        body.append(element('span', ch.text));
+        const linkRow = element('div', null, 'exp-sources');
+        if (ch.section_id) {
+          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
+          jumpSec.type = 'button';
+          jumpSec.onclick = e => {
+            e.preventDefault();
+            openNotesSection(ch.section_id);
+          };
+          linkRow.append(jumpSec);
+        }
+        (ch.sources || []).slice(0, 1).forEach(src => {
+          const btnId = `notes-csrc-${ch.id}`;
+          linkRow.append(makeSourceButton(src, {
+            id: btnId,
+            labelPrefix: 'Source',
+            origin: { fromMode: 'notes', sectionId: ch.section_id, focusId: btnId, title: 'Learning checklist' },
+          }));
+        });
+        body.append(linkRow);
+        row.append(box, body);
+        cCard.append(row);
+      });
+      revGrid.append(cCard);
+    }
+    items.push(revGrid);
+  }
+
+  container.replaceChildren(...items);
 }
 
 function renderExplanation() {
@@ -634,7 +900,7 @@ function renderExplanation() {
           srcRow.append(makeSourceButton(src, {
             id: `exp-src-${cIdx}-${sIdx}-${srcIdx}`,
             labelPrefix: 'View source',
-            origin: { conceptIndex: cIdx, focusId: `exp-src-${cIdx}-${sIdx}-${srcIdx}`, title: node.title },
+            origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-src-${cIdx}-${sIdx}-${srcIdx}`, title: node.title },
           }));
           stepEl.append(srcRow);
         });
@@ -653,7 +919,7 @@ function renderExplanation() {
         srcRow.append(makeSourceButton(span, {
           id: `exp-span-${cIdx}-${sIdx}`,
           labelPrefix: 'View source',
-          origin: { conceptIndex: cIdx, focusId: `exp-span-${cIdx}-${sIdx}`, title: node.title },
+          origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-span-${cIdx}-${sIdx}`, title: node.title },
         }));
       });
       if (srcRow.childNodes.length) sec.append(srcRow);
@@ -665,7 +931,7 @@ function renderExplanation() {
         id: `exp-qual-${cIdx}-${qIdx}`,
         labelPrefix: `Later qualification: ${q.quote.slice(0, 40)}${q.quote.length > 40 ? '…' : ''}`,
         isQual: true,
-        origin: { conceptIndex: cIdx, focusId: `exp-qual-${cIdx}-${qIdx}`, title: node.title },
+        origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-qual-${cIdx}-${qIdx}`, title: node.title },
       }));
       sec.append(qualWrap);
     });
@@ -725,6 +991,16 @@ function renderConceptMap() {
     top.append(element('span', node.verified ? node.kind : 'unverified', 'tag' + (!node.verified || node.kind === 'caveat' || node.kind === 'gap' ? ' caveat' : '')));
     card.append(top);
     if (node.summary) card.append(element('p', node.summary));
+    if (currentNotes && currentNotes.document && Array.isArray(currentNotes.document.sections)) {
+      const matchSec = currentNotes.document.sections[idx]
+        || currentNotes.document.sections.find(s => s.title.toLowerCase() === String(node.title || '').toLowerCase());
+      if (matchSec) {
+        const notesBtn = element('button', 'Open in notes', 'map-read-btn');
+        notesBtn.type = 'button';
+        notesBtn.onclick = () => openNotesSection(matchSec.id);
+        card.append(notesBtn);
+      }
+    }
     const isReading = readerMode === 'explanation' && activeConceptIndex === idx;
     const readBtn = element('button', isReading ? 'Reading explanation' : 'Read explanation', 'map-read-btn' + (isReading ? ' active' : ''));
     readBtn.type = 'button';
@@ -891,13 +1167,200 @@ for (const button of document.querySelectorAll('[aria-controls]')) {
 
 $('#tab-timeline').onclick = () => setContextTab('timeline');
 $('#tab-map').onclick = () => setContextTab('map');
+$('#view-notes').onclick = () => setReaderMode('notes');
 $('#view-explanation').onclick = () => setReaderMode('explanation');
 $('#view-transcript').onclick = () => {
   returnTarget = null;
   $('#return-bar').hidden = true;
   setReaderMode('transcript');
 };
-$('#back-to-explanation').onclick = returnToExplanation;
+$('#back-to-notes').onclick = returnToSourceOrigin;
+
+function parseManualAudioExclusions(raw) {
+  const text = (raw || '').trim();
+  if (!text) return [];
+  const out = [];
+  for (const part of text.split(/[,;\n]/)) {
+    const token = part.trim();
+    if (!token) continue;
+    const match = token.match(/^(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)$/);
+    if (match) {
+      out.push({ start: Number(match[1]), end: Number(match[2]), reason: `Manual exclusion (${token}s)` });
+    } else {
+      out.push({ start: null, end: null, reason: `Malformed manual exclusion: ${token}` });
+    }
+  }
+  return out;
+}
+
+function selectedNotesMode() {
+  const picked = document.querySelector('input[name="notes-mode"]:checked');
+  return picked ? picked.value : 'notes';
+}
+
+function notesRedactionOptions() {
+  return {
+    redact_qa: $('#nred-qa').checked,
+    redact_emails: $('#nred-emails').checked,
+    redact_phones: $('#nred-phones').checked,
+    redact_urls: $('#nred-urls').checked,
+    redact_ids: $('#nred-ids').checked,
+    custom_terms: $('#nred-custom').value,
+  };
+}
+
+function stopClipPreview() {
+  if (clipStopTimer) {
+    clearTimeout(clipStopTimer);
+    clipStopTimer = null;
+  }
+}
+
+function playClipPreview(start, end) {
+  stopClipPreview();
+  if (!chapter?.seconds) return;
+  audio.currentTime = start;
+  meter(start);
+  audio.play().catch(() => {});
+  const ms = Math.max(200, Math.round((end - start) * 1000));
+  clipStopTimer = setTimeout(() => {
+    audio.pause();
+    clipStopTimer = null;
+  }, ms);
+}
+
+function updateNotesApproveButton() {
+  const mode = selectedNotesMode();
+  const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && activeNotesRequest == null);
+  const ambigBlocked = mode === 'notes' && notesPreview && (notesPreview.ambiguous_cuts || []).length > 0;
+  const gemmaBlocked = mode === 'notes' && notesPreview && notesPreview.audio_clips && notesPreview.audio_clips.length === 0;
+  const voiceOk = mode !== 'notes' || $('#confirm-voice').checked;
+  const shareNeeded = mode === 'notes_text_only' && needsSharingConfirm(notesBinding?.acct);
+  const shareOk = !shareNeeded || $('#confirm-notes-sharing').checked;
+  $('#approve-notes').disabled = !ready || !voiceOk || !shareOk || Boolean(ambigBlocked) || Boolean(gemmaBlocked);
+}
+
+function requestNotesPreview() {
+  if (!chapter) return;
+  const mode = selectedNotesMode();
+  const acct = selectedAccount();
+  notesPreview = null;
+  $('#confirm-voice').checked = false;
+  $('#confirm-notes-sharing').checked = false;
+  $('#notes-preview-stats').textContent = '';
+  $('#notes-preview-digest').textContent = '';
+  $('#notes-consent-preview').textContent = 'Loading preview…';
+  $('#notes-audio-review').hidden = mode !== 'notes';
+  $('#voice-permission-gate').hidden = mode !== 'notes';
+  const showShare = mode === 'notes_text_only' && needsSharingConfirm(acct);
+  $('#notes-sharing-gate').hidden = !showShare;
+
+  let provider = acct?.provider || '';
+  let accountId = acct?.id || '';
+  let model = acct?.model || '';
+  let endpoint = acct?.endpoint || '';
+  if (mode === 'notes_offline') {
+    provider = 'offline';
+    accountId = 'offline';
+    model = 'deterministic-rules';
+    endpoint = '';
+  } else if (mode === 'notes' && (!acct || acct.provider !== 'local_gemma')) {
+    provider = 'local_gemma';
+    accountId = 'local_gemma';
+    model = 'Gemma 4 E4B (local offline)';
+    endpoint = '';
+  }
+
+  const reqId = ++notesPreviewRequest;
+  notesBinding = {
+    lecture: chapter.id,
+    mode,
+    account_id: accountId,
+    provider,
+    endpoint,
+    model,
+    acct,
+  };
+  $('#notes-dest').textContent = mode === 'notes'
+    ? 'Destination: App-managed offline Gemma 4 E4B (llama-server bound to 127.0.0.1, --offline, --log-disable)'
+    : mode === 'notes_offline'
+      ? 'Destination: Built-in offline grouping (source excerpts only, not AI study notes)'
+      : `Destination: ${acct ? `${acct.label} · Transcript only` : 'No account selected for Transcript only'}`;
+
+  const replaceWarn = $('#notes-replace-warning');
+  if (currentNotes) {
+    replaceWarn.textContent = 'This lecture already has saved study notes. Replacement happens only after validation succeeds; previous notes are kept on failure or cancel.';
+    replaceWarn.hidden = false;
+  } else {
+    replaceWarn.hidden = true;
+  }
+  dialogFeedback('#notes-feedback', '');
+  updateNotesApproveButton();
+  send({
+    action: 'preview_notes_consent',
+    lecture: chapter.id,
+    mode,
+    options: notesRedactionOptions(),
+    manual_exclusions: parseManualAudioExclusions($('#nred-manual-audio').value),
+    request_id: reqId,
+    account_id: accountId,
+    provider,
+    endpoint,
+    model,
+  });
+}
+
+function openNotesConsentDialog() {
+  if (!chapter) return;
+  $('#confirm-voice').checked = false;
+  $('#confirm-notes-sharing').checked = false;
+  $('#notes-progress-bar').hidden = true;
+  requestNotesPreview();
+  notesConsentDialog.showModal();
+}
+
+for (const sel of ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#nred-ids']) {
+  $(sel).onchange = requestNotesPreview;
+}
+$('#nred-custom').oninput = requestNotesPreview;
+$('#nred-manual-audio').oninput = requestNotesPreview;
+document.querySelectorAll('input[name="notes-mode"]').forEach(r => { r.onchange = requestNotesPreview; });
+$('#confirm-voice').onchange = updateNotesApproveButton;
+$('#confirm-notes-sharing').onchange = updateNotesApproveButton;
+$('#cancel-notes-consent').onclick = () => {
+  stopClipPreview();
+  notesPreviewRequest++;
+  notesPreview = null;
+  notesBinding = null;
+  notesConsentDialog.close();
+};
+$('#cancel-notes-run').onclick = () => send({ action: 'cancel_notes' });
+$('#approve-notes').onclick = () => {
+  if (!notesBinding || !notesPreview || activeNotesRequest != null || notesBinding.lecture !== chapter?.id) return;
+  const reqId = ++mapRequest;
+  activeNotesRequest = { id: reqId, lecture: notesBinding.lecture, nav: navEpoch };
+  const bound = notesBinding;
+  const preview = notesPreview;
+  stopClipPreview();
+  $('#notes-progress-bar').hidden = false;
+  $('#notes-progress-text').textContent = 'Starting study notes generation…';
+  updateNotesApproveButton();
+  send({
+    action: 'run_study_notes',
+    lecture: bound.lecture,
+    mode: bound.mode,
+    account_id: bound.account_id,
+    expected_provider: bound.provider,
+    expected_endpoint: bound.endpoint,
+    expected_model: bound.model,
+    options: notesRedactionOptions(),
+    manual_exclusions: parseManualAudioExclusions($('#nred-manual-audio').value),
+    approved_sha256: preview.sha256,
+    voice_permission_confirmed: $('#confirm-voice').checked,
+    sharing_confirmed: $('#confirm-notes-sharing').checked,
+    request_id: reqId,
+  });
+};
 
 function redactionOptions() {
   return {
@@ -1121,6 +1584,83 @@ window.receive = message => {
     importBusy = false;
     $('#choose').disabled = false;
     notice(message.value, true);
+  } else if (message.event === 'gemma_status') {
+    gemmaStatus = message.value || gemmaStatus;
+    if (accountsDialog.open) renderProviderGrid();
+  } else if (message.event === 'notes_consent_preview') {
+    if (message.value.request_id !== notesPreviewRequest || message.value.lecture_id !== chapter?.id) return;
+    notesPreview = message.value;
+    if (message.value.gemma_status) gemmaStatus = message.value.gemma_status;
+    const gs = $('#notes-gemma-status');
+    if (selectedNotesMode() === 'notes') {
+      gs.textContent = gemmaStatus.ready
+        ? `Local Gemma 4 E4B ready (${Math.round((gemmaStatus.total_bytes || 0) / (1024 * 1024))} MiB on disk).`
+        : `Local Gemma 4 E4B not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}. Configure local paths in AI Accounts, or choose Transcript only / Offline excerpts.`;
+      gs.hidden = false;
+    } else {
+      gs.hidden = true;
+    }
+    const totalRedacted = Object.values(notesPreview.redacted_counts || {}).reduce((a, b) => a + b, 0);
+    $('#notes-preview-stats').textContent = `${notesPreview.passage_count} passages · ${notesPreview.char_count} chars · ${totalRedacted} redacted`;
+    $('#notes-preview-digest').textContent = `sha256: ${notesPreview.sha256.slice(0, 16)}…`;
+    $('#notes-consent-preview').textContent = notesPreview.outgoing_text;
+    const clips = notesPreview.audio_clips || [];
+    const excls = notesPreview.excluded_ranges || [];
+    const ambig = notesPreview.ambiguous_cuts || [];
+    $('#notes-clip-stats').textContent = `${clips.length} clip${clips.length === 1 ? '' : 's'} · ${Math.round(notesPreview.audio_seconds || 0)}s audio · ${((notesPreview.audio_bytes || 0) / (1024 * 1024)).toFixed(2)} MiB`;
+    $('#notes-cost-retention').textContent = `${notesPreview.estimated_cost || '$0 offline'} · ${notesPreview.retention_note || 'Local only'}`;
+    const exclBox = $('#notes-excluded-list');
+    const exclNodes = [];
+    ambig.forEach(a => exclNodes.push(element('small', `Blocked cut: ${a.reason}`, 'warn-text')));
+    excls.forEach(r => exclNodes.push(element('small', `Excluded audio ${time(r.start)}–${time(r.end)}: ${r.reason}`, 'muted-small')));
+    exclBox.replaceChildren(...exclNodes);
+    const clipList = $('#notes-clip-list');
+    clipList.replaceChildren(...clips.map(c => {
+      const row = element('div', null, 'notes-clip-row');
+      row.append(element('span', `${c.clip_id}: ${time(c.start)}–${time(c.end)} (${c.duration.toFixed(1)}s · ${(c.size_bytes / 1024).toFixed(0)} KiB)`));
+      if (chapter?.seconds) {
+        const playBtn = element('button', 'Play clip');
+        playBtn.type = 'button';
+        playBtn.onclick = () => playClipPreview(c.start, c.end);
+        row.append(playBtn);
+      }
+      return row;
+    }));
+    updateNotesApproveButton();
+  } else if (message.event === 'notes_consent_error') {
+    if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
+    else notice(message.value, true);
+  } else if (message.event === 'notes_progress') {
+    if (notesConsentDialog.open && message.value) {
+      $('#notes-progress-bar').hidden = false;
+      $('#notes-progress-text').textContent = message.value.message || 'Working…';
+    }
+  } else if (message.event === 'notes_saved') {
+    activeNotesRequest = null;
+    $('#notes-progress-bar').hidden = true;
+    if (notesConsentDialog.open) notesConsentDialog.close();
+    if (message.lecture === chapter?.id && message.value) {
+      currentNotes = message.value.notes;
+      if (message.value.concept_map) currentMap = message.value.concept_map;
+      renderStudyNotes();
+      renderConceptMap();
+      renderExplanation();
+      setReaderMode('notes');
+      notice('Study notes saved locally.');
+    } else {
+      notice('Study notes saved for another lecture.');
+    }
+    updateNotesApproveButton();
+  } else if (message.event === 'notes_error') {
+    activeNotesRequest = null;
+    $('#notes-progress-bar').hidden = true;
+    if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
+    else notice(message.value, true);
+    updateNotesApproveButton();
+  } else if (message.event === 'checklist_updated') {
+    if (message.lecture === chapter?.id && message.value) {
+      currentNotes = message.value;
+    }
   } else if (message.event === 'accounts') {
     accountState = message.value;
     renderAccounts();

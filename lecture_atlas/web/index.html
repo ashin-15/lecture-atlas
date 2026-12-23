@@ -35,9 +35,10 @@
         <div class="heading">
           <div class="heading-top">
             <div id="kicker"></div>
-            <div class="segmented reader-tabs" role="tablist" aria-label="Reader view">
+            <div class="segmented reader-tabs reader-tabs-3" role="tablist" aria-label="Reader view">
+              <button id="view-notes" role="tab" aria-selected="true">Notes</button>
               <button id="view-explanation" role="tab" aria-selected="false">Explanation</button>
-              <button id="view-transcript" role="tab" aria-selected="true">Transcript</button>
+              <button id="view-transcript" role="tab" aria-selected="false">Transcript</button>
             </div>
           </div>
           <h1></h1>
@@ -45,10 +46,11 @@
         </div>
         <div id="return-bar" class="return-bar" hidden>
           <span id="return-label"></span>
-          <button type="button" id="back-to-explanation">Back to explanation</button>
+          <button type="button" id="back-to-notes">Back to notes</button>
         </div>
+        <div id="study-notes"></div>
         <div id="explanation" hidden></div>
-        <div id="passages"></div>
+        <div id="passages" hidden></div>
       </div>
       <footer>
         <audio preload="metadata"></audio>
@@ -169,6 +171,63 @@
     <div class="actions">
       <button type="button" id="close-pack">Close</button>
       <button type="button" id="submit-pack" class="primary">Validate &amp; save map</button>
+    </div>
+  </dialog>
+
+  <dialog id="notes-consent-dialog" class="wide">
+    <h1>Create study notes</h1>
+    <p id="notes-dest"></p>
+    <p id="notes-feedback" class="dialog-feedback" hidden></p>
+    <div class="notes-mode-row">
+      <label class="check"><input type="radio" name="notes-mode" value="notes" checked> Audio + transcript (local Gemma 4 E4B)</label>
+      <label class="check"><input type="radio" name="notes-mode" value="notes_text_only"> Transcript only (no audio sent)</label>
+      <label class="check"><input type="radio" name="notes-mode" value="notes_offline"> Offline excerpts (not AI notes)</label>
+    </div>
+    <div id="notes-gemma-status" class="exp-summary"></div>
+    <div class="redaction-controls">
+      <label class="check"><input type="checkbox" id="nred-qa" checked> Redact Q&amp;A / student lines</label>
+      <label class="check"><input type="checkbox" id="nred-emails" checked> Redact emails</label>
+      <label class="check"><input type="checkbox" id="nred-phones" checked> Redact phones</label>
+      <label class="check"><input type="checkbox" id="nred-urls" checked> Redact URLs</label>
+      <label class="check"><input type="checkbox" id="nred-ids" checked> Redact IDs</label>
+    </div>
+    <label>Redact custom names or terms (comma-separated; excludes matching audio intervals)
+      <input type="text" id="nred-custom" placeholder="e.g. Dr. Patel, Asha">
+    </label>
+    <label>Additional audio exclusions in seconds (optional, e.g. 12-18, 45.5-50)
+      <input type="text" id="nred-manual-audio" placeholder="start-end">
+    </label>
+    <div id="notes-audio-review" class="notes-audio-review" hidden>
+      <div class="preview-meta">
+        <span id="notes-clip-stats"></span>
+        <span id="notes-cost-retention" class="muted-small"></span>
+      </div>
+      <div id="notes-excluded-list" class="stack"></div>
+      <div id="notes-clip-list" class="notes-clip-list"></div>
+      <p class="policy-note">Text redaction cannot remove voices. Corresponding audio intervals are excluded automatically across overlaps. Background voices may still appear in allowed intervals.</p>
+    </div>
+    <div class="preview-meta">
+      <span id="notes-preview-stats"></span>
+      <span id="notes-preview-digest" class="mono"></span>
+    </div>
+    <pre id="notes-consent-preview" tabindex="0" aria-label="Exact outgoing study notes prompt preview"></pre>
+    <p id="notes-replace-warning" class="dialog-feedback error" hidden></p>
+    <label id="voice-permission-gate" class="check sharing-confirm">
+      <input type="checkbox" id="confirm-voice">
+      I allow local Gemma 4 E4B to process these audio clips and their matching transcript on this device.
+    </label>
+    <label id="notes-sharing-gate" class="check sharing-confirm" hidden>
+      <input type="checkbox" id="confirm-notes-sharing">
+      I have permission to share this text and it excludes prohibited children's information.
+    </label>
+    <div id="notes-progress-bar" class="exp-summary" hidden>
+      <span id="notes-progress-text">Preparing…</span>
+      <button type="button" id="cancel-notes-run">Cancel</button>
+    </div>
+    <p class="policy-note">Approval binds to exact clip bytes, excluded ranges, transcript text, mode, and destination. Any change invalidates approval. Stopping never switches providers or downgrades to text-only.</p>
+    <div class="actions">
+      <button type="button" id="cancel-notes-consent">Cancel</button>
+      <button type="button" id="approve-notes" class="primary">Approve &amp; create notes</button>
     </div>
   </dialog>
 </body>

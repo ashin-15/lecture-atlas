@@ -219,7 +219,7 @@ class MapperTests(unittest.TestCase):
             self.assertNotIn("gemini-inherited-secret", serialized)
             self.assertEqual(
                 {p["id"] for p in PROVIDER_CATALOG},
-                {"chatgpt_plan", "local_model", "prompt_pack", "offline"},
+                {"local_gemma", "chatgpt_plan", "local_model", "prompt_pack", "offline"},
             )
             self.assertEqual(DEFAULT_CHATGPT_USAGE_URL, "https://chatgpt.com/settings/usage")
             self.assertIn("enabled credits", provider_info("chatgpt_plan")["billing_note"])

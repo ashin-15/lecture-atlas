@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS concept_maps (
     verified_count INTEGER NOT NULL,
     flagged_count INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS study_notes (
+    lecture INTEGER PRIMARY KEY REFERENCES lectures,
+    version INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    consent_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    document_json TEXT NOT NULL,
+    coverage_json TEXT NOT NULL,
+    checklist_state_json TEXT NOT NULL
+);
 """
 
 
@@ -198,6 +210,134 @@ class Library:
             "flagged_count": row["flagged_count"],
             "has_explanations": any(isinstance(n, dict) and bool(n.get("steps")) for n in nodes),
         }
+
+    def save_study_notes(
+        self,
+        lecture: int,
+        *,
+        mode: str,
+        provider: str,
+        model: str,
+        consent_sha256: str,
+        document: dict,
+        coverage: dict | None = None,
+        map_data: dict | None = None,
+    ) -> dict:
+        from datetime import datetime, timezone
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        doc_json = json.dumps(document, allow_nan=False)
+        cov_json = json.dumps(coverage or {}, allow_nan=False)
+        with self.connect() as db:
+            prev = db.execute(
+                "SELECT version FROM study_notes WHERE lecture=?",
+                (lecture,),
+            ).fetchone()
+            next_version = (int(prev["version"]) + 1) if prev else 1
+            # Save matching study notes version and concept map atomically in one transaction.
+            db.execute(
+                """
+                INSERT INTO study_notes(
+                    lecture, version, mode, provider, model, consent_sha256,
+                    created_at, document_json, coverage_json, checklist_state_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(lecture) DO UPDATE SET
+                    version=excluded.version,
+                    mode=excluded.mode,
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    consent_sha256=excluded.consent_sha256,
+                    created_at=excluded.created_at,
+                    document_json=excluded.document_json,
+                    coverage_json=excluded.coverage_json,
+                    checklist_state_json='{}'
+                """,
+                (
+                    lecture,
+                    next_version,
+                    mode,
+                    provider,
+                    model,
+                    consent_sha256,
+                    created_at,
+                    doc_json,
+                    cov_json,
+                    "{}",
+                ),
+            )
+            if map_data is not None:
+                nodes_json = json.dumps(map_data["nodes"], allow_nan=False)
+                db.execute(
+                    """
+                    INSERT INTO concept_maps(
+                        lecture, provider, model, consent_sha256, created_at,
+                        nodes_json, verified_count, flagged_count
+                    ) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(lecture) DO UPDATE SET
+                        provider=excluded.provider,
+                        model=excluded.model,
+                        consent_sha256=excluded.consent_sha256,
+                        created_at=excluded.created_at,
+                        nodes_json=excluded.nodes_json,
+                        verified_count=excluded.verified_count,
+                        flagged_count=excluded.flagged_count
+                    """,
+                    (
+                        lecture,
+                        provider,
+                        model,
+                        consent_sha256,
+                        created_at,
+                        nodes_json,
+                        int(map_data["verified_count"]),
+                        int(map_data["flagged_count"]),
+                    ),
+                )
+        return self.study_notes(lecture)
+
+    def study_notes(self, lecture: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT lecture, version, mode, provider, model, consent_sha256,
+                          created_at, document_json, coverage_json, checklist_state_json
+                   FROM study_notes WHERE lecture=?""",
+                (lecture,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "lecture": row["lecture"],
+            "version": int(row["version"]),
+            "mode": row["mode"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "consent_sha256": row["consent_sha256"],
+            "created_at": row["created_at"],
+            "document": json.loads(row["document_json"]),
+            "coverage": json.loads(row["coverage_json"]),
+            "checklist_state": json.loads(row["checklist_state_json"]),
+        }
+
+    def set_checklist_tick(self, lecture: int, item_id: str, checked: bool) -> dict | None:
+        if not item_id or not isinstance(item_id, str):
+            raise ValueError("Invalid checklist item identifier.")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT checklist_state_json FROM study_notes WHERE lecture=?",
+                (lecture,),
+            ).fetchone()
+            if not row:
+                raise ValueError("No study notes saved for this lecture.")
+            state = json.loads(row["checklist_state_json"])
+            if checked:
+                state[item_id] = True
+            else:
+                state.pop(item_id, None)
+            db.execute(
+                "UPDATE study_notes SET checklist_state_json=? WHERE lecture=?",
+                (json.dumps(state, allow_nan=False), lecture),
+            )
+        return self.study_notes(lecture)
 
     def catalog(self):
         with self.connect() as db:

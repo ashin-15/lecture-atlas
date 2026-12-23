@@ -35,6 +35,16 @@ CALLBACK_PATH = "/callback"
 
 PROVIDER_CATALOG = (
     {
+        "id": "local_gemma",
+        "name": "Local Gemma 4 E4B (audio + text)",
+        "auth_kind": "App-managed offline llama.cpp (no key)",
+        "cost": "$0 · 100% offline",
+        "billing_note": "Runs locally in <= 30s paired audio + transcript passes via llama-server (--offline --log-disable).",
+        "privacy_note": "Classroom voices stay on this device. No automatic model downloads or request logging.",
+        "requires_credentials": False,
+        "supports_audio": True,
+    },
+    {
         "id": "chatgpt_plan",
         "name": "ChatGPT plan",
         "auth_kind": "Sign in with ChatGPT (PKCE)",
