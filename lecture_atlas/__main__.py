@@ -312,10 +312,10 @@ class Desktop:
                 return
             self._handle_preview_notes_consent(message)
         elif action == "run_study_notes":
-            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
+            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy or self._gemma_verify_busy:
                 self.notify(
                     "notes_error",
-                    "Another study notes, mapping, rename or deletion operation is already running.",
+                    "Another study notes, mapping, rename, deletion, or offline verification operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -1246,9 +1246,11 @@ class Desktop:
     def _gemma_config_path(self) -> Path:
         return self.library.directory / "gemma_config.json"
 
-    def _read_gemma_config(self) -> dict:
-        path = self._gemma_config_path()
-        if not path.is_file():
+    def _gemma_candidate_path(self) -> Path:
+        return self.library.directory / "gemma_candidate.json"
+
+    def _read_pair_json(self, path: Path) -> dict:
+        if not path.is_file() or path.is_symlink():
             return {"model_path": "", "mmproj_path": ""}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -1261,8 +1263,15 @@ class Desktop:
             pass
         return {"model_path": "", "mmproj_path": ""}
 
+    def _read_gemma_config(self) -> dict:
+        return self._read_pair_json(self._gemma_config_path())
+
+    def _read_gemma_candidate(self) -> dict:
+        return self._read_pair_json(self._gemma_candidate_path())
+
     def _gemma_status_payload(self) -> dict:
         cfg = self._read_gemma_config()
+        cand = self._read_gemma_candidate()
         status = find_local_gemma_status(
             model_path=cfg["model_path"],
             mmproj_path=cfg["mmproj_path"],
@@ -1270,8 +1279,47 @@ class Desktop:
         )
         dl = self.gemma_downloader.status(llama_server_bin=status.get("server_binary", ""))
         managed_paths = self.gemma_downloader.managed_paths()
+        if dl["installed"] and managed_paths.get("model") and managed_paths.get("mmproj"):
+            m_status = find_local_gemma_status(
+                model_path=managed_paths["model"],
+                mmproj_path=managed_paths["mmproj"],
+                llama_server_bin=status.get("server_binary", ""),
+                data_dir=self.library.directory,
+            )
+            dl["verified"] = m_status["verified"]
+            dl["verification_state"] = m_status["verification_state"]
+            dl["verification_message"] = m_status["verification_message"]
+            dl["verification_device"] = m_status["verification_device"]
+            dl["model_label"] = m_status["model_label"]
+        else:
+            dl["verified"] = False
+            dl["verification_state"] = "untested"
+            dl["verification_message"] = ""
+            dl["verification_device"] = "auto"
+            dl["model_label"] = ""
+
+        manual_cand = None
+        if cand["model_path"] or cand["mmproj_path"]:
+            mc_status = find_local_gemma_status(
+                model_path=cand["model_path"],
+                mmproj_path=cand["mmproj_path"],
+                llama_server_bin=status.get("server_binary", ""),
+                data_dir=self.library.directory,
+            )
+            manual_cand = {
+                "model_path": cand["model_path"],
+                "mmproj_path": cand["mmproj_path"],
+                "files_present": mc_status["files_present"],
+                "missing": mc_status["missing"],
+                "verified": mc_status["verified"],
+                "verification_state": mc_status["verification_state"],
+                "verification_message": mc_status["verification_message"],
+                "verification_device": mc_status["verification_device"],
+                "model_label": mc_status["model_label"],
+            }
+
         active_source = ""
-        if cfg["model_path"] and cfg["model_path"] == managed_paths.get("model"):
+        if cfg["model_path"] and cfg["model_path"] == managed_paths.get("model") and cfg["mmproj_path"] == managed_paths.get("mmproj"):
             active_source = "managed"
         elif cfg["model_path"]:
             active_source = "manual"
@@ -1279,10 +1327,16 @@ class Desktop:
         status["configured_mmproj_path"] = cfg["mmproj_path"]
         status["active_source"] = active_source
         status["checking"] = self._gemma_verify_busy
+        status["checking_target"] = getattr(self, "_gemma_verify_target", "")
+        status["manual_candidate"] = manual_cand
         status["download"] = dl
         return status
 
-    def _save_gemma_config_and_select(self, mp: str, mm: str, *, require_verified: bool) -> dict:
+    def _save_gemma_config_and_select(self, mp: str, mm: str, *, require_verified: bool, verify_managed_integrity: bool = False) -> dict:
+        if verify_managed_integrity:
+            ok_int, reason = self.gemma_downloader.verify_installed_integrity()
+            if not ok_int:
+                raise AudioNotesError(reason or "Managed Gemma 4 E4B files failed integrity check.")
         status = find_local_gemma_status(
             model_path=mp,
             mmproj_path=mm,
@@ -1293,40 +1347,61 @@ class Desktop:
                 status["verification_message"]
                 or "Run Test offline and pass before activating this pair."
             )
-        self._gemma_config_path().write_text(
-            json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
-            encoding="utf-8",
-        )
-        if status["ready"]:
-            info = provider_info("local_gemma")
-            label = pair_model_label(mp, mm)
-            self.selection_epoch += 1
-            self.vault.upsert_account(
-                AccountMeta(
-                    id="local_gemma",
-                    provider="local_gemma",
-                    label=label,
-                    status="connected",
-                    billing_note=info["billing_note"],
-                    usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
-                    model=label,
-                ),
-                select=True,
-            )
-            self._idle_notify_accounts()
+        cfg_path = self._gemma_config_path()
+        prev_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
+        new_cfg = json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2)
+        from .vault import _atomic_write_private
+
+        _atomic_write_private(cfg_path, new_cfg)
+        try:
+            if status["ready"]:
+                info = provider_info("local_gemma")
+                label = pair_model_label(mp, mm)
+                self.selection_epoch += 1
+                self.vault.upsert_account(
+                    AccountMeta(
+                        id="local_gemma",
+                        provider="local_gemma",
+                        label=label,
+                        status="connected",
+                        billing_note=info["billing_note"],
+                        usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
+                        model=label,
+                    ),
+                    select=True,
+                )
+                self._idle_notify_accounts()
+        except Exception:
+            if prev_bytes is None:
+                cfg_path.unlink(missing_ok=True)
+            else:
+                _atomic_write_private(cfg_path, prev_bytes.decode("utf-8"))
+            raise
         return self._gemma_status_payload()
 
     def _handle_configure_gemma(self, model_path: str, mmproj_path: str):
         try:
             mp = model_path.strip()
             mm = mmproj_path.strip()
-            status = self._save_gemma_config_and_select(mp, mm, require_verified=False)
+            if not mp or not mm:
+                raise AudioNotesError("Enter both the Gemma 4 E4B GGUF path and matching mmproj path.")
+            for label, raw in (("Model", mp), ("Audio projector", mm)):
+                p = Path(raw)
+                if p.is_symlink() or not p.is_file():
+                    raise AudioNotesError(f"{label} file does not exist or is a symlink.")
+            from .vault import _atomic_write_private
+
+            _atomic_write_private(
+                self._gemma_candidate_path(),
+                json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
+            )
+            status = self._gemma_status_payload()
             self.notify("gemma_status", status)
-            if status["files_present"] and not status["verified"]:
-                self.notify(
-                    "account_notice",
-                    "Paths saved. Run Test offline before Notes can use this pair.",
-                )
+            mc = status.get("manual_candidate") or {}
+            if mc.get("verified"):
+                self.notify("account_notice", "Manual pair staged and verified. Choose Use this pair to activate it.")
+            else:
+                self.notify("account_notice", "Manual paths staged. Run Test offline, then choose Use this pair to activate.")
         except (ValueError, OSError, AudioNotesError) as error:
             self.notify("account_error", scrub_secrets(str(error)))
 
@@ -1375,18 +1450,23 @@ class Desktop:
             self.notify("account_error", scrub_download_error(error))
 
     def _handle_verify_gemma(self, *, target: str = "active", device_mode: str = "auto"):
-        if self._gemma_verify_busy:
-            self.notify("account_error", "An offline verification test is already running.")
+        if self._gemma_verify_busy or self.notes_busy:
+            self.notify("account_error", "Another study notes or offline verification operation is already running.")
             return
         if target == "managed":
             paths = self.gemma_downloader.managed_paths()
             mp = paths.get("model", "")
             mm = paths.get("mmproj", "")
+        elif target == "manual":
+            cand = self._read_gemma_candidate()
+            mp = cand["model_path"]
+            mm = cand["mmproj_path"]
         else:
             cfg = self._read_gemma_config()
             mp = cfg["model_path"]
             mm = cfg["mmproj_path"]
         self._gemma_verify_busy = True
+        self._gemma_verify_target = target
         self._gemma_verify_cancel = Event()
         self.notify("gemma_status", self._gemma_status_payload())
 
@@ -1404,6 +1484,7 @@ class Desktop:
                 self._idle_notify("account_error", scrub_secrets(str(error)))
             finally:
                 self._gemma_verify_busy = False
+                self._gemma_verify_target = ""
                 self._idle_notify("gemma_status", self._gemma_status_payload())
 
         self._start_critical_thread(_worker)
@@ -1411,14 +1492,20 @@ class Desktop:
     def _handle_activate_gemma_pair(self, *, target: str = "managed"):
         try:
             if target == "managed":
-                if not self.gemma_downloader.is_installed():
-                    raise AudioNotesError("Download and verify the managed Gemma 4 E4B pair first.")
+                ok_int, reason = self.gemma_downloader.verify_installed_integrity()
+                if not ok_int:
+                    raise AudioNotesError(reason or "Download and verify the managed Gemma 4 E4B pair first.")
                 paths = self.gemma_downloader.managed_paths()
                 mp, mm = paths.get("model", ""), paths.get("mmproj", "")
+                status = self._save_gemma_config_and_select(mp, mm, require_verified=True, verify_managed_integrity=True)
+            elif target == "manual":
+                cand = self._read_gemma_candidate()
+                mp, mm = cand["model_path"], cand["mmproj_path"]
+                status = self._save_gemma_config_and_select(mp, mm, require_verified=True)
             else:
                 cfg = self._read_gemma_config()
                 mp, mm = cfg["model_path"], cfg["mmproj_path"]
-            status = self._save_gemma_config_and_select(mp, mm, require_verified=True)
+                status = self._save_gemma_config_and_select(mp, mm, require_verified=True)
             self.notify("gemma_status", status)
             self.notify("account_notice", f"Activated {status['model_label']}.")
         except (ValueError, OSError, AudioNotesError) as error:

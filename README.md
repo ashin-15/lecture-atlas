@@ -28,9 +28,9 @@ In **AI Accounts**, the **Local Gemma 4 E4B (audio + text)** card offers:
   - `gemma-4-E4B-it-mmproj.gguf` (991,552,256 bytes)
   - Total: 6.15 GB (5.72 GiB), plus a 1 GiB free-space buffer during download.
 - Stored privately under `lecture-atlas/models/gemma-4/<revision>/` in the XDG data directory with restricted HTTPS redirects to reviewed Hugging Face delivery hosts, resumable partials, full SHA-256 verification, and atomic publication. Hugging Face sees only the model request and network address, never credentials, recordings, transcripts, or notes.
-- **Offline joint-input readiness check:** Before **Ready** or activation, **Test offline** starts the managed server offline (Vulkan auto-fit by default, with an explicit **Retry on CPU** option if needed), confirms `/props` audio support, and sends the bundled math sample WAV with a text-first prompt withholding the spoken numbers and including a text marker. Both spoken values and the marker must appear in the structured reply. Changing files or `llama-server` invalidates readiness and requires retesting.
-- **Manual paths:** Existing manual Gemma 4 E4B GGUF and `mmproj` paths remain available under **Manual Gemma 4 E4B paths**.
-- **Explicit alternatives:** **Transcript only** (no audio sent) and **Offline excerpts** (rule-based, zero network) remain available whenever local Gemma is unready.
+- **Offline joint-input readiness check:** Before **Ready** or activation, **Test offline** starts the managed server offline (Vulkan auto-fit by default, with an explicit **Retry on CPU** option if needed), confirms `/props` audio support, and sends the bundled math sample WAV with a text-first prompt withholding the spoken numbers and including a text marker. Both spoken values and the marker must appear in the structured reply. Once **Test offline** passes, click **Use this pair** to activate it explicitly. Changing files or `llama-server` invalidates readiness and requires retesting.
+- **Manual paths:** Existing manual Gemma 4 E4B GGUF and `mmproj` paths remain available under **Manual Gemma 4 E4B paths** (staged until tested and activated).
+- **Explicit alternatives:** **Offline excerpts** (rule-based, zero network) is always available. **Transcript only** (no audio sent) requires a connected account or local model that supports text generation.
 
 ## Optional AI concept mapping
 
@@ -55,7 +55,7 @@ Once, with internet access and `uv` installed, run:
 ./setup-asr
 ```
 
-This separate setup step installs faster-whisper in the project's `.venv` and downloads the public `Systran/faster-whisper-base.en` model from Hugging Face, without a sign-in. The desktop app never downloads weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
+This separate setup step installs faster-whisper in the project's `.venv` and downloads the public `Systran/faster-whisper-base.en` model from Hugging Face, without a sign-in. The desktop app never downloads speech transcription weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
 
 WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a mono 16 kHz WAV copy for replay (about 115 MB per hour), then runs the English model locally on the CPU. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
 

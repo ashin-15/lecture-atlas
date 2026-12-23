@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 from typing import Callable
+from uuid import uuid4
+
+from .vault import _atomic_write_private
 
 GEMMA_E4B_DISPLAY_NAME = "Google Gemma 4 E4B IT QAT Q4_0"
 GEMMA_E4B_REPO = "google/gemma-4-E4B-it-qat-q4_0-gguf"
@@ -40,11 +43,12 @@ ALLOWED_REDIRECT_HOSTS = frozenset(
         "cas-bridge.xethub.hf.co",
     }
 )
+_FORWARDED_REDIRECT_HEADERS = frozenset({"user-agent", "range", "if-range"})
 
 
 @dataclass(frozen=True)
 class ManifestFile:
-    role: str  # "model" | "mmproj"
+    role: str
     filename: str
     size_bytes: int
     sha256: str
@@ -115,7 +119,6 @@ def _validate_filename(name: str) -> str:
 
 
 def _check_no_symlink_components(path: Path, *, stop_at: Path | None = None) -> None:
-    """Reject symlinks anywhere inside the managed storage path."""
     current = path
     while True:
         if current.is_symlink():
@@ -138,6 +141,57 @@ def _ensure_private_dir(path: Path, *, base: Path) -> Path:
     except OSError:
         pass
     return path
+
+
+def _validate_regular_single_link(path: Path, *, label: str) -> os.stat_result:
+    """Reject symlinks, FIFOs, devices, directories, and hard-linked files."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise GemmaDownloadError(f"Refusing unsafe file for {label}: {path.name}.") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GemmaDownloadError(f"Refusing non-regular file for {label}: {path.name}.")
+        if info.st_nlink != 1:
+            raise GemmaDownloadError(f"Refusing hard-linked file for {label}: {path.name}.")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _open_safe_write_fd(path: Path, *, append: bool) -> int:
+    """Open a regular single-link file without following symlinks or blocking on FIFOs."""
+    flags = os.O_WRONLY | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise GemmaDownloadError(f"Refusing unsafe staging file: {path.name}.") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GemmaDownloadError(f"Refusing non-regular staging file: {path.name}.")
+        if info.st_nlink != 1:
+            raise GemmaDownloadError(f"Refusing hard-linked staging file: {path.name}.")
+        # Only truncate or seek after verifying the opened inode is regular and unshared.
+        if append:
+            os.lseek(fd, 0, os.SEEK_END)
+        else:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _validate_target_url(
@@ -178,10 +232,11 @@ class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
             allowed_hosts=self.allowed_hosts,
             allow_http_loopback=self.allow_http_loopback,
         )
+        # Drop original Host and any unrelated headers so urllib derives Host from the target URL.
         new_headers = {
             k: v
             for k, v in req.header_items()
-            if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+            if k.lower() in _FORWARDED_REDIRECT_HEADERS
         }
         return urllib.request.Request(resolved, headers=new_headers, method="GET")
 
@@ -229,21 +284,7 @@ def _compute_file_sha256(path: Path, cancel_event: Event | None = None) -> str:
 
 
 def _write_state_atomic(path: Path, payload: dict) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_private(path, json.dumps(payload, indent=2, sort_keys=True))
 
 
 def _read_state(path: Path) -> dict:
@@ -261,7 +302,7 @@ def _read_state(path: Path) -> dict:
 def _safe_file_size(path: Path) -> int:
     try:
         info = os.lstat(path)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return 0
         return int(info.st_size)
     except OSError:
@@ -300,9 +341,12 @@ class GemmaDownloader:
         self._active_state = ""
         self._active_error = ""
         self._active_progress: dict[str, dict] = {}
-        self.dest_dir = self.data_dir / "models" / "gemma-4" / self.revision
-        self.staging_dir = self.dest_dir / "staging"
+        self.root_dir = self.data_dir / "models" / "gemma-4"
+        self.dest_dir = self.root_dir / self.revision
+        # Keep staging and lock outside dest_dir so the published directory swaps in one rename.
+        self.staging_dir = self.root_dir / f".staging-{self.revision}"
         self.state_path = self.staging_dir / "download_state.json"
+        self.lock_path = self.root_dir / f".{self.revision}.install.lock"
 
     def _total_bytes(self) -> int:
         return sum(f.size_bytes for f in self.manifest)
@@ -321,13 +365,12 @@ class GemmaDownloader:
             self._busy = True
         lock_fd = None
         try:
-            _ensure_private_dir(self.dest_dir, base=self.data_dir)
-            lock_path = self.dest_dir / ".install.lock"
-            _check_no_symlink_components(lock_path, stop_at=self.data_dir)
+            _ensure_private_dir(self.root_dir, base=self.data_dir)
+            _check_no_symlink_components(self.lock_path, stop_at=self.data_dir)
             flags = os.O_CREAT | os.O_RDWR
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
-            lock_fd = os.open(lock_path, flags, 0o600)
+            lock_fd = os.open(self.lock_path, flags, 0o600)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -342,10 +385,37 @@ class GemmaDownloader:
             with self._mem_lock:
                 self._busy = False
 
+    def verify_installed_integrity(self, cancel_event: Event | None = None) -> tuple[bool, str]:
+        """Verify published pair has safe paths, exact manifest lengths, and matching SHA-256."""
+        if not self.manifest:
+            return False, "Manifest is empty."
+        try:
+            _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
+        except GemmaDownloadError as exc:
+            return False, str(exc)
+        if not self.dest_dir.is_dir():
+            return False, "Managed model directory does not exist."
+        for item in self.manifest:
+            path = self._final_path(item)
+            try:
+                _check_no_symlink_components(path, stop_at=self.data_dir)
+                info = _validate_regular_single_link(path, label=item.filename)
+            except GemmaDownloadError as exc:
+                return False, str(exc)
+            if info.st_size != item.size_bytes:
+                return False, f"Size mismatch for {item.filename}: expected {item.size_bytes}, got {info.st_size}."
+            actual_sha = _compute_file_sha256(path, cancel_event=cancel_event)
+            if actual_sha.lower() != item.sha256.lower():
+                return False, f"Integrity check failed for {item.filename}: SHA-256 did not match the pinned manifest."
+        return True, ""
+
     def is_installed(self) -> bool:
+        """Fast size-and-link check for UI status; loaders call verify_installed_integrity."""
         try:
             _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
         except GemmaDownloadError:
+            return False
+        if not self.dest_dir.is_dir():
             return False
         for item in self.manifest:
             path = self._final_path(item)
@@ -354,11 +424,21 @@ class GemmaDownloader:
         return bool(self.manifest)
 
     def managed_paths(self) -> dict[str, str]:
+        try:
+            _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
+        except GemmaDownloadError:
+            return {}
+        if not self.dest_dir.is_dir():
+            return {}
         out: dict[str, str] = {}
         for item in self.manifest:
             path = self._final_path(item)
-            if path.is_file() and not path.is_symlink():
+            try:
+                _check_no_symlink_components(path, stop_at=self.data_dir)
+                _validate_regular_single_link(path, label=item.filename)
                 out[item.role] = str(path)
+            except GemmaDownloadError:
+                return {}
         return out
 
     def status(self, *, llama_server_bin: str = "") -> dict:
@@ -406,20 +486,20 @@ class GemmaDownloader:
 
         remaining_bytes = 0 if installed else max(0, total_bytes - downloaded_bytes)
         required_bytes = 0 if installed else remaining_bytes + self.buffer_bytes
-        free_bytes = self._free_space_fn(self.dest_dir)
-        writable_ok = _dir_is_writable(self.dest_dir)
+        free_bytes = self._free_space_fn(self.root_dir)
+        writable_ok = _dir_is_writable(self.root_dir)
         space_ok = installed or (free_bytes >= required_bytes)
 
         with self._mem_lock:
             if self._busy and self._active_state:
                 state = self._active_state
                 error = ""
-            elif installed:
-                state = "downloaded"
-                error = ""
             elif self._active_state == "failed":
                 state = "failed"
                 error = self._active_error
+            elif installed:
+                state = "downloaded"
+                error = ""
             elif saved_state.get("state") in ("paused", "failed") and saved_state.get("revision") == self.revision:
                 state = str(saved_state["state"])
                 error = str(saved_state.get("error", ""))
@@ -496,6 +576,25 @@ class GemmaDownloader:
             }
         )
 
+    def _publish_staged_pair(self, ready_dir: Path) -> None:
+        """Atomically swap the complete verified pair directory into dest_dir."""
+        backup_dir = None
+        if self.dest_dir.exists() or self.dest_dir.is_symlink():
+            _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
+            backup_dir = self.root_dir / f".replaced-{self.revision}-{uuid4().hex[:8]}"
+            os.replace(self.dest_dir, backup_dir)
+        try:
+            os.replace(ready_dir, self.dest_dir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists():
+                try:
+                    os.replace(backup_dir, self.dest_dir)
+                except OSError:
+                    pass
+            raise
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
     def download(
         self,
         *,
@@ -503,34 +602,37 @@ class GemmaDownloader:
         progress_callback: Callable[[dict], None] | None = None,
         llama_server_bin: str = "",
     ) -> dict:
-        """Download, verify SHA-256 + lengths, and atomically publish the pinned E4B QAT pair."""
+        """Download, verify SHA-256 and lengths, and publish the pinned E4B QAT pair together."""
         server_bin = llama_server_bin.strip() or (shutil.which("llama-server") or "")
         if not (bool(server_bin) and Path(server_bin).is_file() and os.access(server_bin, os.X_OK)):
             raise GemmaDownloadError(
                 "llama-server binary was not found on this computer. Install llama.cpp before downloading."
             )
-        if not _dir_is_writable(self.dest_dir):
+        if not _dir_is_writable(self.root_dir):
             raise GemmaDownloadError("App data folder is not writable. Cannot save Gemma 4 E4B files.")
 
         with self._install_lock():
-            _ensure_private_dir(self.dest_dir, base=self.data_dir)
-            _ensure_private_dir(self.staging_dir, base=self.data_dir)
+            if self.dest_dir.exists():
+                ok, _reason = self.verify_installed_integrity(cancel_event=cancel_event)
+                if ok:
+                    with self._mem_lock:
+                        self._active_state = "downloaded"
+                        self._active_error = ""
+                    return self.status(llama_server_bin=server_bin)
 
-            if self.is_installed():
-                with self._mem_lock:
-                    self._active_state = "downloaded"
-                    self._active_error = ""
-                return self.status(llama_server_bin=server_bin)
+            _ensure_private_dir(self.staging_dir, base=self.data_dir)
 
             saved_state = _read_state(self.state_path)
             for item in self.manifest:
                 _check_no_symlink_components(self._part_path(item), stop_at=self.data_dir)
                 _check_no_symlink_components(self._final_path(item), stop_at=self.data_dir)
             if saved_state.get("revision") != self.revision:
-                # Discard mismatched-revision partials rather than resuming across revisions.
                 saved_files: dict[str, dict] = {}
                 for item in self.manifest:
-                    self._part_path(item).unlink(missing_ok=True)
+                    part = self._part_path(item)
+                    if part.exists():
+                        _validate_regular_single_link(part, label=item.filename)
+                        part.unlink(missing_ok=True)
             else:
                 saved_files = dict(saved_state.get("files") or {})
 
@@ -540,7 +642,7 @@ class GemmaDownloader:
             )
             remaining = max(0, self._total_bytes() - existing_partial_bytes)
             required = remaining + self.buffer_bytes
-            free = self._free_space_fn(self.dest_dir)
+            free = self._free_space_fn(self.root_dir)
             if free < required:
                 need_gib = required / (1024 ** 3)
                 free_gib = free / (1024 ** 3)
@@ -569,6 +671,7 @@ class GemmaDownloader:
             _write_state_atomic(self.state_path, state_payload)
 
             completed_before = 0
+            ready_dir = self.root_dir / f".ready-{self.revision}-{uuid4().hex[:8]}"
             try:
                 for item in self.manifest:
                     if cancel_event and cancel_event.is_set():
@@ -595,7 +698,6 @@ class GemmaDownloader:
                         return self.status(llama_server_bin=server_bin)
                     completed_before += item.size_bytes
 
-                # Integrity check: exact length + full SHA-256 on both staged files before publish.
                 with self._mem_lock:
                     self._active_state = "verifying"
                 state_payload["state"] = "verifying"
@@ -603,11 +705,11 @@ class GemmaDownloader:
 
                 for item in self.manifest:
                     part_path = self._part_path(item)
-                    actual_size = _safe_file_size(part_path)
-                    if actual_size != item.size_bytes:
+                    info = _validate_regular_single_link(part_path, label=item.filename)
+                    if info.st_size != item.size_bytes:
                         part_path.unlink(missing_ok=True)
                         raise GemmaDownloadError(
-                            f"Size mismatch for {item.filename}: expected {item.size_bytes} bytes, got {actual_size}."
+                            f"Size mismatch for {item.filename}: expected {item.size_bytes} bytes, got {info.st_size}."
                         )
                     self._emit_progress(
                         progress_callback,
@@ -626,23 +728,19 @@ class GemmaDownloader:
                             f"Integrity check failed for {item.filename}: SHA-256 did not match the pinned manifest."
                         )
 
-                # Atomic publication via same-volume rename; rollback first if second fails.
-                published: list[tuple[Path, Path]] = []
+                _ensure_private_dir(ready_dir, base=self.data_dir)
                 try:
                     for item in self.manifest:
                         part_path = self._part_path(item)
-                        final_path = self._final_path(item)
-                        _check_no_symlink_components(final_path, stop_at=self.data_dir)
+                        target_in_ready = ready_dir / _validate_filename(item.filename)
                         os.chmod(part_path, 0o600)
-                        os.replace(part_path, final_path)
-                        published.append((part_path, final_path))
+                        os.replace(part_path, target_in_ready)
+                    self._publish_staged_pair(ready_dir)
                 except OSError as exc:
-                    for part_path, final_path in reversed(published):
-                        try:
-                            os.replace(final_path, part_path)
-                        except OSError:
-                            pass
                     raise GemmaDownloadError(f"Could not publish verified files atomically: {exc}") from exc
+                finally:
+                    if ready_dir.exists():
+                        shutil.rmtree(ready_dir, ignore_errors=True)
 
                 self.state_path.unlink(missing_ok=True)
                 try:
@@ -657,7 +755,7 @@ class GemmaDownloader:
                     progress_callback,
                     state="downloaded",
                     overall_downloaded=self._total_bytes(),
-                    message="Download verified. Run the offline joint-input test before activating.",
+                    message="Download verified. Run Test offline before activating.",
                 )
                 return self.status(llama_server_bin=server_bin)
 
@@ -696,14 +794,17 @@ class GemmaDownloader:
         files_meta = state_payload.setdefault("files", {})
         meta = dict(files_meta.get(item.filename) or {})
         saved_validator = str(meta.get("validator", "")).strip()
-        offset = _safe_file_size(part_path)
+        if part_path.exists():
+            info = _validate_regular_single_link(part_path, label=item.filename)
+            offset = int(info.st_size)
+        else:
+            offset = 0
 
         if offset > item.size_bytes:
             part_path.unlink(missing_ok=True)
             offset = 0
             saved_validator = ""
         elif offset == item.size_bytes:
-            # Already fully staged; let the caller verify SHA-256.
             return
 
         url = item.resolve_url(base_url=self.base_url)
@@ -718,7 +819,6 @@ class GemmaDownloader:
             headers["Range"] = f"bytes={offset}-"
             headers["If-Range"] = saved_validator
         elif offset > 0:
-            # No validator recorded; restart safely from byte 0.
             part_path.unlink(missing_ok=True)
             offset = 0
 
@@ -753,7 +853,7 @@ class GemmaDownloader:
             etag = (resp_headers.get("ETag") or "").strip()
             last_mod = (resp_headers.get("Last-Modified") or "").strip()
             validator = etag or last_mod
-            open_mode = "wb"
+            append = False
 
             if status_code == 206 and can_resume:
                 content_range = (resp_headers.get("Content-Range") or "").strip()
@@ -761,19 +861,28 @@ class GemmaDownloader:
                 if not match:
                     raise GemmaDownloadError(f"Invalid Content-Range header while resuming {item.filename}.")
                 r_start, r_end, r_total = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-                if r_start != offset or r_total != item.size_bytes or r_end >= item.size_bytes:
+                expected_end = item.size_bytes - 1
+                if r_start != offset or r_total != item.size_bytes or r_end != expected_end:
                     raise GemmaDownloadError(f"Resume range mismatch for {item.filename}.")
-                if validator and saved_validator and validator != saved_validator:
-                    # Validator changed; restart cleanly from 0 on next retry.
+                raw_cl = resp_headers.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        cl = int(raw_cl)
+                    except ValueError:
+                        raise GemmaDownloadError(f"Invalid Content-Length header while resuming {item.filename}.")
+                    if cl != (r_end - r_start + 1):
+                        raise GemmaDownloadError(f"Resume length mismatch for {item.filename}.")
+                if not validator or validator != saved_validator:
                     part_path.unlink(missing_ok=True)
                     files_meta.pop(item.filename, None)
                     _write_state_atomic(self.state_path, state_payload)
                     raise GemmaDownloadError(
-                        f"Remote file validator changed for {item.filename}; cleared partial so retry restarts cleanly."
+                        f"Remote validator missing or changed for {item.filename}; cleared partial so retry restarts cleanly."
                     )
-                open_mode = "ab"
+                append = True
+                active_validator = validator
             elif status_code == 200:
-                # Server returned full representation (initial fetch or Range ignored): start clean at byte 0.
+                # Server returned full representation (initial fetch or Range ignored): clear prior validator.
                 offset = 0
                 raw_cl = resp_headers.get("Content-Length")
                 if raw_cl is not None:
@@ -785,24 +894,22 @@ class GemmaDownloader:
                         raise GemmaDownloadError(
                             f"Unexpected size for {item.filename}: expected {item.size_bytes} bytes, server reported {cl}."
                         )
-                open_mode = "wb"
+                append = False
+                active_validator = validator
             else:
                 raise GemmaDownloadError(f"Unexpected HTTP {status_code} response for {item.filename}.")
 
             files_meta[item.filename] = {
-                "validator": validator or saved_validator,
+                "validator": active_validator,
                 "downloaded_bytes": offset,
                 "total_bytes": item.size_bytes,
             }
             _write_state_atomic(self.state_path, state_payload)
 
-            flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if open_mode == "ab" else os.O_TRUNC)
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(part_path, flags, 0o600)
+            fd = _open_safe_write_fd(part_path, append=append)
             written = offset
             try:
-                with os.fdopen(fd, open_mode) as out:
+                with os.fdopen(fd, "ab" if append else "wb") as out:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             out.flush()

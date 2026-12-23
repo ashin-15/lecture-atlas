@@ -22,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
-from .gemma_download import GEMMA_E4B_MODEL_LABEL, GEMMA_E4B_REVISION
+from .gemma_download import GEMMA_E4B_MODEL_LABEL, GEMMA_E4B_REVISION, GemmaDownloader
 from .redaction import RedactionOptions, format_clock, redact_text
+from .vault import _atomic_write_private
 
 GEMMA_MODEL_LABEL = "Gemma 4 E4B (local offline)"
 GEMMA_MAX_CLIP_SECONDS = 30.0
@@ -419,14 +420,44 @@ def _file_size_safe(path: str) -> int:
         return 0
 
 
+def _safe_file_signature(raw: str) -> str:
+    if not raw:
+        return "missing"
+    p = Path(raw)
+    if not p.is_file():
+        return f"missing:{p.name}"
+    try:
+        resolved = p.resolve()
+        st = resolved.stat()
+        return f"{resolved}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return f"unreadable:{p.name}"
+
+
 def pair_model_label(model_path: str = "", mmproj_path: str = "") -> str:
-    """Derive an honest display/provenance label for the active local Gemma pair."""
+    """Derive a stable backend identity covering both model and projector files."""
     mp = model_path.strip()
-    if mp and GEMMA_E4B_REVISION in mp:
-        return GEMMA_E4B_MODEL_LABEL
-    if mp:
-        return f"Gemma 4 E4B (manual · {Path(mp).name})"
-    return GEMMA_MODEL_LABEL
+    mm = mmproj_path.strip()
+    if not mp and not mm:
+        return GEMMA_MODEL_LABEL
+    pair_sig = f"{_safe_file_signature(mp)}\n{_safe_file_signature(mm)}"
+    pair_tag = hashlib.sha256(pair_sig.encode("utf-8")).hexdigest()[:8]
+    mp_path = Path(mp) if mp else None
+    mm_path = Path(mm) if mm else None
+    is_managed_pair = (
+        mp_path is not None
+        and mm_path is not None
+        and mp_path.parent.name == GEMMA_E4B_REVISION
+        and mm_path.parent == mp_path.parent
+        and mp_path.parent.parent.name == "gemma-4"
+        and mp_path.name == "gemma-4-E4B_q4_0-it.gguf"
+        and mm_path.name == "gemma-4-E4B-it-mmproj.gguf"
+    )
+    if is_managed_pair:
+        return f"{GEMMA_E4B_MODEL_LABEL} · {pair_tag}"
+    m_name = mp_path.name if mp_path else "missing-model"
+    mm_name = mm_path.name if mm_path else "missing-mmproj"
+    return f"Gemma 4 E4B (manual · {m_name} + {mm_name} · {pair_tag})"
 
 
 def compute_runtime_fingerprint(
@@ -435,18 +466,11 @@ def compute_runtime_fingerprint(
     mmproj_path: str,
 ) -> str:
     """Hash resolved paths, sizes, and mtimes so any file or launcher change invalidates Ready."""
-    parts: list[str] = []
-    for raw in (server_binary, model_path, mmproj_path):
-        p = Path(raw) if raw else None
-        if p is None or not p.is_file():
-            parts.append("missing")
-            continue
-        try:
-            resolved = p.resolve()
-            st = resolved.stat()
-            parts.append(f"{resolved}|{st.st_size}|{st.st_mtime_ns}")
-        except OSError:
-            parts.append("unreadable")
+    parts = [
+        _safe_file_signature(server_binary),
+        _safe_file_signature(model_path),
+        _safe_file_signature(mmproj_path),
+    ]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -454,37 +478,47 @@ def _verification_path(data_dir: Path) -> Path:
     return Path(data_dir) / "gemma_verification.json"
 
 
-def load_verification_record(data_dir: Path | None) -> dict | None:
+def _load_verification_map(data_dir: Path | None) -> dict[str, dict]:
     if data_dir is None:
-        return None
+        return {}
     path = _verification_path(data_dir)
     if not path.is_file() or path.is_symlink():
-        return None
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
-        return None
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    records = data.get("records")
+    if isinstance(records, dict):
+        return {
+            str(k): v for k, v in records.items() if isinstance(v, dict)
+        }
+    # Legacy single-record format.
+    fp = data.get("fingerprint")
+    if isinstance(fp, str) and fp:
+        return {fp: data}
+    return {}
+
+
+def load_verification_record(data_dir: Path | None, *, fingerprint: str = "") -> dict | None:
+    records = _load_verification_map(data_dir)
+    if fingerprint:
+        return records.get(fingerprint)
+    return None
 
 
 def save_verification_record(data_dir: Path, record: dict) -> None:
-    path = _verification_path(data_dir)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, indent=2, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    fp = str(record.get("fingerprint", "")).strip()
+    if not fp:
+        return
+    records = _load_verification_map(data_dir)
+    records[fp] = record
+    _atomic_write_private(
+        _verification_path(data_dir),
+        json.dumps({"records": records}, indent=2, sort_keys=True),
+    )
 
 
 def find_local_gemma_status(
@@ -497,8 +531,8 @@ def find_local_gemma_status(
     """Inspect local llama.cpp + Gemma 4 E4B weight and verification readiness without downloading."""
     server_bin = llama_server_bin.strip() or (shutil.which("llama-server") or "")
     server_ok = bool(server_bin) and Path(server_bin).is_file() and os.access(server_bin, os.X_OK)
-    model_ok = bool(model_path) and Path(model_path).is_file()
-    mmproj_ok = bool(mmproj_path) and Path(mmproj_path).is_file()
+    model_ok = bool(model_path) and Path(model_path).is_file() and not Path(model_path).is_symlink()
+    mmproj_ok = bool(mmproj_path) and Path(mmproj_path).is_file() and not Path(mmproj_path).is_symlink()
     model_bytes = _file_size_safe(model_path)
     mmproj_bytes = _file_size_safe(mmproj_path)
     missing: list[str] = []
@@ -514,24 +548,28 @@ def find_local_gemma_status(
         if files_present
         else ""
     )
-    verification = load_verification_record(data_dir)
+    all_records = _load_verification_map(data_dir)
+    verification = all_records.get(fingerprint) if files_present else None
     verified = False
     verification_state = "untested"
     verification_message = ""
     verification_device = "auto"
     if files_present and verification is not None:
-        if verification.get("fingerprint") == fingerprint:
-            verification_state = str(verification.get("state", "untested"))
-            verification_message = str(verification.get("message", ""))
-            verification_device = str(verification.get("device_mode", "auto"))
-            verified = verification_state == "passed"
-        else:
+        verification_state = str(verification.get("state", "untested"))
+        verification_message = str(verification.get("message", ""))
+        verification_device = str(verification.get("device_mode", "auto"))
+        verified = verification_state == "passed"
+    elif files_present and data_dir is not None:
+        has_prior_for_path = any(
+            rec.get("model_path") == model_path and rec.get("mmproj_path") == mmproj_path
+            for rec in all_records.values()
+        )
+        if has_prior_for_path:
             verification_state = "stale"
             verification_message = "Files or launcher changed since the last offline check. Run Test offline again."
-    elif files_present and data_dir is not None:
-        verification_message = "Run Test offline to verify audio and text together before Notes can use this pair."
+        else:
+            verification_message = "Run Test offline to verify audio and text together before Notes can use this pair."
 
-    # Callers that do not pass data_dir still inspect file presence only.
     ready = (files_present and verified) if data_dir is not None else files_present
     return {
         "ready": ready,
@@ -743,18 +781,44 @@ def probe_audio_capability(
     return False, _AUDIO_UNSUPPORTED_MSG
 
 
+def _normalize_sample_value(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in (2, 5) else None
+    if isinstance(value, float):
+        return int(value) if value in (2.0, 5.0) else None
+    if isinstance(value, str):
+        token = value.strip().lower().rstrip(".")
+        if token in ("two", "2"):
+            return 2
+        if token in ("five", "5"):
+            return 5
+    return None
+
+
 def _reply_has_spoken_values(reply: dict) -> bool:
-    """Confirm the bundled math sample reply heard both 'two' (2) and 'five' (5)."""
+    """Require exactly two distinct entries matching the bundled math audio values."""
     raw_values = reply.get("values")
-    tokens: list[str] = []
-    if isinstance(raw_values, list):
-        tokens.extend(str(v).strip().lower() for v in raw_values)
-    elif isinstance(raw_values, (str, int, float)) and not isinstance(raw_values, bool):
-        tokens.append(str(raw_values).strip().lower())
-    joined = " ".join(tokens)
-    has_two = bool(re.search(r"\b(?:two|2)\b", joined))
-    has_five = bool(re.search(r"\b(?:five|5)\b", joined))
-    return has_two and has_five
+    if not isinstance(raw_values, list) or len(raw_values) != 2:
+        return False
+    normalized = [_normalize_sample_value(v) for v in raw_values]
+    return set(normalized) == {2, 5}
+
+
+def _is_managed_pair_path(data_dir: Path, model_path: str, mmproj_path: str) -> bool:
+    try:
+        dest = (Path(data_dir) / "models" / "gemma-4" / GEMMA_E4B_REVISION).resolve()
+        mp = Path(model_path).resolve()
+        mm = Path(mmproj_path).resolve()
+        return (
+            mp.parent == dest
+            and mm.parent == dest
+            and mp.name == "gemma-4-E4B_q4_0-it.gguf"
+            and mm.name == "gemma-4-E4B-it-mmproj.gguf"
+        )
+    except OSError:
+        return False
 
 
 def verify_local_gemma_readiness(
@@ -783,6 +847,11 @@ def verify_local_gemma_readiness(
     server_bin = status["server_binary"]
     resolved_model = status["model_path"]
     resolved_mmproj = status["mmproj_path"]
+    if _is_managed_pair_path(data_dir, resolved_model, resolved_mmproj):
+        ok_int, reason = GemmaDownloader(data_dir).verify_installed_integrity(cancel_event=cancel_event)
+        if not ok_int:
+            raise AudioNotesError(reason or "Managed Gemma 4 E4B files failed integrity verification.")
+
     mode = "cpu" if device_mode == "cpu" else "auto"
     fingerprint = compute_runtime_fingerprint(server_bin, resolved_model, resolved_mmproj)
     model_label = pair_model_label(resolved_model, resolved_mmproj)
@@ -792,10 +861,11 @@ def verify_local_gemma_readiness(
         raise AudioNotesError("Bundled math.wav sample is missing for offline verification.")
     wav_bytes = extract_clip_wav_bytes(wav_path, _VERIFY_CLIP_START, _VERIFY_CLIP_END)
     marker = f"CHECK-{secrets.token_hex(4).upper()}"
+    # Keep both spoken numeric answers and the word "two" out of the prompt text.
     prompt = (
         "Offline joint-input readiness check. Listen to the attached audio clip and read this text.\n"
         f"Text marker: {marker}\n"
-        "The audio describes a diagonal matrix and states two numeric entries. "
+        "The audio describes a diagonal matrix and names a pair of numeric entries. "
         "Those numbers are intentionally omitted from this text.\n"
         'Return ONLY a JSON object: {"marker": "<exact text marker>", "values": ["<first spoken entry>", "<second spoken entry>"]}.'
     )
@@ -816,11 +886,15 @@ def verify_local_gemma_readiness(
         "server_binary": server_bin,
         "device_mode": mode,
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "message": "",
+        "message": "Verification started and did not complete.",
         "elapsed_seconds": 0.0,
     }
+    # Invalidate any prior pass for this pair before launching so crashes never leave a stale pass.
+    save_verification_record(data_dir, dict(record, state="checking", message="Offline verification is running."))
     started = time.monotonic()
     try:
+        if cancel_event and cancel_event.is_set():
+            raise AudioNotesError("Offline verification cancelled.")
         if server_factory is not None:
             server = server_factory(
                 server_binary=server_bin,
@@ -843,6 +917,9 @@ def verify_local_gemma_readiness(
             base_url = server.start(cancel_event=cancel_event)
             api_key = server.api_key
 
+        if cancel_event and cancel_event.is_set():
+            raise AudioNotesError("Offline verification cancelled.")
+
         if base_url:
             ok, msg = probe_audio_capability(base_url, api_key=api_key, strict_props=True)
             if not ok:
@@ -859,6 +936,8 @@ def verify_local_gemma_readiness(
             prompt_text=prompt,
             cancel_event=cancel_event,
         )
+        if cancel_event and cancel_event.is_set():
+            raise AudioNotesError("Offline verification cancelled.")
         got_marker = str(reply.get("marker", "")).strip()
         if got_marker != marker:
             raise AudioNotesError(
@@ -866,7 +945,7 @@ def verify_local_gemma_readiness(
             )
         if not _reply_has_spoken_values(reply):
             raise AudioNotesError(
-                "Offline check failed: reply did not report both spoken matrix values from the bundled audio."
+                "Offline check failed: reply did not report exactly the expected pair of spoken matrix values."
             )
         elapsed = round(time.monotonic() - started, 2)
         record["state"] = "passed"
@@ -876,11 +955,14 @@ def verify_local_gemma_readiness(
         )
         save_verification_record(data_dir, record)
         return record
-    except AudioNotesError as exc:
+    except (AudioNotesError, OSError, ValueError) as exc:
+        record["state"] = "failed"
         record["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        record["message"] = str(exc)
+        record["message"] = str(exc) or "Offline verification failed."
         save_verification_record(data_dir, record)
-        raise
+        if isinstance(exc, AudioNotesError):
+            raise
+        raise AudioNotesError(record["message"]) from exc
     finally:
         if server is not None:
             server.stop()

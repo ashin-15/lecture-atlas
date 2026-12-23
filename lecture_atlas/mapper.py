@@ -12,6 +12,7 @@ from .audio_notes import (
     AudioNotesError,
     LocalGemmaAudioClient,
     ManagedLlamaServer,
+    _is_managed_pair_path,
     build_clip_prompt,
     compute_coverage,
     derive_excluded_audio_ranges,
@@ -22,6 +23,7 @@ from .audio_notes import (
     plan_audio_clips,
     probe_audio_capability,
 )
+from .gemma_download import GemmaDownloader
 from .providers import (
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
@@ -1693,12 +1695,21 @@ def run_study_notes(
                             + ", ".join(status["missing"])
                             + "). No weights are downloaded automatically."
                         )
+                    if _is_managed_pair_path(library.directory, status["model_path"], status["mmproj_path"]):
+                        ok_int, reason = GemmaDownloader(library.directory).verify_installed_integrity(cancel_event=cancel_event)
+                        if not ok_int:
+                            raise AudioNotesError(reason or "Managed Gemma 4 E4B files failed integrity check.")
                     if not status["verified"]:
                         raise AudioNotesError(
                             status["verification_message"]
                             or "Local Gemma 4 E4B has not passed the offline joint-input check. Run Test offline in AI Accounts first."
                         )
-                    effective_model = pair_model_label(status["model_path"], status["mmproj_path"])
+                    actual_model = pair_model_label(status["model_path"], status["mmproj_path"])
+                    if expected_model and expected_model != actual_model:
+                        raise ValueError(
+                            "The active Gemma 4 E4B pair changed after your consent preview. Review and approve again."
+                        )
+                    effective_model = actual_model
                     device_mode = str(status.get("verification_device", "auto"))
                     factory = server_factory or ManagedLlamaServer
                     server = factory(

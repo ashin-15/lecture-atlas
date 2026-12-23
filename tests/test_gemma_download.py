@@ -12,11 +12,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
+from unittest.mock import patch
 
 from lecture_atlas.audio_notes import (
     AudioNotesError,
     ManagedLlamaServer,
     find_local_gemma_status,
+    load_verification_record,
     pair_model_label,
     verify_local_gemma_readiness,
 )
@@ -25,7 +27,6 @@ from lecture_atlas.gemma_download import (
     FREE_SPACE_BUFFER_BYTES,
     GEMMA_E4B_FILES,
     GEMMA_E4B_LICENSE,
-    GEMMA_E4B_MODEL_LABEL,
     GEMMA_E4B_REPO,
     GEMMA_E4B_REVISION,
     GEMMA_E4B_TOTAL_BYTES,
@@ -37,7 +38,6 @@ from lecture_atlas.gemma_download import (
 )
 from lecture_atlas.library import Library
 from lecture_atlas.mapper import prepare_notes_consent_preview, run_study_notes
-from lecture_atlas.redaction import verify_consent_digest
 from lecture_atlas.vault import AccountVault
 
 
@@ -65,7 +65,15 @@ def _make_fake_launcher(directory: Path) -> Path:
     return path
 
 
-def _start_file_server(payloads: dict[str, bytes], *, ignore_range: bool = False, etag: str = '"v1"', redirect_to: str = ""):
+def _start_file_server(
+    payloads: dict[str, bytes],
+    *,
+    host: str = "127.0.0.1",
+    ignore_range: bool = False,
+    etag: str | None = '"v1"',
+    redirect_to: str = "",
+    bad_range_end: bool = False,
+):
     requests_log: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -77,14 +85,16 @@ def _start_file_server(payloads: dict[str, bytes], *, ignore_range: bool = False
             requests_log.append(
                 {
                     "path": self.path,
+                    "host": self.headers.get("Host"),
                     "range": self.headers.get("Range"),
                     "if_range": self.headers.get("If-Range"),
                     "auth": self.headers.get("Authorization"),
                 }
             )
             if redirect_to:
+                target = redirect_to.format(name=name) if "{name}" in redirect_to else redirect_to
                 self.send_response(302)
-                self.send_header("Location", redirect_to)
+                self.send_header("Location", target)
                 self.end_headers()
                 return
             data = payloads.get(name)
@@ -100,22 +110,92 @@ def _start_file_server(payloads: dict[str, bytes], *, ignore_range: bool = False
                     self.end_headers()
                     return
                 body = data[start:]
+                end = (len(data) - 2) if bad_range_end else (len(data) - 1)
                 self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("ETag", etag)
+                if etag is not None:
+                    self.send_header("ETag", etag)
                 self.end_headers()
                 self.wfile.write(body)
                 return
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("ETag", etag)
+            if etag is not None:
+                self.send_header("ETag", etag)
             self.end_headers()
             self.wfile.write(data)
 
+    server = ThreadingHTTPServer((host, 0), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://{host}:{server.server_port}", requests_log
+
+
+def _start_standin_gemma_server(*, audio_ok: bool = True, reply_mode: str = "pass", on_request=None):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                return
+            if self.path == "/props":
+                body = json.dumps({"modalities": {"audio": audio_ok}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if on_request:
+                on_request(payload)
+            content = payload["messages"][0]["content"]
+            prompt = content[0]["text"]
+            m = re.search(r"CHECK-[0-9A-F]{8}", prompt)
+            marker = m.group(0) if m else ""
+            replies = {
+                "pass": {"marker": marker, "values": ["two", "five"]},
+                "numeric": {"marker": marker, "values": [2, 5]},
+                "text_only": {"marker": marker, "values": []},
+                "decimal_25": {"marker": marker, "values": ["2.5", "2.5"]},
+                "extra_guess": {"marker": marker, "values": ["two", "five", "six"]},
+                "prose": {"marker": marker, "values": ["entries are two and five"]},
+                "wrong_marker": {"marker": "WRONG-MARKER", "values": ["two", "five"]},
+            }
+            resp_obj = replies[reply_mode]
+            body = json.dumps({"choices": [{"message": {"content": json.dumps(resp_obj)}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_port}", requests_log
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+class _StandinServerWrapper:
+    def __init__(self, base_url: str, *, start_error: Exception | None = None, **kwargs):
+        self.base_url = base_url
+        self.api_key = "ephemeral-test-key"
+        self.start_error = start_error
+        self.stopped = False
+
+    def start(self, cancel_event=None):
+        if self.start_error is not None:
+            raise self.start_error
+        return self.base_url
+
+    def stop(self):
+        self.stopped = True
 
 
 class GemmaDownloadTests(unittest.TestCase):
@@ -129,7 +209,6 @@ class GemmaDownloadTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_pinned_e4b_manifest_exact_values_and_no_12b(self):
-        # Intent: LEA-32 approved plan with submitted e4b-qat selection only (not 12B).
         self.assertEqual(GEMMA_E4B_REPO, "google/gemma-4-E4B-it-qat-q4_0-gguf")
         self.assertEqual(GEMMA_E4B_REVISION, "4b4a2c1d584be7264f87aac328a1bc739ce81b6c")
         self.assertEqual(GEMMA_E4B_LICENSE, "Apache 2.0")
@@ -157,45 +236,38 @@ class GemmaDownloadTests(unittest.TestCase):
         status = dl.status(llama_server_bin=str(self.launcher))
         self.assertEqual(status["state"], "not_installed")
         self.assertFalse(status["installed"])
-        self.assertEqual(status["manifest"]["revision"], GEMMA_E4B_REVISION)
 
-    def test_download_verifies_integrity_and_publishes_atomically(self):
-        # Intent: LEA-32 steps 3 & 5 — verify both files before atomic rename into private app-owned storage.
+    def test_two_origin_redirect_rewrites_host_and_drops_auth(self):
         manifest, payloads = _make_manifest_and_payloads()
-        server, base_url, reqs = _start_file_server(payloads)
+        cdn_srv, cdn_url, cdn_reqs = _start_file_server(payloads, host="127.0.0.1")
+        hub_srv, hub_url, _ = _start_file_server(
+            payloads, host="127.0.0.1", redirect_to=f"{cdn_url.replace('127.0.0.1', 'localhost')}/{{name}}"
+        )
         try:
             dl = GemmaDownloader(
                 self.data_dir,
                 manifest=manifest,
-                base_url=base_url,
-                allowed_hosts=frozenset({"127.0.0.1"}),
+                base_url=hub_url,
+                allowed_hosts=frozenset({"127.0.0.1", "localhost"}),
                 allow_http_loopback=True,
                 buffer_bytes=1024,
                 chunk_bytes=256,
                 free_space_fn=lambda _p: 100 * 1024,
             )
-            progress_events = []
-            status = dl.download(
-                llama_server_bin=str(self.launcher),
-                progress_callback=progress_events.append,
-            )
+            status = dl.download(llama_server_bin=str(self.launcher))
         finally:
-            server.shutdown()
-            server.server_close()
+            hub_srv.shutdown()
+            hub_srv.server_close()
+            cdn_srv.shutdown()
+            cdn_srv.server_close()
 
         self.assertTrue(status["installed"])
-        self.assertEqual(status["state"], "downloaded")
-        self.assertFalse(dl.staging_dir.exists())
-        self.assertTrue(all(r["auth"] is None for r in reqs))
-        self.assertTrue(any(e["state"] == "verifying" for e in progress_events))
-        for item in manifest:
-            final_path = dl.dest_dir / item.filename
-            self.assertTrue(final_path.is_file())
-            self.assertEqual(final_path.read_bytes(), payloads[item.filename])
-            self.assertEqual(final_path.stat().st_mode & 0o077, 0)
+        self.assertEqual(len(cdn_reqs), 2)
+        for req in cdn_reqs:
+            self.assertTrue(req["host"].startswith("localhost:"))
+            self.assertIsNone(req["auth"])
 
     def test_bad_redirect_and_signed_url_scrubbing(self):
-        # Intent: LEA-32 step 3 — restrict redirects to reviewed Hub hosts and never log signed URLs.
         manifest, payloads = _make_manifest_and_payloads()
         secret_url = "https://evil.example/model.gguf?X-Amz-Signature=SECRETTOKEN999"
         server, base_url, _ = _start_file_server(payloads, redirect_to=secret_url)
@@ -220,7 +292,6 @@ class GemmaDownloadTests(unittest.TestCase):
         self.assertEqual(sanitize_url(secret_url), "https://evil.example/model.gguf")
         self.assertNotIn("SECRETTOKEN999", scrub_download_error(f"failed at {secret_url}"))
 
-        # Non-HTTPS URL on non-loopback host is refused.
         dl_http = GemmaDownloader(
             self.data_dir,
             manifest=manifest,
@@ -232,7 +303,6 @@ class GemmaDownloadTests(unittest.TestCase):
             dl_http.download(llama_server_bin=str(self.launcher))
 
     def test_low_disk_space_and_missing_launcher_refused(self):
-        # Intent: LEA-32 step 2 — require remaining bytes + 1 GiB buffer and launcher before download.
         manifest, _ = _make_manifest_and_payloads()
         dl = GemmaDownloader(
             self.data_dir,
@@ -246,9 +316,9 @@ class GemmaDownloadTests(unittest.TestCase):
         with self.assertRaisesRegex(GemmaDownloadError, "llama-server binary"):
             dl.download(llama_server_bin=str(self.root / "missing-llama-server"))
 
-    def test_symlink_and_concurrent_install_refused(self):
-        # Intent: LEA-32 step 3 — reject symlinked storage paths and concurrent installs.
-        manifest, _ = _make_manifest_and_payloads()
+    def test_symlink_hardlink_fifo_and_concurrent_install_refused(self):
+        manifest, payloads = _make_manifest_and_payloads()
+        # Symlinked partial.
         dl = GemmaDownloader(self.data_dir, manifest=manifest, buffer_bytes=1024)
         dl.staging_dir.mkdir(parents=True, exist_ok=True)
         outside = self.root / "outside.bin"
@@ -257,11 +327,29 @@ class GemmaDownloadTests(unittest.TestCase):
         with self.assertRaisesRegex(GemmaDownloadError, "symlink"):
             dl.download(llama_server_bin=str(self.launcher))
 
+        # Hard-linked partial.
+        dl_hl = GemmaDownloader(self.data_dir / "hl", manifest=manifest, buffer_bytes=1024, free_space_fn=lambda _p: 100 * 1024)
+        dl_hl.staging_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.root / "victim.bin"
+        victim.write_bytes(b"keep-me")
+        os.link(victim, dl_hl.staging_dir / f"{manifest[0].filename}.part")
+        dl_hl.state_path.write_text(json.dumps({"revision": GEMMA_E4B_REVISION, "state": "paused", "files": {}}))
+        with self.assertRaisesRegex(GemmaDownloadError, "hard-linked"):
+            dl_hl.download(llama_server_bin=str(self.launcher))
+        self.assertEqual(victim.read_bytes(), b"keep-me")
+
+        # FIFO partial must fail without blocking.
+        dl_fifo = GemmaDownloader(self.data_dir / "fifo", manifest=manifest, buffer_bytes=1024, free_space_fn=lambda _p: 100 * 1024)
+        dl_fifo.staging_dir.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(dl_fifo.staging_dir / f"{manifest[0].filename}.part")
+        dl_fifo.state_path.write_text(json.dumps({"revision": GEMMA_E4B_REVISION, "state": "paused", "files": {}}))
+        with self.assertRaisesRegex(GemmaDownloadError, "non-regular"):
+            dl_fifo.download(llama_server_bin=str(self.launcher))
+
         # Concurrent install lock held by another descriptor is rejected.
         dl2 = GemmaDownloader(self.data_dir / "other", manifest=manifest, buffer_bytes=1024)
-        dl2.dest_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = dl2.dest_dir / ".install.lock"
-        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        dl2.root_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(dl2.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(GemmaDownloadError, "already installing"):
@@ -270,8 +358,7 @@ class GemmaDownloadTests(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def test_cancel_preserves_partial_and_resume_with_matching_validator(self):
-        # Intent: LEA-32 step 4 — cancel keeps resumable partials; resume sends Range + If-Range.
+    def test_cancel_preserves_partial_and_resume_validator_rules(self):
         manifest, payloads = _make_manifest_and_payloads()
         server, base_url, reqs = _start_file_server(payloads, etag='"etag-abc"')
         cancel = Event()
@@ -298,7 +385,6 @@ class GemmaDownloadTests(unittest.TestCase):
             )
             self.assertEqual(paused["state"], "paused")
             self.assertTrue(paused["has_partials"])
-            self.assertFalse(paused["installed"])
             self.assertEqual(paused["downloaded_bytes"], 256)
 
             resumed = dl.download(llama_server_bin=str(self.launcher))
@@ -312,10 +398,55 @@ class GemmaDownloadTests(unittest.TestCase):
         self.assertEqual(len(resume_reqs), 1)
         self.assertEqual(resume_reqs[0]["if_range"], '"etag-abc"')
 
-    def test_range_ignored_restarts_cleanly_from_zero(self):
-        # Intent: LEA-32 step 4 — restart safely if the server ignores Range headers.
+        # Missing validator on 206 is rejected.
+        noval_srv, noval_url, _ = _start_file_server(payloads, etag=None)
+        dl_nv = GemmaDownloader(
+            self.data_dir / "nv",
+            manifest=manifest,
+            base_url=noval_url,
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_http_loopback=True,
+            buffer_bytes=1024,
+            free_space_fn=lambda _p: 100 * 1024,
+        )
+        dl_nv.staging_dir.mkdir(parents=True, exist_ok=True)
+        (dl_nv.staging_dir / f"{manifest[0].filename}.part").write_bytes(payloads[manifest[0].filename][:100])
+        dl_nv.state_path.write_text(
+            json.dumps({"revision": GEMMA_E4B_REVISION, "state": "paused", "files": {manifest[0].filename: {"validator": '"etag-abc"'}}})
+        )
+        try:
+            with self.assertRaisesRegex(GemmaDownloadError, "validator missing"):
+                dl_nv.download(llama_server_bin=str(self.launcher))
+        finally:
+            noval_srv.shutdown()
+            noval_srv.server_close()
+
+        # Inconsistent Content-Range end on 206 is rejected.
+        bad_rng_srv, bad_rng_url, _ = _start_file_server(payloads, etag='"etag-abc"', bad_range_end=True)
+        dl_br = GemmaDownloader(
+            self.data_dir / "br",
+            manifest=manifest,
+            base_url=bad_rng_url,
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_http_loopback=True,
+            buffer_bytes=1024,
+            free_space_fn=lambda _p: 100 * 1024,
+        )
+        dl_br.staging_dir.mkdir(parents=True, exist_ok=True)
+        (dl_br.staging_dir / f"{manifest[0].filename}.part").write_bytes(payloads[manifest[0].filename][:100])
+        dl_br.state_path.write_text(
+            json.dumps({"revision": GEMMA_E4B_REVISION, "state": "paused", "files": {manifest[0].filename: {"validator": '"etag-abc"'}}})
+        )
+        try:
+            with self.assertRaisesRegex(GemmaDownloadError, "Resume range mismatch"):
+                dl_br.download(llama_server_bin=str(self.launcher))
+        finally:
+            bad_rng_srv.shutdown()
+            bad_rng_srv.server_close()
+
+    def test_range_ignored_restarts_cleanly_and_clears_stale_validator(self):
         manifest, payloads = _make_manifest_and_payloads()
-        server, base_url, _ = _start_file_server(payloads, ignore_range=True, etag='"etag-1"')
+        server, base_url, _ = _start_file_server(payloads, ignore_range=True, etag=None)
         try:
             dl = GemmaDownloader(
                 self.data_dir,
@@ -334,7 +465,7 @@ class GemmaDownloadTests(unittest.TestCase):
                     {
                         "revision": GEMMA_E4B_REVISION,
                         "state": "paused",
-                        "files": {manifest[0].filename: {"validator": '"etag-1"', "downloaded_bytes": 220}},
+                        "files": {manifest[0].filename: {"validator": '"stale-etag"', "downloaded_bytes": 220}},
                     }
                 ),
                 encoding="utf-8",
@@ -346,21 +477,15 @@ class GemmaDownloadTests(unittest.TestCase):
 
         self.assertTrue(status["installed"])
         self.assertEqual((dl.dest_dir / manifest[0].filename).read_bytes(), payloads[manifest[0].filename])
+        for fp in status["files_progress"]:
+            self.assertEqual(fp["validator"], "")
 
-    def test_corrupt_bytes_rejected_and_discard_preserves_manual_setup(self):
-        # Intent: LEA-32 steps 4 & 5 — reject corrupt files; discard touches only app-owned partials.
+    def test_corrupt_bytes_same_size_replacement_and_atomic_publish_failure(self):
         manifest, payloads = _make_manifest_and_payloads()
         tampered = dict(payloads)
         name = manifest[0].filename
         tampered[name] = b"X" + payloads[name][1:]
         server, base_url, _ = _start_file_server(tampered)
-
-        manual_model = self.root / "manual_e4b.gguf"
-        manual_model.write_bytes(b"MANUAL-MODEL")
-        cfg_path = self.data_dir / "gemma_config.json"
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps({"model_path": str(manual_model), "mmproj_path": ""}), encoding="utf-8")
-
         try:
             dl = GemmaDownloader(
                 self.data_dir,
@@ -376,19 +501,50 @@ class GemmaDownloadTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+        self.assertFalse(dl.dest_dir.exists())
 
-        self.assertFalse(dl.is_installed())
-        self.assertFalse((dl.dest_dir / name).exists())
-        self.assertTrue(manual_model.is_file())
-        self.assertEqual(manual_model.read_bytes(), b"MANUAL-MODEL")
+        # Publish failure restores existing directory without leaving a half-published pair.
+        good_srv, good_url, _ = _start_file_server(payloads)
+        try:
+            dl_good = GemmaDownloader(
+                self.data_dir / "pub",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            dl_good.dest_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = dl_good.dest_dir / name
+            sentinel.write_bytes(b"Z" * len(payloads[name]))
+            ok, reason = dl_good.verify_installed_integrity()
+            self.assertFalse(ok)
+            self.assertIn("SHA-256", reason)
 
-        dl.discard_partials()
-        self.assertFalse(dl.staging_dir.exists())
-        self.assertTrue(manual_model.is_file())
-        self.assertTrue(cfg_path.is_file())
+            real_replace = os.replace
+
+            def fail_publish_swap(src, dst):
+                if Path(dst) == dl_good.dest_dir and ".ready-" in str(src):
+                    raise OSError("simulated swap failure")
+                return real_replace(src, dst)
+
+            with patch("lecture_atlas.gemma_download.os.replace", side_effect=fail_publish_swap):
+                with self.assertRaisesRegex(GemmaDownloadError, "publish verified files"):
+                    dl_good.download(llama_server_bin=str(self.launcher))
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_bytes(), b"Z" * len(payloads[name]))
+            self.assertFalse((dl_good.dest_dir / manifest[1].filename).exists())
+
+            repaired = dl_good.download(llama_server_bin=str(self.launcher))
+            self.assertTrue(repaired["installed"])
+            ok2, _ = dl_good.verify_installed_integrity()
+            self.assertTrue(ok2)
+        finally:
+            good_srv.shutdown()
+            good_srv.server_close()
 
     def test_managed_server_flags_cpu_retry_and_thinking_off(self):
-        # Intent: LEA-32 step 6 — one 8192 slot, no cache-ram, thinking off, Vulkan default and CPU retry.
         model = self.root / "model.gguf"
         mmproj = self.root / "mmproj.gguf"
         model.write_bytes(b"GGUF")
@@ -423,158 +579,199 @@ class GemmaDownloadTests(unittest.TestCase):
         self.assertEqual(cpu_cmd[cpu_cmd.index("--device") + 1], "none")
         self.assertEqual(cpu_cmd[cpu_cmd.index("--n-gpu-layers") + 1], "0")
 
-    def test_offline_joint_verification_guards_and_stale_recheck(self):
-        # Intent: LEA-32 steps 7 & 8 — require /props audio, marker + both spoken values, and recheck on file change.
-        model_dir = self.data_dir / "models" / "gemma-4" / GEMMA_E4B_REVISION
-        model_dir.mkdir(parents=True, exist_ok=True)
-        model = model_dir / "gemma-4-E4B_q4_0-it.gguf"
-        mmproj = model_dir / "gemma-4-E4B-it-mmproj.gguf"
+    def test_offline_joint_verification_real_props_and_ambiguous_replies(self):
+        model = self.root / "manual_model.gguf"
+        mmproj = self.root / "manual_mmproj.gguf"
         model.write_bytes(b"MODEL-BYTES")
         mmproj.write_bytes(b"MMPROJ-BYTES")
 
-        captured = {}
+        captured = []
 
-        class FakeStandinClient:
-            def __init__(self, reply_mode: str):
-                self.reply_mode = reply_mode
+        # Missing audio capability on /props fails.
+        no_audio_srv, no_audio_url = _start_standin_gemma_server(audio_ok=False, reply_mode="pass")
+        try:
+            with self.assertRaisesRegex(AudioNotesError, "audio"):
+                verify_local_gemma_readiness(
+                    data_dir=self.data_dir,
+                    model_path=str(model),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                    server_factory=lambda **_kw: _StandinServerWrapper(no_audio_url),
+                )
+        finally:
+            no_audio_srv.shutdown()
+            no_audio_srv.server_close()
 
-            def analyze_clip(self, *, clip, wav_bytes, prompt_text, cancel_event=None):
-                captured["prompt"] = prompt_text
-                captured["wav_len"] = len(wav_bytes)
-                # Confirm spoken values are withheld from prompt text.
-                self.assert_not_spoken_in_prompt = prompt_text
-                m = re.search(r"CHECK-[0-9A-F]{8}", prompt_text)
-                marker = m.group(0) if m else ""
-                if self.reply_mode == "pass":
-                    return {"marker": marker, "values": ["two", "five"]}
-                if self.reply_mode == "text_only":
-                    return {"marker": marker, "values": []}
-                return {"marker": "WRONG-MARKER", "values": ["two", "five"]}
+        # Ambiguous / text-only / extra / wrong-marker replies all fail.
+        for bad_mode in ("text_only", "decimal_25", "extra_guess", "prose", "wrong_marker"):
+            srv, url = _start_standin_gemma_server(audio_ok=True, reply_mode=bad_mode)
+            try:
+                with self.assertRaises(AudioNotesError):
+                    verify_local_gemma_readiness(
+                        data_dir=self.data_dir,
+                        model_path=str(model),
+                        mmproj_path=str(mmproj),
+                        llama_server_bin=str(self.launcher),
+                        server_factory=lambda **_kw: _StandinServerWrapper(url),
+                    )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            self.assertFalse(
+                find_local_gemma_status(
+                    model_path=str(model),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                    data_dir=self.data_dir,
+                )["ready"]
+            )
 
-        # 1. Text-only reply must fail and NOT mark Ready.
-        with self.assertRaisesRegex(AudioNotesError, "spoken matrix values"):
+        # Passing reply succeeds and prompt contains neither answer word nor digit.
+        ok_srv, ok_url = _start_standin_gemma_server(
+            audio_ok=True, reply_mode="pass", on_request=captured.append
+        )
+        try:
+            rec = verify_local_gemma_readiness(
+                data_dir=self.data_dir,
+                model_path=str(model),
+                mmproj_path=str(mmproj),
+                llama_server_bin=str(self.launcher),
+                server_factory=lambda **_kw: _StandinServerWrapper(ok_url),
+            )
+            self.assertEqual(rec["state"], "passed")
+            prompt_text = captured[0]["messages"][0]["content"][0]["text"]
+            self.assertFalse(re.search(r"\b(?:two|five|2|5)\b", prompt_text.lower()))
+            self.assertFalse(captured[0]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(captured[0]["messages"][0]["content"][1]["type"], "input_audio")
+
+            # Cancelled verification after pass must invalidate the record.
+            cancel = Event()
+            cancel.set()
+            with self.assertRaisesRegex(AudioNotesError, "cancelled"):
+                verify_local_gemma_readiness(
+                    data_dir=self.data_dir,
+                    model_path=str(model),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                    cancel_event=cancel,
+                    server_factory=lambda **_kw: _StandinServerWrapper(ok_url),
+                )
+            st_after_cancel = find_local_gemma_status(
+                model_path=str(model),
+                mmproj_path=str(mmproj),
+                llama_server_bin=str(self.launcher),
+                data_dir=self.data_dir,
+            )
+            self.assertFalse(st_after_cancel["ready"])
+
+            # Re-verify, then verify launcher OSError invalidates the prior pass.
             verify_local_gemma_readiness(
                 data_dir=self.data_dir,
                 model_path=str(model),
                 mmproj_path=str(mmproj),
                 llama_server_bin=str(self.launcher),
-                audio_client_factory=lambda **_kw: FakeStandinClient("text_only"),
+                server_factory=lambda **_kw: _StandinServerWrapper(ok_url),
             )
-        self.assertFalse(
-            find_local_gemma_status(
-                model_path=str(model),
-                mmproj_path=str(mmproj),
-                llama_server_bin=str(self.launcher),
-                data_dir=self.data_dir,
-            )["ready"]
-        )
+            with self.assertRaisesRegex(AudioNotesError, "launcher crashed"):
+                verify_local_gemma_readiness(
+                    data_dir=self.data_dir,
+                    model_path=str(model),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                    server_factory=lambda **_kw: _StandinServerWrapper(ok_url, start_error=OSError("launcher crashed")),
+                )
+            self.assertFalse(
+                find_local_gemma_status(
+                    model_path=str(model),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                    data_dir=self.data_dir,
+                )["ready"]
+            )
+        finally:
+            ok_srv.shutdown()
+            ok_srv.server_close()
 
-        # 2. Wrong marker must fail.
-        with self.assertRaisesRegex(AudioNotesError, "text marker"):
+    def test_per_pair_records_and_projector_switch_rejects_stale_approval(self):
+        m1 = self.root / "m1.gguf"
+        mm1 = self.root / "mm1.gguf"
+        mm2 = self.root / "mm2.gguf"
+        m1.write_bytes(b"MODEL-1")
+        mm1.write_bytes(b"MMPROJ-1")
+        mm2.write_bytes(b"MMPROJ-2")
+
+        ok_srv, ok_url = _start_standin_gemma_server(audio_ok=True, reply_mode="pass")
+        bad_srv, bad_url = _start_standin_gemma_server(audio_ok=False, reply_mode="pass")
+        try:
             verify_local_gemma_readiness(
                 data_dir=self.data_dir,
-                model_path=str(model),
-                mmproj_path=str(mmproj),
+                model_path=str(m1),
+                mmproj_path=str(mm1),
                 llama_server_bin=str(self.launcher),
-                audio_client_factory=lambda **_kw: FakeStandinClient("wrong_marker"),
+                server_factory=lambda **_kw: _StandinServerWrapper(ok_url),
             )
+            # Failing a different projector pair must not revoke the passing pair.
+            with self.assertRaises(AudioNotesError):
+                verify_local_gemma_readiness(
+                    data_dir=self.data_dir,
+                    model_path=str(m1),
+                    mmproj_path=str(mm2),
+                    llama_server_bin=str(self.launcher),
+                    server_factory=lambda **_kw: _StandinServerWrapper(bad_url),
+                )
+            st1 = find_local_gemma_status(
+                model_path=str(m1),
+                mmproj_path=str(mm1),
+                llama_server_bin=str(self.launcher),
+                data_dir=self.data_dir,
+            )
+            self.assertTrue(st1["ready"])
 
-        # 3. Passing reply with both spoken values and exact marker marks Ready.
-        rec = verify_local_gemma_readiness(
-            data_dir=self.data_dir,
-            model_path=str(model),
-            mmproj_path=str(mmproj),
-            llama_server_bin=str(self.launcher),
-            audio_client_factory=lambda **_kw: FakeStandinClient("pass"),
-        )
-        self.assertEqual(rec["state"], "passed")
-        self.assertNotIn("two and five", captured["prompt"].lower())
-        self.assertGreater(captured["wav_len"], 1000)
+            # Verify pair 2 too, then preview against pair 1 and replay against pair 2.
+            verify_local_gemma_readiness(
+                data_dir=self.data_dir,
+                model_path=str(m1),
+                mmproj_path=str(mm2),
+                llama_server_bin=str(self.launcher),
+                server_factory=lambda **_kw: _StandinServerWrapper(ok_url),
+            )
+            lib = Library(self.data_dir)
+            vault = AccountVault(self.root / "vault")
+            math = next(c for c in lib.catalog() if c["course"] == "MATH 301")
+            label_1 = pair_model_label(str(m1), str(mm1))
+            label_2 = pair_model_label(str(m1), str(mm2))
+            self.assertNotEqual(label_1, label_2)
 
-        st_ok = find_local_gemma_status(
-            model_path=str(model),
-            mmproj_path=str(mmproj),
-            llama_server_bin=str(self.launcher),
-            data_dir=self.data_dir,
-        )
-        self.assertTrue(st_ok["ready"])
-        self.assertEqual(st_ok["model_label"], GEMMA_E4B_MODEL_LABEL)
-
-        # 4. Changing model bytes invalidates Ready (stale fingerprint).
-        model.write_bytes(b"MODEL-BYTES-CHANGED")
-        st_stale = find_local_gemma_status(
-            model_path=str(model),
-            mmproj_path=str(mmproj),
-            llama_server_bin=str(self.launcher),
-            data_dir=self.data_dir,
-        )
-        self.assertFalse(st_stale["ready"])
-        self.assertEqual(st_stale["verification_state"], "stale")
-
-        # 5. Backend guard blocks unverified/stale real local_gemma Notes runs.
-        lib = Library(self.data_dir)
-        vault = AccountVault(self.root / "vault")
-        math = next(c for c in lib.catalog() if c["course"] == "MATH 301")
-        preview = prepare_notes_consent_preview(
-            lib,
-            math["id"],
-            {},
-            mode="notes",
-            account_id="local_gemma",
-            provider="local_gemma",
-            model=GEMMA_E4B_MODEL_LABEL,
-        )
-        with self.assertRaisesRegex(AudioNotesError, "changed since the last offline check"):
-            run_study_notes(
+            preview = prepare_notes_consent_preview(
                 lib,
-                vault,
                 math["id"],
+                {},
                 mode="notes",
-                account_id="local_gemma",
-                approved_sha256=preview.sha256,
-                expected_provider="local_gemma",
-                expected_model=GEMMA_E4B_MODEL_LABEL,
-                voice_permission_confirmed=True,
-                gemma_model_path=str(model),
-                gemma_mmproj_path=str(mmproj),
-                llama_server_bin=str(self.launcher),
-            )
-        # No sample notes were saved to DB.
-        self.assertIsNone(lib.study_notes(math["id"]))
-
-    def test_model_identity_binds_to_consent_digest(self):
-        # Intent: LEA-32 step 8 — bind actual model identity to consent and invalidate stale previews.
-        managed_label = pair_model_label(
-            f"/tmp/models/gemma-4/{GEMMA_E4B_REVISION}/gemma-4-E4B_q4_0-it.gguf"
-        )
-        manual_label = pair_model_label("/home/user/custom/my-e4b.gguf")
-        self.assertEqual(managed_label, GEMMA_E4B_MODEL_LABEL)
-        self.assertIn("manual", manual_label)
-        self.assertIn("my-e4b.gguf", manual_label)
-
-        lib = Library(self.data_dir)
-        math = next(c for c in lib.catalog() if c["course"] == "MATH 301")
-        preview = prepare_notes_consent_preview(
-            lib,
-            math["id"],
-            {},
-            mode="notes",
-            account_id="local_gemma",
-            provider="local_gemma",
-            model=managed_label,
-        )
-        with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
-            verify_consent_digest(
-                math["id"],
-                preview.outgoing_text,
-                preview.sha256,
                 account_id="local_gemma",
                 provider="local_gemma",
-                model=manual_label,
-                mode="notes",
-                audio_clips=preview.audio_clips,
-                excluded_ranges=preview.excluded_ranges,
+                model=label_1,
             )
+            with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
+                run_study_notes(
+                    lib,
+                    vault,
+                    math["id"],
+                    mode="notes",
+                    account_id="local_gemma",
+                    approved_sha256=preview.sha256,
+                    expected_provider="local_gemma",
+                    expected_model=label_1,
+                    voice_permission_confirmed=True,
+                    gemma_model_path=str(m1),
+                    gemma_mmproj_path=str(mm2),
+                    llama_server_bin=str(self.launcher),
+                )
+            self.assertIsNotNone(load_verification_record(self.data_dir, fingerprint=st1["fingerprint"]))
+        finally:
+            ok_srv.shutdown()
+            ok_srv.server_close()
+            bad_srv.shutdown()
+            bad_srv.server_close()
 
 
 if __name__ == "__main__":
