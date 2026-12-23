@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -222,6 +223,94 @@ class MapperTests(unittest.TestCase):
             )
             self.assertEqual(DEFAULT_CHATGPT_USAGE_URL, "https://chatgpt.com/settings/usage")
             self.assertIn("enabled credits", provider_info("chatgpt_plan")["billing_note"])
+
+    def test_host_id_uses_urn_uuid_and_migrates_legacy_la_prefix(self):
+        """Ensure generated and migrated host IDs follow OpenAI's documented URI format."""
+        from lecture_atlas.__main__ import Desktop
+
+        first_dir = self.root / "host-first"
+        first_vault = AccountVault(first_dir, store=MemoryStore())
+        first_id = first_vault.host_id()
+        self.assertTrue(first_id.startswith("urn:uuid:"))
+        parsed_first = UUID(first_id)
+        self.assertEqual(parsed_first.version, 4)
+        self.assertEqual(first_id, parsed_first.urn)
+
+        reopened_id = AccountVault(first_dir, store=MemoryStore()).host_id()
+        self.assertEqual(reopened_id, first_id)
+
+        second_id = AccountVault(self.root / "host-second", store=MemoryStore()).host_id()
+        self.assertTrue(second_id.startswith("urn:uuid:"))
+        self.assertEqual(UUID(second_id).version, 4)
+        self.assertNotEqual(second_id, first_id)
+
+        desktop = object.__new__(Desktop)
+        desktop.vault = first_vault
+        desktop._idle_notify = lambda *args: None
+        with (
+            patch("webbrowser.open", return_value=False) as browser,
+            patch("socket.socket.connect", side_effect=AssertionError("network disabled")),
+        ):
+            desktop._handle_connect_chatgpt(0)
+        query = parse_qs(urlsplit(browser.call_args.args[0]).query)
+        self.assertEqual(query["ext_agent_host_id"], [first_id])
+
+        legacy_dir = self.root / "host-legacy"
+        legacy_store = MemoryStore()
+        legacy_vault = AccountVault(legacy_dir, store=legacy_store)
+        legacy_account = AccountMeta(
+            id="chatgpt:user-1:oaiapp_legacy",
+            provider="chatgpt_plan",
+            label="ChatGPT plan",
+            status="connected",
+            billing_note=provider_info("chatgpt_plan")["billing_note"],
+            client_id="oaiapp_legacy",
+        )
+        legacy_vault.upsert_account(legacy_account, {"access_token": "tok_keep"}, select=True)
+        legacy_hex = "cb1c6fc4532b4131a0395188281487d4"
+        legacy_raw = f"la-{legacy_hex}"
+        expected_migrated = UUID(hex=legacy_hex).urn
+        meta = json.loads(legacy_vault.meta_path.read_text(encoding="utf-8"))
+        meta["host_id"] = legacy_raw
+        legacy_vault.meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+        os.chmod(legacy_vault.meta_path, 0o600)
+
+        migrated_id = AccountVault(legacy_dir, store=legacy_store).host_id()
+        self.assertEqual(migrated_id, expected_migrated)
+        self.assertEqual(stat.S_IMODE(legacy_vault.meta_path.stat().st_mode), 0o600)
+        persisted = json.loads(legacy_vault.meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["host_id"], expected_migrated)
+        self.assertEqual(persisted["selected_id"], legacy_account.id)
+        self.assertEqual(persisted["accounts"][0]["client_id"], "oaiapp_legacy")
+        self.assertEqual(legacy_vault.get_secret(legacy_account.id), {"access_token": "tok_keep"})
+
+        desktop_legacy = object.__new__(Desktop)
+        desktop_legacy.vault = AccountVault(legacy_dir, store=legacy_store)
+        desktop_legacy._idle_notify = lambda *args: None
+        with (
+            patch("webbrowser.open", return_value=False) as browser,
+            patch("socket.socket.connect", side_effect=AssertionError("network disabled")),
+        ):
+            desktop_legacy._handle_connect_chatgpt(0)
+        legacy_query = parse_qs(urlsplit(browser.call_args.args[0]).query)
+        self.assertEqual(legacy_query["ext_agent_host_id"], [expected_migrated])
+
+        for idx, preserved in enumerate((
+            "urn:uuid:11111111-2222-4333-8444-555555555555",
+            "urn:ietf:params:oauth:jwk-thumbprint:sha-256:example",
+            "did:key:z6Mkexample",
+            "la-00000000000000000000000000000000",
+            "la-host-1",
+        )):
+            case_dir = self.root / f"host-preserve-{idx}"
+            case_vault = AccountVault(case_dir, store=MemoryStore())
+            case_vault.meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            case_vault.meta_path.write_text(
+                json.dumps({"host_id": preserved, "selected_id": None, "accounts": []}),
+                encoding="utf-8",
+            )
+            os.chmod(case_vault.meta_path, 0o600)
+            self.assertEqual(case_vault.host_id(), preserved)
 
     def test_vault_isolates_file_backed_chatgpt_mapping_rolls_back_and_checks_permissions(self):
         expected_json = json.dumps(self._valid_concepts_payload())

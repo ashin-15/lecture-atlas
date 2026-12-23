@@ -13,11 +13,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock, local
 from typing import Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 SECRET_SCHEMA_NAME = "io.lecture_atlas.Credentials"
 _TOKEN_SCRUB = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]+", re.IGNORECASE)
+_LEGACY_HOST_ID_RE = re.compile(r"^la-([0-9a-fA-F]{32})$")
 _MAX_ERROR_CHARS = 280
+
+
+def _normalize_host_id(raw_host_id: str) -> str:
+    """Convert legacy la-<32-hex-uuid4> host IDs to RFC 4122 urn:uuid format."""
+    match = _LEGACY_HOST_ID_RE.fullmatch(raw_host_id)
+    if not match:
+        return raw_host_id
+    parsed = UUID(hex=match.group(1))
+    if parsed.version != 4:
+        return raw_host_id
+    return parsed.urn
 
 
 def scrub_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
@@ -347,8 +359,13 @@ class AccountVault:
             state = self._load()
             hid = str(state.get("host_id") or "")
             if not hid:
-                hid = f"la-{uuid4().hex}"
+                hid = uuid4().urn
                 self._save(hid, state["selected_id"], self._parse_accounts(state["accounts"]))
+            else:
+                migrated = _normalize_host_id(hid)
+                if migrated != hid:
+                    hid = migrated
+                    self._save(hid, state["selected_id"], self._parse_accounts(state["accounts"]))
             return hid
 
     def list_accounts(self) -> list[AccountMeta]:
