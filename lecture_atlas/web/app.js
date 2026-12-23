@@ -16,7 +16,7 @@ let previewRequest = 0, consentPreview = null, consentBinding = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
 let importBusy = false, loginBusy = false, navEpoch = 0;
-let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0;
+let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0, maxEndedSeq = 0;
 
 function element(tag, text, style) {
   const item = document.createElement(tag);
@@ -784,12 +784,12 @@ window.receive = message => {
     else notice(message.value, true);
   } else if (message.event === 'chatgpt_signin_state') {
     if (!message.value) {
-      if (message.attempt_seq != null && message.attempt_seq < latestSigninSeq) return;
+      if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
       clearPendingSigninDom();
       return;
     }
     const seq = Number(message.value.attempt_seq || 0);
-    if (seq && seq < latestSigninSeq) return;
+    if (seq && (seq <= maxEndedSeq || seq < latestSigninSeq)) return;
     if (seq > latestSigninSeq) latestSigninSeq = seq;
     activeSigninAttemptId = String(message.value.attempt_id);
     loginBusy = true;
@@ -797,7 +797,8 @@ window.receive = message => {
     if (accountsDialog.open) showPendingSignin(message.value);
     else clearPendingSigninDom();
   } else if (message.event === 'chatgpt_signin_status') {
-    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    const seq = message.attempt_seq != null ? Number(message.attempt_seq) : 0;
+    if (seq && (seq <= maxEndedSeq || seq < latestSigninSeq)) return;
     if (!activeSigninAttemptId || message.attempt_id !== activeSigninAttemptId) return;
     if (message.status === 'stale') {
       clearPendingSigninDom();
@@ -807,11 +808,15 @@ window.receive = message => {
       setPendingSigninStatus(message.value, Boolean(message.error));
     }
   } else if (message.event === 'chatgpt_signin_cleared') {
-    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    const seq = message.attempt_seq != null ? Number(message.attempt_seq) : 0;
+    if (seq && seq < latestSigninSeq) return;
+    if (seq > maxEndedSeq) maxEndedSeq = seq;
     if (activeSigninAttemptId && message.attempt_id && message.attempt_id !== activeSigninAttemptId) return;
     clearPendingSigninDom();
   } else if (message.event === 'login_done') {
-    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    const seq = message.attempt_seq != null ? Number(message.attempt_seq) : 0;
+    if (seq && seq < latestSigninSeq) return;
+    if (seq > maxEndedSeq) maxEndedSeq = seq;
     if (activeSigninAttemptId && message.attempt_id && message.attempt_id !== activeSigninAttemptId) return;
     loginBusy = false;
     activeSigninAttemptId = '';

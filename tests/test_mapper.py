@@ -1723,8 +1723,14 @@ class MapperTests(unittest.TestCase):
             desktop._account_executor = pool
             desktop._disconnect_epochs = {}
             desktop.selection_epoch = 0
+            desktop._closing = False
+            desktop._signin_lock = __import__("threading").Lock()
+            desktop._signin_seq = 0
+            desktop._pending_signin = None
+            desktop._clipboard_owner = None
+            desktop._sync_notify_clear = lambda *a, **k: True
             desktop._idle_notify_accounts = lambda: None
-            desktop._idle_notify = lambda event, msg=None: events.append((event, msg))
+            desktop._idle_notify = lambda event, msg=None, **details: events.append((event, msg)) if event in ("account_error", "account_notice") else None
 
             # 1) Initial sign-in fails with invalid_grant: isolate pending client_id outside verified accounts.
             desktop.login_busy = True
@@ -1837,6 +1843,7 @@ class MapperTests(unittest.TestCase):
         desktop._idle_notify = lambda event, value=None, **details: events.append((event, value, details))
         desktop._idle_notify_accounts = lambda: events.append(("accounts", None, {}))
         desktop.notify = lambda event, value=None, **details: events.append((event, value, details))
+        desktop._sync_notify_clear = lambda *a, **k: True
         return desktop, events
 
     def _no_proxy_get(self, url: str, timeout: float = 3.0):
@@ -1851,7 +1858,8 @@ class MapperTests(unittest.TestCase):
 
     def test_pending_signin_exact_url_single_deadline_failures_and_pre_exchange_cleanup(self):
         from threading import Event
-        from lecture_atlas.__main__ import _safe_pending_auth_url
+        from gi.repository import GLib
+        from lecture_atlas.__main__ import Desktop, _safe_pending_auth_url
         from lecture_atlas.providers import _start_loopback_callback as real_start
 
         vault = AccountVault(self.root / "pending-vault", store=MemoryStore())
@@ -1860,17 +1868,36 @@ class MapperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _safe_pending_auth_url("https://auth.openai.com/api/accounts/authorize?id_token_hint=secret.jwt.token")
 
-            opened_urls: list[str] = []
+            # Use the real _sync_notify_clear backed by a controlled WebKit evaluate_javascript stub.
+            desktop._sync_notify_clear = Desktop._sync_notify_clear.__get__(desktop, Desktop)
+            eval_started = Event()
+            eval_finish_cb: dict = {}
             order: list[str] = []
+
+            class ControlledView:
+                def __init__(self, mode="ok"):
+                    self.mode = mode
+                    self.scripts: list[str] = []
+
+                def evaluate_javascript(self, script, length, world=None, uri=None, cancel=None, cb=None, user_data=None):
+                    self.scripts.append(script)
+                    eval_started.set()
+                    if self.mode == "submit_error":
+                        raise RuntimeError("view destroyed")
+                    if cb is not None:
+                        eval_finish_cb["run"] = lambda: cb(self, object(), user_data)
+
+                def evaluate_javascript_finish(self, _res):
+                    if self.mode == "finish_error":
+                        raise RuntimeError("eval failed")
+                    order.append("clear_finished")
+                    return None
+
+            desktop.view = ControlledView("ok")
+
+            opened_urls: list[str] = []
             first_launch_started = Event()
             release_first_launch = Event()
-            original_sync_clear = desktop._sync_notify_clear
-
-            def record_clear(attempt_id, attempt_seq, timeout=1.5):
-                order.append("cleared")
-                original_sync_clear(attempt_id, attempt_seq, timeout)
-
-            desktop._sync_notify_clear = record_clear
 
             def fake_browser_open(url):
                 opened_urls.append(url)
@@ -1941,14 +1968,85 @@ class MapperTests(unittest.TestCase):
                 cb = f"{callback_holder['redirect_uri']}?state={callback_holder['state']}&code=syn-code&client_id=oaiapp_1"
                 with self._no_proxy_get(cb) as resp:
                     self.assertEqual(resp.status, 200)
-                worker.join(timeout=5.0)
-                self.assertFalse(worker.is_alive())
 
-                self.assertLess(order.index("cleared"), order.index("exchange"))
+                # Pump GLib main loop on a helper thread so _sync_notify_clear runs from worker thread.
+                clear_done = Event()
+                with patch.object(GLib.MainContext, "is_owner", return_value=False):
+                    ctx = GLib.MainContext.default()
+                    deadline = time.monotonic() + 3.0
+                    while not eval_started.is_set() and time.monotonic() < deadline:
+                        while ctx.pending():
+                            ctx.iteration(False)
+                        time.sleep(0.01)
+                    self.assertTrue(eval_started.is_set())
+                    # Exchange must NOT start before evaluate_javascript_finish completes.
+                    self.assertNotIn("exchange", order)
+                    eval_finish_cb["run"]()
+                    clear_done.set()
+                    worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(clear_done.is_set())
+                self.assertLess(order.index("clear_finished"), order.index("exchange"))
                 self.assertIsNone(desktop._pending_signin_payload())
                 self.assertFalse(desktop.login_busy)
+
+            # Clear failure must abort before exchange_code starts.
+            for mode in ("submit_error", "finish_error"):
+                eval_started.clear()
+                eval_finish_cb.clear()
+                order.clear()
+                desktop.view = ControlledView(mode)
+                desktop.login_busy = True
+                with (
+                    patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
+                    patch("webbrowser.open", return_value=True),
+                    patch.object(ChatGPTPlanClient, "exchange_code", side_effect=AssertionError("exchange must not start when clear fails")),
+                    patch.object(GLib.MainContext, "is_owner", return_value=False),
+                ):
+                    w_fail = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, f"clear-fail-{mode}"), daemon=True)
+                    w_fail.start()
+                    self._wait_until(lambda: desktop._pending_signin_payload(f"clear-fail-{mode}") is not None)
+                    cb_fail = f"{callback_holder['redirect_uri']}?state={callback_holder['state']}&code=syn-code&client_id=oaiapp_1"
+                    with self._no_proxy_get(cb_fail) as resp:
+                        self.assertEqual(resp.status, 200)
+                    ctx = GLib.MainContext.default()
+                    deadline = time.monotonic() + 3.0
+                    while w_fail.is_alive() and time.monotonic() < deadline:
+                        while ctx.pending():
+                            ctx.iteration(False)
+                        if "run" in eval_finish_cb:
+                            fn = eval_finish_cb.pop("run")
+                            fn()
+                        time.sleep(0.01)
+                    w_fail.join(timeout=3.0)
+                    self.assertFalse(w_fail.is_alive())
+                    self.assertNotIn("exchange", order)
         finally:
             release_first_launch.set()
+            desktop._account_executor.shutdown(wait=True)
+
+    def test_pending_signin_early_setup_failure_closes_listener(self):
+        from lecture_atlas.providers import _start_loopback_callback as real_start
+
+        vault = AccountVault(self.root / "early-fail-vault", store=MemoryStore())
+        desktop, _events = self._make_bare_desktop(vault)
+        servers: list = []
+
+        def capturing_start(state):
+            srv, redir, res = real_start(state)
+            servers.append(srv)
+            return srv, redir, res
+
+        try:
+            with (
+                patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
+                patch.object(vault, "host_id", side_effect=OSError("vault unreadable")),
+                patch("webbrowser.open", side_effect=AssertionError("browser must not open on setup failure")),
+            ):
+                desktop._handle_connect_chatgpt(0, None, "early-fail")
+            self.assertEqual(len(servers), 1)
+            self._wait_until(lambda: servers[0].fileno() == -1)
+        finally:
             desktop._account_executor.shutdown(wait=True)
 
     def test_pending_signin_retry_after_exchange_failure_ignores_stale_state(self):

@@ -95,6 +95,7 @@ class _NonPersistentClipboardOwner:
     def __init__(self):
         self._text = ""
         self._owner = None
+        self._owns = False
 
     def _ensure_owner(self):
         if self._owner is not None:
@@ -113,26 +114,32 @@ class _NonPersistentClipboardOwner:
 
     def _on_clear(self, _widget, _event):
         self._text = ""
-        return True
+        self._owns = False
+        # Return False so GTK's default handler clears its ownership tracking.
+        return False
 
     def copy_text(self, text: str) -> bool:
         owner = self._ensure_owner()
         self._text = text
         if not Gtk.selection_owner_set(owner, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME):
             self._text = ""
+            self._owns = False
             return False
+        self._owns = True
         return True
 
     def clear(self):
         self._text = ""
-        if self._owner is not None:
-            Gtk.selection_remove_all(self._owner)
+        owner = self._owner
+        self._owner = None
+        if owner is not None:
+            if self._owns:
+                Gtk.selection_remove_all(owner)
+                self._owns = False
+            owner.destroy()
 
     def destroy(self):
         self.clear()
-        if self._owner is not None:
-            self._owner.destroy()
-            self._owner = None
 
 
 class Desktop:
@@ -246,7 +253,11 @@ class Desktop:
             self.import_thread.start()
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
-            self.notify("chatgpt_signin_state", self._pending_signin_payload())
+            self.notify(
+                "chatgpt_signin_state",
+                self._pending_signin_payload(),
+                attempt_seq=self._current_signin_seq(),
+            )
         elif action == "select_account":
             self._submit_account_op(self._handle_select_account, message.get("id"))
         elif action == "select_model":
@@ -459,6 +470,10 @@ class Desktop:
             self._signin_seq += 1
             return self._signin_seq
 
+    def _current_signin_seq(self) -> int:
+        with self._signin_lock:
+            return self._signin_seq
+
     def _active_pending_signin(self, attempt_id: str | None = None) -> dict | None:
         with self._signin_lock:
             pending = self._pending_signin
@@ -517,7 +532,7 @@ class Desktop:
 
         Thread(target=_close_server, daemon=True).start()
 
-    def _sync_notify_clear(self, attempt_id: str, attempt_seq: int, timeout: float = 1.5):
+    def _sync_notify_clear(self, attempt_id: str, attempt_seq: int, timeout: float = 1.5) -> bool:
         payload = json.dumps(
             {
                 "event": "chatgpt_signin_cleared",
@@ -532,21 +547,25 @@ class Desktop:
         if self._closing or view is None or not hasattr(view, "evaluate_javascript"):
             if owner is not None:
                 GLib.idle_add(lambda: (owner.clear(), False)[1])
-            self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id, attempt_seq=attempt_seq)
-            return
+            return False
         main_context = GLib.MainContext.default()
         if main_context.is_owner():
             if owner is not None:
                 owner.clear()
-            view.evaluate_javascript(script, -1)
-            return
+            try:
+                view.evaluate_javascript(script, -1)
+                return True
+            except Exception:
+                return False
         done = Event()
+        outcome = {"ok": False}
 
         def _on_eval_done(webview, res, _user_data):
             try:
                 webview.evaluate_javascript_finish(res)
+                outcome["ok"] = True
             except Exception:
-                pass
+                outcome["ok"] = False
             finally:
                 done.set()
 
@@ -563,12 +582,16 @@ class Desktop:
             return False
 
         GLib.idle_add(_deliver)
-        done.wait(timeout=timeout)
+        return done.wait(timeout=timeout) and outcome["ok"] and not self._closing
 
-    def _launch_browser_async(self, attempt_id: str, attempt_seq: int, auth_url: str, *, initial: bool):
+    def _launch_browser_async(self, attempt_id: str, attempt_seq: int, *, initial: bool):
         def _runner():
+            # Look up the live desktop address right before opening so ended attempts never launch.
+            active = self._active_pending_signin(attempt_id)
+            if not active:
+                return
             try:
-                safe_url = _safe_pending_auth_url(auth_url)
+                safe_url = _safe_pending_auth_url(active["auth_url"])
                 opened = bool(webbrowser.open(safe_url))
             except Exception:
                 opened = False
@@ -632,7 +655,6 @@ class Desktop:
         self._launch_browser_async(
             active["attempt_id"],
             active["attempt_seq"],
-            active["auth_url"],
             initial=False,
         )
 
@@ -694,6 +716,24 @@ class Desktop:
             nonce = secrets.token_urlsafe(24)
             verifier, challenge = make_pkce_pair()
             server, redirect_uri, callback_result = _start_loopback_callback(state)
+            # Claim listener cleanup immediately so failures before activation still close it.
+            pending_record = {
+                "attempt_id": attempt_id,
+                "attempt_seq": attempt_seq,
+                "auth_url": "",
+                "deadline": 0.0,
+                "open_failed": False,
+                "server": server,
+                "callback_result": callback_result,
+                "shutdown_started": False,
+            }
+            if hasattr(server, "RequestHandlerClass"):
+                server.RequestHandlerClass.timeout = 2.0
+            if hasattr(server, "socket"):
+                try:
+                    server.socket.settimeout(0.5)
+                except OSError:
+                    pass
             # Omit id_token_hint at source so the same outbound URL is safe to display and copy.
             auth_url = _safe_pending_auth_url(
                 client.build_authorize_url(
@@ -707,22 +747,14 @@ class Desktop:
                 )
             )
             deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
-            pending_record = {
-                "attempt_id": attempt_id,
-                "attempt_seq": attempt_seq,
-                "auth_url": auth_url,
-                "deadline": deadline,
-                "open_failed": False,
-                "server": server,
-                "callback_result": callback_result,
-                "shutdown_started": False,
-            }
+            pending_record["auth_url"] = auth_url
+            pending_record["deadline"] = deadline
             with self._signin_lock:
                 if self._closing:
                     raise ProviderError("Sign-in cancelled because Lecture Atlas is closing.")
                 self._pending_signin = pending_record
             self._idle_notify_signin_state(attempt_id)
-            self._launch_browser_async(attempt_id, attempt_seq, auth_url, initial=True)
+            self._launch_browser_async(attempt_id, attempt_seq, initial=True)
             start_disconnect_epoch = self._disconnect_epochs.get(existing_id, 0) if existing_id else 0
             remaining = max(0.0, deadline - time.monotonic())
             try:
@@ -732,10 +764,14 @@ class Desktop:
                     timeout=remaining,
                 )
             finally:
-                # Finish clearing the field and disabling actions before starting token exchange.
+                # Require confirmed clearance before starting token exchange.
                 self._clear_pending_signin(attempt_id)
-                self._sync_notify_clear(attempt_id, attempt_seq)
+                cleared_ok = self._sync_notify_clear(attempt_id, attempt_seq)
                 cleared = True
+            if not cleared_ok:
+                if self._closing:
+                    raise ProviderError("Sign-in cancelled because Lecture Atlas is closing.")
+                raise ProviderError("Could not clear the sign-in address before completing sign-in. Start a fresh attempt.")
             try:
                 secret_record, identity = client.exchange_code(
                     client_id=issued_client_id,
