@@ -32,12 +32,21 @@ from .providers import (
 )
 from .redaction import (
     JOINT_AUDIO_CLIP_INSTRUCTIONS,
+    RECONSTRUCTION_INSTRUCTIONS,
     RedactedPreview,
     RedactionOptions,
     build_preview,
     is_redaction_placeholder,
     redact_text,
     verify_consent_digest,
+)
+from .reconstruction import (
+    RECONSTRUCTION_LABEL,
+    ReconstructedStep,
+    ReconstructionCandidate,
+    SourceAnchor,
+    filter_for_surface,
+    validate_reconstruction,
 )
 from .vault import AccountVault
 
@@ -928,6 +937,240 @@ def _validate_note_item(
     return cleaned, issues
 
 
+def _build_source_anchor(
+    raw_anchor: object,
+    by_id: dict[int, dict],
+    order_index: dict[int, int],
+    seconds: float | None,
+    conflict_pids: set[int],
+    *,
+    field_label: str,
+) -> tuple[SourceAnchor | None, dict | None, list[str]]:
+    if raw_anchor is None:
+        return None, None, []
+    if not isinstance(raw_anchor, dict):
+        return None, None, [f"{field_label} must be an object."]
+    pid = raw_anchor.get("passage_id")
+    quote_raw = str(raw_anchor.get("quote", "")).strip()
+    expr_raw = str(raw_anchor.get("expression", "")).strip()
+    anchor_id = str(raw_anchor.get("anchor_id", "")).strip()
+    example_id = str(raw_anchor.get("example_id", "")).strip()
+
+    span_issues: list[str] = []
+    span_info: dict | None = None
+    verified_span = False
+    resolved_order = -1
+    start_time = raw_anchor.get("start")
+    end_time = raw_anchor.get("end")
+    is_gap_only = bool(raw_anchor.get("is_gap_only", False))
+    is_redacted = bool(raw_anchor.get("is_redacted", False)) or is_redaction_placeholder(f"{expr_raw} {quote_raw}")
+    has_conflict = bool(raw_anchor.get("has_conflict", False))
+    is_clear = bool(raw_anchor.get("is_clear", True))
+
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid in by_id:
+        passage = by_id[pid]
+        resolved_order = order_index[pid]
+        if pid in conflict_pids:
+            has_conflict = True
+        if _passage_supports_gap(passage):
+            is_gap_only = True
+        cleaned_span, span_issues = _validate_span(
+            {
+                "passage_id": pid,
+                "start": start_time,
+                "end": end_time,
+                "quote": quote_raw,
+            },
+            by_id,
+            order_index,
+            seconds,
+            label=field_label,
+        )
+        cleaned_span.pop("order", None)
+        verified_span = bool(cleaned_span.get("verified"))
+        start_time = cleaned_span.get("start")
+        end_time = cleaned_span.get("end")
+        span_info = {
+            "anchor_id": anchor_id,
+            "example_id": example_id,
+            "expression": expr_raw,
+            "passage_id": pid,
+            "start": start_time,
+            "end": end_time,
+            "quote": quote_raw,
+            "verified": verified_span,
+        }
+        if not verified_span:
+            is_clear = False
+    else:
+        is_clear = False
+        span_issues.append(f"{field_label} does not reference an existing lecture passage.")
+
+    anchor = SourceAnchor(
+        anchor_id=anchor_id,
+        example_id=example_id,
+        order=resolved_order,
+        expression=expr_raw,
+        quote=quote_raw,
+        is_clear=is_clear,
+        has_conflict=has_conflict,
+        is_redacted=is_redacted,
+        is_gap_only=is_gap_only,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    return anchor, span_info, span_issues
+
+
+def _validate_reconstructions(
+    raw_reconstructions: object,
+    by_id: dict[int, dict],
+    order_index: dict[int, int],
+    seconds: float | None,
+    *,
+    conflict_pids: set[int],
+    valid_section_ids: set[str],
+    default_section_id: str,
+    include_reconstruction: bool,
+) -> list[dict]:
+    if not isinstance(raw_reconstructions, list):
+        return []
+    validated: list[dict] = []
+    for r_idx, raw_rec in enumerate(raw_reconstructions):
+        if not isinstance(raw_rec, dict):
+            continue
+        rec_id = re.sub(
+            r"[^a-zA-Z0-9_-]+",
+            "-",
+            str(raw_rec.get("id", f"rec-{r_idx + 1}")).strip(),
+        ).strip("-") or f"rec-{r_idx + 1}"
+        sec_ref = str(raw_rec.get("section_id", "")).strip()
+        if sec_ref not in valid_section_ids:
+            sec_ref = default_section_id
+        example_id = str(raw_rec.get("example_id", "")).strip()
+        gap_id = str(raw_rec.get("gap_id", "")).strip()
+
+        start_anchor, start_info, start_issues = _build_source_anchor(
+            raw_rec.get("start_anchor"),
+            by_id,
+            order_index,
+            seconds,
+            conflict_pids,
+            field_label=f"Reconstruction {r_idx + 1} start anchor",
+        )
+        end_anchor, end_info, end_issues = _build_source_anchor(
+            raw_rec.get("end_anchor"),
+            by_id,
+            order_index,
+            seconds,
+            conflict_pids,
+            field_label=f"Reconstruction {r_idx + 1} end anchor",
+        )
+
+        raw_steps = raw_rec.get("steps") if isinstance(raw_rec.get("steps"), list) else []
+        steps: list[ReconstructedStep] = []
+        for s_idx, st in enumerate(raw_steps):
+            if not isinstance(st, dict):
+                continue
+            raw_src_ids = st.get("source_anchor_ids") or ()
+            src_ids = tuple(str(x) for x in raw_src_ids) if isinstance(raw_src_ids, (list, tuple)) else (str(raw_src_ids),)
+            raw_premises = st.get("declared_premises") or ()
+            premises = tuple(str(x) for x in raw_premises) if isinstance(raw_premises, (list, tuple)) else (str(raw_premises),)
+            steps.append(
+                ReconstructedStep(
+                    step_id=str(st.get("step_id", f"s-{s_idx + 1}")).strip(),
+                    expression=str(st.get("expression", "")),
+                    label=str(st.get("label", RECONSTRUCTION_LABEL)),
+                    quote=st.get("quote"),
+                    start_time=st.get("start_time"),
+                    end_time=st.get("end_time"),
+                    timestamp=st.get("timestamp"),
+                    source_anchor_ids=src_ids,
+                    verified=bool(st.get("verified", False)),
+                    verification_badge=st.get("verification_badge"),
+                    attribution=st.get("attribution"),
+                    declared_premises=premises,
+                )
+            )
+
+        raw_targets = raw_rec.get("revision_targets") or ()
+        revision_targets = (
+            tuple(str(t) for t in raw_targets)
+            if isinstance(raw_targets, (list, tuple))
+            else (str(raw_targets),)
+        )
+        raw_unsupported = raw_rec.get("unsupported_premises") or ()
+        unsupported_premises = (
+            tuple(str(p) for p in raw_unsupported)
+            if isinstance(raw_unsupported, (list, tuple))
+            else (str(raw_unsupported),)
+        )
+
+        candidate = ReconstructionCandidate(
+            example_id=example_id,
+            gap_id=gap_id,
+            gap_preserved=bool(raw_rec.get("gap_preserved", True)),
+            start_anchor=start_anchor,
+            end_anchor=end_anchor,
+            steps=tuple(steps),
+            known_inputs_separate=bool(raw_rec.get("known_inputs_separate", True)),
+            hideable=bool(raw_rec.get("hideable", True)),
+            lecture_account_unchanged=bool(raw_rec.get("lecture_account_unchanged", True)),
+            revision_targets=revision_targets,
+            is_complete_proof=bool(raw_rec.get("is_complete_proof", False)),
+            reconstructs_missing_example=bool(raw_rec.get("reconstructs_missing_example", False)),
+            unsupported_premises=unsupported_premises,
+        )
+
+        result = validate_reconstruction(candidate)
+        notes_steps = filter_for_surface(result, "notes") if include_reconstruction else ()
+        issues = [
+            {"code": issue.code, "message": issue.message, "field": issue.field}
+            for issue in result.issues
+        ]
+        for msg in (*start_issues, *end_issues):
+            issues.append({"code": "span_verification_failed", "message": msg, "field": "anchor"})
+        if not include_reconstruction:
+            issues.append(
+                {
+                    "code": "reconstruction_not_enabled",
+                    "message": "Reconstruction was not enabled during review.",
+                    "field": "include_reconstruction",
+                }
+            )
+
+        allowed = bool(include_reconstruction and result.allowed and not start_issues and not end_issues and notes_steps)
+        validated.append(
+            {
+                "id": rec_id,
+                "section_id": sec_ref,
+                "example_id": example_id,
+                "gap_id": gap_id,
+                "label": result.label,
+                "allowed": allowed,
+                "preserve_gap": True,
+                "hideable": True,
+                "structural_only": result.structural_only,
+                "verification_scope": result.verification_scope,
+                "mathematical_correctness": result.mathematical_correctness,
+                "known_inputs": {
+                    "start": start_info,
+                    "end": end_info,
+                },
+                "steps": [
+                    {
+                        "step_id": st.step_id,
+                        "expression": st.expression,
+                        "label": st.label,
+                    }
+                    for st in (notes_steps if allowed else ())
+                ],
+                "issues": issues if not allowed else [],
+            }
+        )
+    return validated
+
+
 def validate_study_notes(
     raw: dict,
     passages: list[dict],
@@ -937,6 +1180,7 @@ def validate_study_notes(
     coverage: dict | None = None,
     excluded_ranges: list[dict] | None = None,
     default_attribution: str = "paraphrase",
+    include_reconstruction: bool = False,
 ) -> tuple[dict, dict]:
     """Validate structured study notes document and return (document, matching_map_data)."""
     if not isinstance(raw, dict):
@@ -1050,6 +1294,8 @@ def validate_study_notes(
     for f_idx, f in enumerate(raw.get("formula_sheet", []) if isinstance(raw.get("formula_sheet"), list) else []):
         if not isinstance(f, dict):
             continue
+        if f.get("is_reconstruction") or RECONSTRUCTION_LABEL.lower() in str(f.get("label", "")).lower():
+            continue
         math_obj, math_issues = validate_math_ast(f.get("math"))
         if math_obj is None or math_issues:
             continue
@@ -1088,6 +1334,8 @@ def validate_study_notes(
         text = str(ch.get("text", "")).strip()
         if not text:
             continue
+        if ch.get("is_reconstruction") or RECONSTRUCTION_LABEL.lower() in text.lower():
+            continue
         if text.endswith("?") or _QUESTION_START_RE.match(text):
             continue
         sources = []
@@ -1117,6 +1365,26 @@ def validate_study_notes(
     if not cleaned_sections and not map_data["nodes"]:
         raise ValueError("Study notes contained no sections or concepts. Existing notes were kept.")
 
+    conflict_pids = {int(cf["passage_id"]) for cf in cleaned_conflicts}
+    effective_reconstruction = bool(include_reconstruction) and mode in ("notes", "notes_text_only")
+    validated_reconstructions = _validate_reconstructions(
+        raw.get("reconstructions", []),
+        by_id,
+        order_index,
+        seconds,
+        conflict_pids=conflict_pids,
+        valid_section_ids=valid_section_ids,
+        default_section_id=cleaned_sections[0]["id"] if cleaned_sections else "",
+        include_reconstruction=effective_reconstruction,
+    )
+    recs_by_section: dict[str, list[dict]] = {}
+    for rec in validated_reconstructions:
+        recs_by_section.setdefault(rec["section_id"], []).append(rec)
+    for sec in cleaned_sections:
+        sec_recs = recs_by_section.get(sec["id"], [])
+        if sec_recs:
+            sec["reconstructions"] = sec_recs
+
     label = {
         "notes": "Audio + transcript",
         "notes_text_only": "Transcript only",
@@ -1129,6 +1397,8 @@ def validate_study_notes(
         "concept_relations": cleaned_relations,
         "sections": cleaned_sections,
         "conflicts": cleaned_conflicts,
+        "reconstructions": validated_reconstructions,
+        "reconstructions_enabled": effective_reconstruction,
         "formula_sheet": cleaned_formulas,
         "learning_checklist": cleaned_checklist,
         "excluded_ranges": list(excluded_ranges or []),
@@ -1230,6 +1500,7 @@ def prepare_notes_consent_preview(
     max_clip_seconds: float = 28.0,
     overlap_seconds: float = 2.0,
     compute_hashes: bool = True,
+    include_reconstruction: bool = False,
 ) -> RedactedPreview:
     """Build exact pre-send review binding both outgoing text and actual audio clip bytes."""
     lecture = library.get_lecture(lecture_id)
@@ -1279,6 +1550,7 @@ def prepare_notes_consent_preview(
         endpoint=endpoint,
         model=model,
         mode=mode,
+        include_reconstruction=bool(include_reconstruction) and mode in ("notes", "notes_text_only"),
         audio_clips=clips,
         excluded_ranges=excluded_ranges,
         ambiguous_cuts=ambiguous_cuts,
@@ -1303,6 +1575,7 @@ def run_study_notes(
     expected_model: str = "",
     voice_permission_confirmed: bool = False,
     sharing_confirmed: bool = False,
+    include_reconstruction: bool = False,
     gemma_model_path: str = "",
     gemma_mmproj_path: str = "",
     llama_server_bin: str = "",
@@ -1322,6 +1595,7 @@ def run_study_notes(
     seconds = lecture.get("seconds")
     options = RedactionOptions.from_dict(redaction_options)
 
+    effective_reconstruction = bool(include_reconstruction) and mode in ("notes", "notes_text_only")
     preview = prepare_notes_consent_preview(
         library,
         lecture_id,
@@ -1335,6 +1609,7 @@ def run_study_notes(
         max_clip_seconds=max_clip_seconds,
         overlap_seconds=overlap_seconds,
         compute_hashes=True,
+        include_reconstruction=effective_reconstruction,
     )
     verify_consent_digest(
         lecture_id,
@@ -1345,6 +1620,7 @@ def run_study_notes(
         endpoint=expected_endpoint,
         model=expected_model,
         mode=mode,
+        include_reconstruction=effective_reconstruction,
         audio_clips=preview.audio_clips,
         excluded_ranges=preview.excluded_ranges,
     )
@@ -1466,7 +1742,10 @@ def run_study_notes(
                     for pid in clip["passage_ids"]
                     if pid in redacted_by_id
                 ]
-                clip_prompt = build_clip_prompt(JOINT_AUDIO_CLIP_INSTRUCTIONS, clip, aligned)
+                clip_instructions = JOINT_AUDIO_CLIP_INSTRUCTIONS + (
+                    RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else ""
+                )
+                clip_prompt = build_clip_prompt(clip_instructions, clip, aligned)
                 wav_bytes = extract_clip_wav_bytes(audio_path, clip["start"], clip["end"])
                 try:
                     reply = client.analyze_clip(
@@ -1496,6 +1775,7 @@ def run_study_notes(
                 mode="notes",
                 coverage=coverage,
                 excluded_ranges=list(preview.excluded_ranges),
+                include_reconstruction=effective_reconstruction,
             )
             return library.save_study_notes(
                 lecture_id,
@@ -1537,6 +1817,7 @@ def run_study_notes(
             seconds,
             mode="notes_text_only",
             coverage=coverage,
+            include_reconstruction=effective_reconstruction,
         )
         return library.save_study_notes(
             lecture_id,

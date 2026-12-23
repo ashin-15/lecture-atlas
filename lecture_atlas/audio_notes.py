@@ -776,6 +776,8 @@ def merge_clip_results(
     seen_checklist: set[str] = set()
     conflicts: list[dict] = []
     seen_conflicts: set[str] = set()
+    reconstructions: list[dict] = []
+    seen_reconstructions: set[str] = set()
 
     for result in clip_results:
         for c in result.get("concepts", []) if isinstance(result.get("concepts"), list) else []:
@@ -847,7 +849,19 @@ def merge_clip_results(
             seen_conflicts.add(cfk)
             conflicts.append(cf)
 
-    return {
+        for rec in result.get("reconstructions", []) if isinstance(result.get("reconstructions"), list) else []:
+            if not isinstance(rec, dict):
+                continue
+            rec_id = str(rec.get("id", "")).strip()
+            ex_id = str(rec.get("example_id", "")).strip()
+            gap_id = str(rec.get("gap_id", "")).strip()
+            rk = f"{rec_id}|{ex_id}|{gap_id}"
+            if rk in seen_reconstructions:
+                continue
+            seen_reconstructions.add(rk)
+            reconstructions.append(rec)
+
+    merged = {
         "label": label,
         "concepts": concepts,
         "concept_relations": relations,
@@ -857,3 +871,6 @@ def merge_clip_results(
         "conflicts": conflicts,
         "coverage": coverage,
     }
+    if reconstructions:
+        merged["reconstructions"] = reconstructions
+    return merged

@@ -6,6 +6,8 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
+from .reconstruction import RECONSTRUCTION_LABEL
+
 MAPPER_INSTRUCTIONS = (
     "Return ONLY valid JSON matching the schema below. Stay strictly faithful to the lecture text. "
     "Do NOT invent claims, links, tutoring questions, or quizzes. Preserve lecturer caveats, "
@@ -82,6 +84,27 @@ JOINT_AUDIO_CLIP_INSTRUCTIONS = (
     "A skipped board step is a \"gap\", not automatically inaudible. "
     "Use ONLY the provided passage_ids and verbatim quotes; never guess timestamps.\n"
     + STUDY_NOTES_INSTRUCTIONS
+)
+
+RECONSTRUCTION_INSTRUCTIONS = (
+    f"\nOptional bounded reconstruction (Notes only, labeled {RECONSTRUCTION_LABEL!r}): "
+    "You may propose short algebraic bridge steps in \"reconstructions\" ONLY between two clear, "
+    "unambiguous, distinct, chronologically ordered source-backed expressions of the same worked example "
+    "where an intermediate step was skipped or missing. Always keep the original gap item intact. "
+    "Do NOT reconstruct an entire proof, invent a missing example, guess unheard premises, "
+    "bridge unclear/conflicting/redacted expressions, or put reconstructed steps into concepts, "
+    "formula_sheet, learning_checklist, or quotes/timestamps. "
+    f"Every step must carry exact label {RECONSTRUCTION_LABEL!r} and no quote, timestamp, "
+    "source_anchor_ids, verification badge, or speaker attribution.\n"
+    'Reconstruction schema addition: {"reconstructions": [{"id": str, "section_id": str, '
+    '"example_id": str, "gap_id": str, "gap_preserved": true, '
+    '"start_anchor": {"anchor_id": str, "example_id": str, "passage_id": int, "expression": str, "quote": str, '
+    '"start": float|null, "end": float|null, "is_clear": bool, "has_conflict": bool}, '
+    '"end_anchor": {"anchor_id": str, "example_id": str, "passage_id": int, "expression": str, "quote": str, '
+    '"start": float|null, "end": float|null, "is_clear": bool, "has_conflict": bool}, '
+    '"steps": [{"step_id": str, "expression": str, "label": "'
+    + RECONSTRUCTION_LABEL
+    + '", "declared_premises": [str]}]}]}'
 )
 
 REDACTION_PLACEHOLDER_RE = re.compile(
@@ -204,6 +227,7 @@ class RedactedPreview:
     audio_seconds: float = 0.0
     estimated_cost: str = "$0 · offline"
     retention_note: str = "Local only · zero retention · request logging disabled"
+    include_reconstruction: bool = False
 
     def to_dict(self) -> dict:
         data = {
@@ -215,6 +239,7 @@ class RedactedPreview:
             "sha256": self.sha256,
             "redacted_counts": self.redacted_counts,
             "include_explanations": self.include_explanations,
+            "include_reconstruction": self.include_reconstruction,
             "mode": self.mode,
         }
         if self.mode in ("notes", "notes_text_only", "notes_offline"):
@@ -280,6 +305,7 @@ def build_preview(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    include_reconstruction: bool = False,
     mode: str = "",
     audio_clips: list[dict] | None = None,
     excluded_ranges: list[dict] | None = None,
@@ -290,6 +316,7 @@ def build_preview(
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     effective_mode = mode or ("explain" if include_explanations else "map")
+    effective_reconstruction = bool(include_reconstruction) and effective_mode in ("notes", "notes_text_only")
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
     redacted_rows: list[RedactedPassage] = []
     formatted_lines: list[str] = []
@@ -316,8 +343,10 @@ def build_preview(
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
     if effective_mode == "notes":
-        instructions = JOINT_AUDIO_CLIP_INSTRUCTIONS
-    elif effective_mode in ("notes_text_only", "notes_offline"):
+        instructions = JOINT_AUDIO_CLIP_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
+    elif effective_mode == "notes_text_only":
+        instructions = STUDY_NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
+    elif effective_mode == "notes_offline":
         instructions = STUDY_NOTES_INSTRUCTIONS
     elif effective_mode == "explain":
         instructions = EXPLANATION_INSTRUCTIONS
@@ -339,6 +368,7 @@ def build_preview(
         endpoint=endpoint,
         model=model,
         include_explanations=include_explanations,
+        include_reconstruction=effective_reconstruction,
         mode=effective_mode,
         audio_clips=clips_tuple,
         excluded_ranges=excl_tuple,
@@ -351,6 +381,7 @@ def build_preview(
         sha256=digest,
         redacted_counts=totals,
         include_explanations=include_explanations,
+        include_reconstruction=effective_reconstruction,
         mode=effective_mode,
         audio_clips=clips_tuple,
         excluded_ranges=excl_tuple,
@@ -384,6 +415,7 @@ def compute_consent_digest(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    include_reconstruction: bool = False,
     mode: str = "",
     audio_clips: tuple[dict, ...] = (),
     excluded_ranges: tuple[dict, ...] = (),
@@ -395,9 +427,10 @@ def compute_consent_digest(
         payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}".encode("utf-8")
     else:
         audio_sig = _audio_binding_bytes(audio_clips, excluded_ranges)
+        rec_flag = "rec:1" if include_reconstruction else "rec:0"
         payload = (
             f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0"
-            f"{effective_mode}\0{audio_sig}\0{outgoing_text}"
+            f"{effective_mode}\0{rec_flag}\0{audio_sig}\0{outgoing_text}"
         ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -412,6 +445,7 @@ def verify_consent_digest(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    include_reconstruction: bool = False,
     mode: str = "",
     audio_clips: tuple[dict, ...] = (),
     excluded_ranges: tuple[dict, ...] = (),
@@ -424,6 +458,7 @@ def verify_consent_digest(
         endpoint=endpoint,
         model=model,
         include_explanations=include_explanations,
+        include_reconstruction=include_reconstruction,
         mode=mode,
         audio_clips=audio_clips,
         excluded_ranges=excluded_ranges,

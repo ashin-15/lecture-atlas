@@ -15,6 +15,7 @@ let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog
 let currentMap = null, currentNotes = null, contextTab = 'timeline';
 let gemmaStatus = { ready: false, missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'] };
 let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
+const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
 let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
@@ -762,6 +763,61 @@ function renderStudyNotes() {
       (it.issues || []).forEach(issue => box.append(element('small', issue, 'warn-text')));
       secEl.append(box);
     });
+
+    const recs = Array.isArray(sec.reconstructions) ? sec.reconstructions : [];
+    recs.forEach(rec => {
+      if (!rec.allowed || !Array.isArray(rec.steps) || !rec.steps.length) {
+        const withheldBox = element('div', null, 'notes-rec-withheld');
+        withheldBox.append(element('span', 'Gap preserved · AI reconstruction withheld', 'notes-rec-scope'));
+        secEl.append(withheldBox);
+        return;
+      }
+      const key = `${chapter ? chapter.id : 0}:${rec.id}`;
+      const isHidden = hiddenReconstructions.has(key);
+      const card = element('aside', null, 'notes-reconstruction' + (isHidden ? ' collapsed' : ''));
+      card.setAttribute('aria-label', rec.label || 'AI reconstruction · not spoken');
+      card.dataset.recId = rec.id;
+
+      const rHead = element('div', null, 'notes-rec-head');
+      const badges = element('div', null, 'notes-rec-badges');
+      badges.append(element('span', rec.label || 'AI reconstruction · not spoken', 'notes-rec-badge'));
+      badges.append(element('span', 'Structural check only · math not verified', 'notes-rec-scope'));
+      const toggle = element('button', isHidden ? 'Show reconstruction' : 'Hide reconstruction', 'notes-rec-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(!isHidden));
+      toggle.onclick = () => {
+        if (hiddenReconstructions.has(key)) hiddenReconstructions.delete(key);
+        else hiddenReconstructions.add(key);
+        renderStudyNotes();
+      };
+      rHead.append(badges, toggle);
+      card.append(rHead);
+
+      const ki = rec.known_inputs || {};
+      if (ki.start?.expression || ki.end?.expression) {
+        const inputsBox = element('div', null, 'notes-rec-inputs');
+        inputsBox.append(element('strong', 'Known source inputs'));
+        if (ki.start?.expression) {
+          inputsBox.append(element('div', `From: ${ki.start.expression}`, 'notes-rec-input-line'));
+        }
+        if (ki.end?.expression) {
+          inputsBox.append(element('div', `To: ${ki.end.expression}`, 'notes-rec-input-line'));
+        }
+        card.append(inputsBox);
+      }
+
+      if (!isHidden) {
+        const stepList = element('ol', null, 'notes-rec-steps');
+        rec.steps.forEach(st => {
+          const li = element('li', st.expression);
+          li.dataset.stepId = st.step_id || '';
+          stepList.append(li);
+        });
+        card.append(stepList);
+      }
+      secEl.append(card);
+    });
+
     items.push(secEl);
   });
 
@@ -1254,6 +1310,10 @@ function requestNotesPreview() {
   $('#voice-permission-gate').hidden = mode !== 'notes';
   const showShare = mode === 'notes_text_only' && needsSharingConfirm(acct);
   $('#notes-sharing-gate').hidden = !showShare;
+  const allowRecUi = mode !== 'notes_offline';
+  $('#reconstruction-gate').hidden = !allowRecUi;
+  if (!allowRecUi) $('#include-reconstruction').checked = false;
+  const includeReconstruction = allowRecUi && $('#include-reconstruction').checked;
 
   let provider = acct?.provider || '';
   let accountId = acct?.id || '';
@@ -1280,6 +1340,7 @@ function requestNotesPreview() {
     endpoint,
     model,
     acct,
+    include_reconstruction: includeReconstruction,
   };
   $('#notes-dest').textContent = mode === 'notes'
     ? 'Destination: App-managed offline Gemma 4 E4B (llama-server bound to 127.0.0.1, --offline, --log-disable)'
@@ -1307,6 +1368,7 @@ function requestNotesPreview() {
     provider,
     endpoint,
     model,
+    include_reconstruction: includeReconstruction,
   });
 }
 
@@ -1314,12 +1376,13 @@ function openNotesConsentDialog() {
   if (!chapter) return;
   $('#confirm-voice').checked = false;
   $('#confirm-notes-sharing').checked = false;
+  $('#include-reconstruction').checked = false;
   $('#notes-progress-bar').hidden = true;
   requestNotesPreview();
   notesConsentDialog.showModal();
 }
 
-for (const sel of ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#nred-ids']) {
+for (const sel of ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#nred-ids', '#include-reconstruction']) {
   $(sel).onchange = requestNotesPreview;
 }
 $('#nred-custom').oninput = requestNotesPreview;
@@ -1358,6 +1421,7 @@ $('#approve-notes').onclick = () => {
     approved_sha256: preview.sha256,
     voice_permission_confirmed: $('#confirm-voice').checked,
     sharing_confirmed: $('#confirm-notes-sharing').checked,
+    include_reconstruction: Boolean(bound.include_reconstruction),
     request_id: reqId,
   });
 };

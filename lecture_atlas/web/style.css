@@ -176,6 +176,18 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .notes-item.gap, .notes-item.unclear, .notes-item.conflict, .notes-item.withheld { border: 1px dashed #945d32; background: #221b19; }
 .notes-item p { margin: 0; font-size: 14.5px; line-height: 1.58; color: var(--body); }
 .notes-item.gap p, .notes-item.unclear p, .notes-item.conflict p, .notes-item.withheld p { color: #ffcca0; }
+.notes-reconstruction { display: grid; gap: 9px; padding: 12px 14px; border: 1px dashed #285266; border-radius: 10px; background: #0c1926; }
+.notes-reconstruction.collapsed { gap: 7px; }
+.notes-rec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.notes-rec-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.notes-rec-badge { font: 600 10.5px/1.4 var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--accent); background: var(--tint); border: 1px solid #285266; border-radius: 5px; padding: 2px 7px; white-space: nowrap; }
+.notes-rec-scope { font-size: 11.5px; color: var(--muted); }
+.notes-rec-toggle { padding: 4px 10px; font-size: 12px; border-radius: 7px; background: var(--bg); }
+.notes-rec-inputs { display: grid; gap: 3px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(6, 9, 17, 0.45); font-size: 12.5px; color: var(--body); }
+.notes-rec-inputs strong { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-family: var(--mono); }
+.notes-rec-input-line { font-family: var(--mono); font-size: 12.5px; color: var(--ink); }
+.notes-rec-steps { margin: 0; padding-left: 20px; display: grid; gap: 5px; font-size: 14px; line-height: 1.5; color: var(--body); }
+.notes-rec-withheld { padding: 7px 10px; border-radius: 8px; border: 1px dashed var(--line); background: rgba(6, 9, 17, 0.35); }
 .notes-conflict-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; font-size: 12.5px; }
 .notes-conflict-box { padding: 8px 10px; border-radius: 7px; border: 1px solid #945d32; background: rgba(6, 9, 17, 0.35); color: var(--body); }
 .notes-revision { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }

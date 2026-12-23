@@ -992,6 +992,7 @@ class Desktop:
                 endpoint=str(message.get("endpoint", "")),
                 model=str(message.get("model", "")),
                 manual_exclusions=message.get("manual_exclusions"),
+                include_reconstruction=bool(message.get("include_reconstruction", False)),
                 compute_hashes=True,
             )
             payload = preview.to_dict()
@@ -1037,6 +1038,7 @@ class Desktop:
                 expected_model=str(message.get("expected_model", "")),
                 voice_permission_confirmed=bool(message.get("voice_permission_confirmed", False)),
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
+                include_reconstruction=bool(message.get("include_reconstruction", False)),
                 gemma_model_path=cfg["model_path"],
                 gemma_mmproj_path=cfg["mmproj_path"],
                 cancel_event=self._notes_cancel,
