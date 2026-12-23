@@ -43,6 +43,17 @@
           </div>
           <h1></h1>
           <div id="meta"></div>
+          <div class="heading-actions">
+            <button type="button" id="delete-class" class="danger-ghost" hidden>Delete class…</button>
+          </div>
+        </div>
+        <div id="empty-library" class="notes-empty empty-library" hidden>
+          <h3>Your library is empty</h3>
+          <p>Import a local audio recording or transcript to start a new class. Previously used course names stay available in Import.</p>
+          <div class="notes-banner-actions">
+            <button type="button" id="empty-import-btn" class="primary">Import</button>
+            <button type="button" id="empty-refresh-btn" hidden>Refresh library</button>
+          </div>
         </div>
         <div id="return-bar" class="return-bar" hidden>
           <span id="return-label"></span>
@@ -75,6 +86,18 @@
       <div id="concept-map" hidden></div>
     </aside>
   </div>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-desc">
+    <h1 id="delete-dialog-title"></h1>
+    <p id="delete-dialog-target" class="delete-target"></p>
+    <p id="delete-dialog-desc" class="delete-desc"></p>
+    <p id="delete-dialog-keep" class="delete-keep"></p>
+    <p id="delete-feedback" class="dialog-feedback" role="status" hidden></p>
+    <div class="actions">
+      <button type="button" id="cancel-delete">Cancel</button>
+      <button type="button" id="confirm-delete" class="danger">Delete class</button>
+    </div>
+  </dialog>
 
   <dialog id="import-dialog">
     <form id="details">

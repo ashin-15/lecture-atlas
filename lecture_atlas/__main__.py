@@ -159,6 +159,7 @@ class Desktop:
         self.import_thread = None
         self.map_busy = False
         self.notes_busy = False
+        self.delete_busy = False
         self._notes_cancel = Event()
         self.login_busy = False
         self.disconnect_busy = False
@@ -242,7 +243,7 @@ class Desktop:
         action = message.get("action")
 
         if action == "choose":
-            if self.job:
+            if self.job or self.delete_busy:
                 return
             self.pending = self.choose()
             if self.pending:
@@ -253,13 +254,15 @@ class Desktop:
                     day=date.today().isoformat(),
                     audio=self.pending.suffix.lower() in AUDIO,
                 )
-        elif action == "import" and self.pending and not self.job:
+        elif action == "import" and self.pending and not self.job and not self.delete_busy:
             # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None
             job = ImportJob()
             self.job = job
             self.import_thread = Thread(target=self.import_file, args=(path, message, job))
             self.import_thread.start()
+        elif action == "delete_lecture":
+            self._handle_delete_lecture(message)
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
             self.notify(
@@ -275,12 +278,15 @@ class Desktop:
                 str(message.get("mmproj_path", "")),
             )
         elif action == "preview_notes_consent":
+            if self.delete_busy:
+                self.notify("notes_consent_error", "Wait for class deletion to finish before creating study notes.")
+                return
             self._handle_preview_notes_consent(message)
         elif action == "run_study_notes":
-            if self.notes_busy or self.map_busy:
+            if self.notes_busy or self.map_busy or self.delete_busy:
                 self.notify(
                     "notes_error",
-                    "A study notes or mapping operation is already running.",
+                    "Another study notes, mapping or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -292,6 +298,9 @@ class Desktop:
             self._notes_cancel.set()
             self.notify("notes_progress", {"status": "cancelling", "message": "Cancelling… Preserving previous notes."})
         elif action == "toggle_checklist":
+            if self.delete_busy:
+                self.notify("notes_error", "Wait for class deletion to finish before updating the checklist.")
+                return
             self._handle_toggle_checklist(
                 message.get("lecture"),
                 str(message.get("item_id", "")),
@@ -344,6 +353,9 @@ class Desktop:
             if usage_url and not webbrowser.open(usage_url):
                 self.notify("account_error", f"Could not open browser. Visit {usage_url} to view ChatGPT usage.")
         elif action == "preview_consent":
+            if self.delete_busy:
+                self.notify("consent_error", "Wait for class deletion to finish before mapping.")
+                return
             self._handle_preview_consent(
                 message.get("lecture"),
                 message.get("options"),
@@ -355,10 +367,10 @@ class Desktop:
                 include_explanations=bool(message.get("include_explanations", False)),
             )
         elif action == "run_map":
-            if self.map_busy:
+            if self.map_busy or self.notes_busy or self.delete_busy:
                 self.notify(
                     "map_error",
-                    "A mapping or import operation is already running.",
+                    "A mapping, notes or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -366,10 +378,10 @@ class Desktop:
             self.map_busy = True
             self._start_critical_thread(self._handle_run_map, message)
         elif action == "import_prompt_pack":
-            if self.map_busy:
+            if self.map_busy or self.notes_busy or self.delete_busy:
                 self.notify(
                     "pack_error",
-                    "A mapping or import operation is already running.",
+                    "A mapping, notes or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -420,6 +432,125 @@ class Desktop:
             return False
 
         GLib.idle_add(_deliver)
+
+    def _busy_reason_for_delete(self) -> str | None:
+        if self.delete_busy:
+            return "Another class deletion is already in progress."
+        if self.job:
+            return "Wait for the current import and transcription to finish before deleting a class."
+        if self.map_busy:
+            return "Wait for mapping or Prompt Pack validation to finish before deleting a class."
+        if self.notes_busy:
+            return "Wait for study notes generation or cancellation to finish before deleting a class."
+        return None
+
+    def _idle_finish_delete(self, event, value=None, **details):
+        def _deliver():
+            self.delete_busy = False
+            if event == "lecture_deleted":
+                lid = details.get("lecture")
+                if lid is not None:
+                    self.approved_packs.pop(lid, None)
+            self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def _handle_delete_lecture(self, message: dict):
+        req_id = message.get("request_id")
+        raw_id = message.get("lecture")
+        if not isinstance(req_id, str) or not req_id.strip():
+            self.notify(
+                "delete_error",
+                "Invalid delete request.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            self.notify(
+                "delete_error",
+                "Invalid class identifier.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        expected_course = message.get("course")
+        expected_title = message.get("title")
+        expected_day = message.get("day")
+        expected_sample = message.get("sample")
+        if (
+            not isinstance(expected_course, str)
+            or not isinstance(expected_title, str)
+            or not isinstance(expected_day, str)
+            or not isinstance(expected_sample, bool)
+        ):
+            self.notify(
+                "delete_error",
+                "Missing class identity details for confirmation.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        busy = self._busy_reason_for_delete()
+        if busy:
+            self.notify(
+                "delete_error",
+                busy,
+                lecture=raw_id,
+                request_id=req_id,
+                status="busy",
+            )
+            return
+        self.delete_busy = True
+
+        def _worker():
+            try:
+                result = self.library.delete_lecture(
+                    raw_id,
+                    expected_course=expected_course,
+                    expected_title=expected_title,
+                    expected_day=expected_day,
+                    expected_sample=expected_sample,
+                )
+            except (ValueError, sqlite3.Error, OSError) as error:
+                self._idle_finish_delete(
+                    "delete_error",
+                    scrub_secrets(str(error)),
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="error",
+                )
+                return
+            status = result.get("status")
+            if status == "deleted":
+                self._idle_finish_delete(
+                    "lecture_deleted",
+                    result,
+                    lecture=raw_id,
+                    request_id=req_id,
+                )
+            elif status == "not_found":
+                self._idle_finish_delete(
+                    "delete_error",
+                    "This class was already removed from the library.",
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="not_found",
+                )
+            else:
+                self._idle_finish_delete(
+                    "delete_error",
+                    "This class changed before deletion. Refresh and try again.",
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="stale",
+                )
+
+        self._start_critical_thread(_worker)
 
     def _idle_finish_import(self, job, event, value):
         def _deliver():
@@ -1144,6 +1275,9 @@ class Desktop:
             self.map_busy = False
 
     def _handle_copy_pack(self, lecture_id, pack_id: str):
+        if self.delete_busy:
+            self.notify("pack_error", "Wait for class deletion to finish before copying.")
+            return
         try:
             lid = int(lecture_id)
         except (TypeError, ValueError):

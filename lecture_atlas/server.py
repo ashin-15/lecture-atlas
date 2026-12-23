@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import secrets
 from contextlib import contextmanager
@@ -62,6 +63,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(ASSETS[route], (WEB / route).read_bytes())
             if route == "catalog":
                 data = library.catalog()
+            elif route == "courses":
+                data = library.known_courses()
             elif route == "search":
                 query = parse_qs(url.query).get("q", [""])[0]
                 data = library.search(query[:200]) if query.strip() else []
@@ -94,27 +97,34 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def stream(self, path: Path):
-        size = path.stat().st_size
-        start, end = 0, size - 1
-        if "Range" in self.headers:
+        try:
+            audio = path.open("rb")
+        except (FileNotFoundError, OSError):
+            return self.send_error(404)
+        with audio:
             try:
-                start, end = byte_range(self.headers["Range"], size)
-            except ValueError:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.end_headers()
-                return
-            self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        else:
-            self.send_response(200)
-        remaining = end - start + 1
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Type", "audio/wav")
-        self.send_header("Content-Length", str(remaining))
-        self.end_headers()
-        if self.command != "HEAD":
-            with path.open("rb") as audio:
+                size = os.fstat(audio.fileno()).st_size
+            except OSError:
+                return self.send_error(404)
+            start, end = 0, size - 1
+            if "Range" in self.headers:
+                try:
+                    start, end = byte_range(self.headers["Range"], size)
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            remaining = end - start + 1
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(remaining))
+            self.end_headers()
+            if self.command != "HEAD":
                 audio.seek(start)
                 while remaining and (data := audio.read(min(65536, remaining))):
                     self.wfile.write(data)

@@ -87,6 +87,16 @@ footer { padding-block: 14px; border-top: 1px solid var(--line); }
 #seek { min-width: 0; flex: 1; padding: 0; accent-color: var(--accent); cursor: pointer; }
 #duration { color: var(--muted); }
 #hint { margin: 8px 0 0; font-size: 12px; text-align: center; }
+.heading-actions { margin-top: 12px; display: flex; gap: 8px; }
+button.danger-ghost { font-size: 13px; padding: 6px 12px; color: var(--body); background: var(--panel); border-color: var(--line); }
+button.danger-ghost:hover:not(:disabled) { border-color: var(--warn); color: var(--warn); background: #221b19; }
+button.danger { color: var(--warn); background: var(--panel); border-color: var(--warn); }
+button.danger:hover:not(:disabled) { background: #2f211c; border-color: #ffcca0; color: #ffcca0; }
+.empty-library { width: min(calc(100% - 48px), 780px); margin: 28px auto; padding: 28px 28px; }
+.delete-target { margin: 4px 0 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.delete-desc, .delete-keep { margin: 8px 0; color: var(--body); font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.delete-keep { color: var(--muted); font-size: 13px; }
+#reader h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
 dialog { width: min(430px, 95vw); color: var(--ink); background: var(--rail); border: 1px solid #32435c; border-radius: 16px; padding: 24px; }
 dialog::backdrop { background: #02040bc9; }
 dialog h1 { margin: 0; font-size: 21px; }

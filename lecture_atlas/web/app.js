@@ -8,9 +8,10 @@ const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
 const packDialog = $('#pack-dialog');
 const notesConsentDialog = $('#notes-consent-dialog');
+const deleteDialog = $('#delete-dialog');
 const fields = $('#details').elements;
 
-let chapters = [], chapter, rows = [], active, pendingSeek, request = 0;
+let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, currentNotes = null, contextTab = 'timeline';
 let gemmaStatus = { ready: false, missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'] };
@@ -20,6 +21,7 @@ let previewRequest = 0, consentPreview = null, consentBinding = null;
 let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
+let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0;
 let importBusy = false, loginBusy = false, navEpoch = 0, clipStopTimer = null;
 let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0, maxEndedSeq = 0;
 
@@ -271,36 +273,163 @@ function renderAccounts() {
 }
 
 async function refreshCatalog() {
-  const catalog = await read('catalog');
-  // Imports only append. A late response must not drop a chapter already seen by search.
-  if (catalog.length < chapters.length) return;
+  const ticket = ++catalogSeq;
+  const [catalog, courses] = await Promise.all([
+    read('catalog'),
+    read('courses').catch(() => null),
+  ]);
+  if (ticket !== catalogSeq) return false;
   chapters = catalog;
-  $('#known').replaceChildren(...Array.from(new Set(chapters.map(c => c.course)), name => new Option(name)));
+  const known = new Set([...(Array.isArray(courses) ? courses : []), ...chapters.map(c => c.course)]);
+  $('#known').replaceChildren(...Array.from(known, name => new Option(name)));
+  renderChapterList();
+  return true;
+}
+
+function renderChapterList() {
+  if (!chapters.length) {
+    $('#chapters').replaceChildren(element('p', 'No classes in this library yet.', 'empty-note'));
+    return;
+  }
   $('#chapters').replaceChildren(...chapters.map(c => {
     const item = element('button', null, 'chapter');
     item.id = `chapter-${c.id}`;
+    item.disabled = deleteBusy;
     item.setAttribute('aria-current', c.id === chapter?.id);
     const meta = [day(c.day)];
     if (c.seconds) meta.push(time(c.seconds));
     if (c.gaps) meta.push(count(c.gaps, 'gap'));
     item.append(element('span', c.course, 'code'), element('span', c.title), element('small', meta.join(' · ')));
-    item.onclick = () => openChapter(c.id).catch(showError);
+    item.onclick = () => {
+      if (deleteBusy) return;
+      openChapter(c.id).catch(showError);
+    };
     return item;
   }));
 }
 
 function hasActiveHandoff() {
-  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open;
+  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open || deleteDialog.open;
+}
+
+function busyReasonForDelete() {
+  if (deleteBusy) return 'Another class deletion is already in progress.';
+  if (importBusy) return 'Wait for the current import and transcription to finish before deleting a class.';
+  if (activeModelRequest != null) return 'Wait for mapping to finish before deleting a class.';
+  if (activePackImportRequest != null) return 'Wait for Prompt Pack validation to finish before deleting a class.';
+  if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before deleting a class.';
+  if (consentDialog.open || packDialog.open || notesConsentDialog.open) {
+    return 'Finish or close the open dialog before deleting a class.';
+  }
+  return '';
+}
+
+function pickFallbackChapter(deleted, list) {
+  const surviving = list.filter(c => c.id !== deleted.id);
+  if (!surviving.length) return null;
+  const sameCourse = list.filter(c => c.course === deleted.course);
+  const idx = sameCourse.findIndex(c => c.id === deleted.id);
+  if (idx >= 0) {
+    if (idx + 1 < sameCourse.length) return sameCourse[idx + 1].id;
+    if (idx - 1 >= 0) return sameCourse[idx - 1].id;
+  }
+  return surviving[0].id;
+}
+
+function detachPlayback() {
+  stopClipPreview();
+  audio.pause();
+  pendingSeek = null;
+  audio.removeAttribute('src');
+  audio.load();
+  updatePlay();
+  meter(0);
+}
+
+function clearReaderState() {
+  chapter = undefined;
+  rows = [];
+  active = undefined;
+  currentMap = null;
+  currentNotes = null;
+  activeConceptIndex = null;
+  activeSectionId = null;
+  returnTarget = null;
+  $('#return-bar').hidden = true;
+  detachPlayback();
+  $('#player').hidden = true;
+  $('#duration').textContent = '';
+  seek.max = 0;
+  $('#hint').textContent = '';
+  $('#timeline').replaceChildren();
+  $('#concept-map').replaceChildren();
+  $('#study-notes').replaceChildren();
+  $('#explanation').replaceChildren();
+  $('#passages').replaceChildren();
+  $('#kicker').textContent = '';
+  $('main h1').textContent = '';
+  $('#meta').textContent = '';
+  $('#delete-class').hidden = true;
+  $('#delete-class').disabled = true;
+}
+
+function showEmptyLibrary(refreshFailed = false) {
+  clearReaderState();
+  search.value = '';
+  search.disabled = true;
+  $('#open-mapper').disabled = true;
+  $('#choose').disabled = importBusy;
+  $('#open-accounts').disabled = false;
+  $('#reader .heading').hidden = true;
+  $('#study-notes').hidden = true;
+  $('#explanation').hidden = true;
+  $('#passages').hidden = true;
+  const empty = $('#empty-library');
+  empty.hidden = false;
+  const titleEl = empty.querySelector('h3');
+  const bodyEl = empty.querySelector('p');
+  const refreshBtn = $('#empty-refresh-btn');
+  if (refreshFailed) {
+    titleEl.textContent = 'Library needs a refresh';
+    bodyEl.textContent = 'The class was deleted, but the library list could not be refreshed. Refresh to inspect the remaining classes.';
+    refreshBtn.hidden = false;
+    refreshBtn.focus();
+  } else {
+    titleEl.textContent = 'Your library is empty';
+    bodyEl.textContent = 'Import a local audio recording or transcript to start a new class. Previously used course names stay available in Import.';
+    refreshBtn.hidden = true;
+    $('#empty-import-btn').focus();
+  }
+  renderChapterList();
+}
+
+function setNavigationFrozen(frozen) {
+  for (const btn of document.querySelectorAll('#chapters .chapter')) btn.disabled = frozen;
+  for (const sel of ['#view-notes', '#view-explanation', '#view-transcript', '#tab-timeline', '#tab-map', '#open-mapper', '#choose', '#search']) {
+    const el = $(sel);
+    if (el) el.disabled = frozen || (sel === '#search' && !chapters.length) || (sel === '#open-mapper' && !chapter);
+  }
+  $('#delete-class').disabled = frozen || !chapter;
 }
 
 async function loadLibrary(selected, auto = false) {
   const ticket = ++request;
-  await refreshCatalog();
+  const fresh = await refreshCatalog();
+  if (!fresh || ticket !== request) return;
   if (auto && hasActiveHandoff()) {
     notice('Lecture imported. Finish your open dialog before opening it.');
     return;
   }
-  if (ticket === request) await openChapter(selected ?? chapters[0].id, undefined, auto);
+  if (!chapters.length) {
+    showEmptyLibrary(false);
+    send({ action: 'accounts_state' });
+    send({ action: 'gemma_status' });
+    return;
+  }
+  $('#empty-library').hidden = true;
+  $('#reader .heading').hidden = false;
+  const targetId = (selected != null && chapters.some(c => c.id === selected)) ? selected : chapters[0].id;
+  if (ticket === request) await openChapter(targetId, undefined, auto);
   search.disabled = false;
   $('#choose').disabled = importBusy;
   $('#open-accounts').disabled = false;
@@ -331,6 +460,7 @@ function invalidateConsentDialog() {
 
 async function openChapter(id, target, auto = false) {
   const ticket = ++request;
+  if (!chapters.some(c => c.id === id)) return;
   if (chapter?.id !== id) {
     if (auto && hasActiveHandoff()) return;
     if (!auto) navEpoch++;
@@ -345,11 +475,15 @@ async function openChapter(id, target, auto = false) {
       if (auto) notice('Lecture imported. Finish your open dialog before opening it.');
       return;
     }
+    const nextChapter = chapters.find(c => c.id === id);
+    if (!nextChapter) return;
     navEpoch++;
     clearPackState();
     invalidateConsentDialog();
     if (packDialog.open) packDialog.close();
-    chapter = chapters.find(c => c.id === id);
+    $('#empty-library').hidden = true;
+    $('#reader .heading').hidden = false;
+    chapter = nextChapter;
     rows = passages;
     currentMap = mapData;
     currentNotes = notesData;
@@ -358,20 +492,17 @@ async function openChapter(id, target, auto = false) {
     returnTarget = null;
     $('#return-bar').hidden = true;
     active = rows[0];
-    audio.pause();
-    pendingSeek = null;
-    audio.removeAttribute('src');
+    detachPlayback();
     if (chapter.seconds) audio.src = `audio/${chapter.id}`;
     audio.load();
-    updatePlay();
     $('#player').hidden = !chapter.seconds;
     $('#hint').textContent = chapter.seconds ? 'Select a passage or context point to seek local audio.' :
       'Transcript only · Select a context point to find its passage.';
     $('#duration').textContent = time(chapter.seconds);
     seek.max = chapter.seconds || 0;
     meter(0);
-    for (const c of chapters) $(`#chapter-${c.id}`).setAttribute('aria-current', c.id === id);
-    $(`#chapter-${id}`).scrollIntoView({ block: 'nearest' });
+    for (const c of chapters) $(`#chapter-${c.id}`)?.setAttribute('aria-current', c.id === id);
+    $(`#chapter-${id}`)?.scrollIntoView({ block: 'nearest' });
     renderTimeline();
     renderConceptMap();
     renderStudyNotes();
@@ -1094,12 +1225,20 @@ function renderConceptMap() {
 }
 
 function showPassages() {
+  if (!chapter) {
+    $('#delete-class').hidden = true;
+    return;
+  }
   $('#kicker').textContent = [chapter.course, day(chapter.day), chapter.sample ? 'Sample' : ''].filter(Boolean).join(' · ');
-  $('main h1').textContent = chapter.title;
+  const heading = $('main h1');
+  heading.textContent = chapter.title;
+  heading.tabIndex = -1;
   $('#meta').textContent = [count(rows.length, 'passage'), 'English',
     chapter.seconds ? 'Local audio' : 'Transcript only', count(chapter.gaps, 'gap')].join(' · ');
+  $('#delete-class').hidden = false;
+  $('#delete-class').disabled = deleteBusy;
   $('#passages').replaceChildren(...rows.map((p, i) => passage(p, i, false)));
-  highlight(active);
+  if (active) highlight(active);
 }
 
 function appendMarked(parent, parts) {
@@ -1137,6 +1276,7 @@ async function filter() {
   if (!query) return showPassages();
   setReaderMode('transcript');
   $('#return-bar').hidden = true;
+  $('#delete-class').hidden = true;
   const matches = await read(`search?q=${encodeURIComponent(query)}`);
   if (ticket !== request) return;
   if (matches.some(hit => !chapters.some(c => c.id === hit.lecture))) {
@@ -1373,7 +1513,7 @@ function requestNotesPreview() {
 }
 
 function openNotesConsentDialog() {
-  if (!chapter) return;
+  if (!chapter || deleteBusy) return;
   $('#confirm-voice').checked = false;
   $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
@@ -1511,8 +1651,184 @@ function send(message) {
 }
 
 $('#notice button').onclick = () => notice('');
-$('#choose').onclick = () => send({ action: 'choose' });
+$('#choose').onclick = () => {
+  if (deleteBusy) return;
+  send({ action: 'choose' });
+};
+$('#empty-import-btn').onclick = () => {
+  if (deleteBusy) return;
+  send({ action: 'choose' });
+};
+$('#empty-refresh-btn').onclick = () => {
+  loadLibrary().catch(() => showEmptyLibrary(true));
+};
 $('#cancel').onclick = () => importDialog.close();
+
+function openDeleteDialog() {
+  if (!chapter || search.value.trim()) return;
+  const reason = busyReasonForDelete();
+  if (reason) {
+    notice(reason, true);
+    return;
+  }
+  deleteTarget = {
+    id: chapter.id,
+    course: chapter.course,
+    title: chapter.title,
+    day: chapter.day,
+    sample: Boolean(chapter.sample),
+    seconds: chapter.seconds,
+  };
+  $('#delete-dialog-title').textContent = `Delete “${deleteTarget.title}”?`;
+  const targetParts = [deleteTarget.course, day(deleteTarget.day)];
+  if (deleteTarget.sample) targetParts.push('Sample');
+  $('#delete-dialog-target').textContent = targetParts.join(' · ');
+  if (deleteTarget.sample) {
+    $('#delete-dialog-desc').textContent =
+      'This removes this built-in sample and any saved notes, checklist, concept map and explanations from this library and search. It will not reappear on the next launch.';
+    $('#delete-dialog-keep').textContent =
+      'Installed sample files, other libraries, course name and other classes stay intact. This cannot be undone.';
+  } else if (deleteTarget.seconds) {
+    $('#delete-dialog-desc').textContent =
+      'This permanently deletes the transcript, saved study notes, checklist, concept map, explanations and local replay copy for this class.';
+    $('#delete-dialog-keep').textContent =
+      'Your original file, course name and other classes stay intact. This cannot be undone.';
+  } else {
+    $('#delete-dialog-desc').textContent =
+      'This permanently deletes the transcript, saved study notes, checklist, concept map and explanations for this class.';
+    $('#delete-dialog-keep').textContent =
+      'Your original file, course name and other classes stay intact. This cannot be undone.';
+  }
+  dialogFeedback('#delete-feedback', '');
+  $('#cancel-delete').disabled = false;
+  $('#confirm-delete').disabled = false;
+  $('#confirm-delete').textContent = 'Delete class';
+  deleteDialog.showModal();
+  $('#cancel-delete').focus();
+}
+
+function closeDeleteDialogHarmless() {
+  if (deleteBusy) return;
+  deleteTarget = null;
+  dialogFeedback('#delete-feedback', '');
+  deleteDialog.close();
+  if (chapter && !$('#delete-class').hidden) $('#delete-class').focus();
+}
+
+$('#delete-class').onclick = openDeleteDialog;
+$('#cancel-delete').onclick = closeDeleteDialogHarmless;
+deleteDialog.addEventListener('cancel', event => {
+  if (deleteBusy) {
+    event.preventDefault();
+    return;
+  }
+  deleteTarget = null;
+  dialogFeedback('#delete-feedback', '');
+});
+deleteDialog.addEventListener('close', () => {
+  if (!deleteBusy && chapter && !$('#delete-class').hidden && !search.value.trim()) {
+    $('#delete-class').focus();
+  }
+});
+$('#confirm-delete').onclick = () => {
+  if (deleteBusy || !deleteTarget) return;
+  const reason = busyReasonForDelete();
+  if (reason) {
+    dialogFeedback('#delete-feedback', reason, true);
+    return;
+  }
+  const target = deleteTarget;
+  const reqId = `del-${Date.now()}-${++deleteRequestSeq}`;
+  deleteBusy = true;
+  activeDeleteRequest = { id: reqId, target };
+  setNavigationFrozen(true);
+  $('#cancel-delete').disabled = true;
+  $('#confirm-delete').disabled = true;
+  $('#confirm-delete').textContent = 'Deleting…';
+  dialogFeedback('#delete-feedback', 'Deleting class…', false);
+  send({
+    action: 'delete_lecture',
+    lecture: target.id,
+    course: target.course,
+    title: target.title,
+    day: target.day,
+    sample: target.sample,
+    request_id: reqId,
+  });
+};
+
+async function finishDeleteSuccess(deleted, message) {
+  const previousList = chapters.slice();
+  const preferredId = pickFallbackChapter(deleted, previousList);
+  const previousSelectedId = chapter?.id;
+  const newerSurvivingSelected = previousSelectedId != null && previousSelectedId !== deleted.id;
+
+  // Invalidate older catalog, navigation, search, consent, map and notes generations.
+  request++;
+  navEpoch++;
+  previewRequest++;
+  notesPreviewRequest++;
+  mapRequest++;
+  activeNotesRequest = null;
+  activeModelRequest = null;
+  activePackImportRequest = null;
+  clearPackState();
+  invalidateConsentDialog();
+  if (notesConsentDialog.open) notesConsentDialog.close();
+  if (packDialog.open) packDialog.close();
+  if (deleteDialog.open) deleteDialog.close();
+  deleteTarget = null;
+  for (const key of Array.from(hiddenReconstructions)) {
+    if (key.startsWith(`${deleted.id}:`)) hiddenReconstructions.delete(key);
+  }
+  if (!newerSurvivingSelected) {
+    clearReaderState();
+  }
+  search.value = '';
+  setNavigationFrozen(false);
+
+  const cleanupStatus = message.value?.cleanup_status;
+  const cleanupError = message.value?.cleanup_error;
+  if (cleanupStatus === 'pending') {
+    notice(`Deleted “${deleted.title}” from the library, but removing the local replay copy is still pending. Space has not been freed yet.`, true);
+  } else if (cleanupStatus === 'refused') {
+    notice(`Deleted “${deleted.title}” from the library. ${cleanupError || 'The replay file was kept because it did not pass safety checks.'}`, true);
+  } else {
+    notice(`Deleted “${deleted.title}” from the library.`);
+  }
+
+  let refreshed = false;
+  try {
+    refreshed = await refreshCatalog();
+  } catch {
+    showEmptyLibrary(true);
+    notice(`Deleted “${deleted.title}”, but the library list could not be refreshed. Refresh to continue.`, true);
+    return;
+  }
+  if (!refreshed) return;
+  if (!chapters.length) {
+    showEmptyLibrary(false);
+    return;
+  }
+  $('#empty-library').hidden = true;
+  $('#reader .heading').hidden = false;
+  search.disabled = false;
+  $('#choose').disabled = importBusy;
+  $('#open-mapper').disabled = false;
+  if (newerSurvivingSelected && chapters.some(c => c.id === previousSelectedId)) {
+    renderChapterList();
+    return;
+  }
+  const targetId = (preferredId != null && chapters.some(c => c.id === preferredId))
+    ? preferredId
+    : chapters[0].id;
+  await openChapter(targetId);
+  const heading = $('main h1');
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
+}
 
 $('#open-accounts').onclick = () => {
   dialogFeedback('#account-feedback', '');
@@ -1536,7 +1852,7 @@ $('#pending-signin-copy').onclick = () => {
 };
 
 $('#open-mapper').onclick = () => {
-  if (!chapter) return;
+  if (!chapter || deleteBusy) return;
   $('#confirm-sharing').checked = false;
   requestPreview();
   consentDialog.showModal();
@@ -1628,12 +1944,44 @@ window.receive = message => {
   if (message.event === 'selected') {
     $('#filename').textContent = message.name;
     fields.title.value = message.title;
-    fields.course.value = chapter.sample ? '' : chapter.course;
+    fields.course.value = (!chapter || chapter.sample) ? '' : chapter.course;
     fields.day.value = message.day;
     $('#privacy').textContent = message.audio ?
       'Lecture Atlas saves a local audio copy and transcribes English with faster-whisper. Nothing is uploaded.' :
       'Lecture Atlas saves this transcript locally. Untimed notes keep their original order.';
     importDialog.showModal();
+  } else if (message.event === 'lecture_deleted') {
+    if (!activeDeleteRequest || message.request_id !== activeDeleteRequest.id || message.lecture !== activeDeleteRequest.target.id) {
+      return;
+    }
+    const deleted = activeDeleteRequest.target;
+    activeDeleteRequest = null;
+    deleteBusy = false;
+    finishDeleteSuccess(deleted, message).catch(() => {
+      showEmptyLibrary(true);
+      notice(`Deleted “${deleted.title}”, but the library list could not be refreshed. Refresh to continue.`, true);
+    });
+  } else if (message.event === 'delete_error') {
+    if (!activeDeleteRequest || message.request_id !== activeDeleteRequest.id) {
+      return;
+    }
+    const target = activeDeleteRequest.target;
+    activeDeleteRequest = null;
+    deleteBusy = false;
+    setNavigationFrozen(false);
+    if (message.status === 'not_found') {
+      finishDeleteSuccess(target, { value: { cleanup_status: 'none' } }).catch(() => showEmptyLibrary(true));
+      return;
+    }
+    $('#cancel-delete').disabled = false;
+    $('#confirm-delete').disabled = false;
+    $('#confirm-delete').textContent = 'Delete class';
+    if (deleteDialog.open) {
+      dialogFeedback('#delete-feedback', message.value || 'Could not delete this class.', true);
+      $('#cancel-delete').focus();
+    } else {
+      notice(message.value || 'Could not delete this class.', true);
+    }
   } else if (message.event === 'imported') {
     importBusy = false;
     $('#choose').disabled = false;
@@ -1700,6 +2048,7 @@ window.receive = message => {
       $('#notes-progress-text').textContent = message.value.message || 'Working…';
     }
   } else if (message.event === 'notes_saved') {
+    if (!activeNotesRequest || message.request_id !== activeNotesRequest.id) return;
     activeNotesRequest = null;
     $('#notes-progress-bar').hidden = true;
     if (notesConsentDialog.open) notesConsentDialog.close();
@@ -1711,18 +2060,19 @@ window.receive = message => {
       renderExplanation();
       setReaderMode('notes');
       notice('Study notes saved locally.');
-    } else {
+    } else if (chapters.some(c => c.id === message.lecture)) {
       notice('Study notes saved for another lecture.');
     }
     updateNotesApproveButton();
   } else if (message.event === 'notes_error') {
+    if (message.request_id != null && activeNotesRequest && message.request_id !== activeNotesRequest.id) return;
     activeNotesRequest = null;
     $('#notes-progress-bar').hidden = true;
     if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
     else notice(message.value, true);
     updateNotesApproveButton();
   } else if (message.event === 'checklist_updated') {
-    if (message.lecture === chapter?.id && message.value) {
+    if (message.lecture === chapter?.id && message.value && chapters.some(c => c.id === message.lecture)) {
       currentNotes = message.value;
     }
   } else if (message.event === 'accounts') {
@@ -1840,7 +2190,9 @@ window.receive = message => {
     }
     if (!matchesModel && !matchesPack) return;
     if (message.lecture !== chapter?.id) {
-      notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
+      if (chapters.some(c => c.id === message.lecture)) {
+        notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
+      }
       return;
     }
     notice(`Concept map saved (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);

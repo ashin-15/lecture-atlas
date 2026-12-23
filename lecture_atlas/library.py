@@ -1,8 +1,11 @@
 import json
+import os
+import re
 import sqlite3
+import stat
 import subprocess
 from contextlib import closing, contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,11 +14,13 @@ from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, read_transcript
 from .models import Passage, annotate
 
 SAMPLES = Path(__file__).parent / "samples"
+REPLAY_WAV_RE = re.compile(r"^[0-9a-f]{32}\.wav$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lectures (
     id INTEGER PRIMARY KEY, course TEXT NOT NULL, title TEXT NOT NULL,
-    day TEXT NOT NULL, seconds REAL, audio TEXT UNIQUE, sample INTEGER NOT NULL
+    day TEXT NOT NULL, seconds REAL, audio TEXT UNIQUE, sample INTEGER NOT NULL,
+    sample_key TEXT
 );
 CREATE TABLE IF NOT EXISTS passages (
     id INTEGER PRIMARY KEY, lecture INTEGER NOT NULL REFERENCES lectures,
@@ -25,6 +30,9 @@ CREATE INDEX IF NOT EXISTS class_order ON passages(lecture, id);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(text, tag, content=passages);
 CREATE TRIGGER IF NOT EXISTS index_passage AFTER INSERT ON passages BEGIN
     INSERT INTO words(rowid, text, tag) VALUES(new.id, new.text, new.tag);
+END;
+CREATE TRIGGER IF NOT EXISTS unindex_passage AFTER DELETE ON passages BEGIN
+    INSERT INTO words(words, rowid, text, tag) VALUES('delete', old.id, old.text, old.tag);
 END;
 CREATE TABLE IF NOT EXISTS concept_maps (
     lecture INTEGER PRIMARY KEY REFERENCES lectures,
@@ -48,6 +56,23 @@ CREATE TABLE IF NOT EXISTS study_notes (
     coverage_json TEXT NOT NULL,
     checklist_state_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS library_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS known_courses (
+    name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS excluded_samples (
+    sample_key TEXT PRIMARY KEY,
+    removed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_audio_cleanup (
+    id INTEGER PRIMARY KEY,
+    audio_name TEXT NOT NULL UNIQUE,
+    lecture_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -57,7 +82,46 @@ class Library:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(lectures)")}
+            if "sample_key" not in cols:
+                db.execute("ALTER TABLE lectures ADD COLUMN sample_key TEXT")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS lectures_sample_key "
+                "ON lectures(sample_key) WHERE sample_key IS NOT NULL"
+            )
+            sample_keys_by_audio = {
+                path.with_suffix(".wav").name: path.stem for path in sorted(SAMPLES.glob("*.json"))
+            }
+            for row in db.execute(
+                "SELECT id, audio FROM lectures WHERE sample = 1 AND (sample_key IS NULL OR sample_key = '')"
+            ).fetchall():
+                inferred = sample_keys_by_audio.get(row["audio"] or "")
+                if inferred:
+                    db.execute("UPDATE lectures SET sample_key = ? WHERE id = ?", (inferred, row["id"]))
+            # Seed known courses and high-water mark from existing rows.
+            db.execute(
+                "INSERT OR IGNORE INTO known_courses(name) "
+                "SELECT DISTINCT course FROM lectures WHERE TRIM(course) != ''"
+            )
+            current_max = db.execute("SELECT COALESCE(MAX(id), 0) FROM lectures").fetchone()[0]
+            stored_row = db.execute(
+                "SELECT value FROM library_meta WHERE key = 'max_lecture_id'"
+            ).fetchone()
+            stored_max = int(stored_row["value"]) if stored_row else 0
+            high_water = max(int(current_max), stored_max)
+            db.execute(
+                "INSERT INTO library_meta(key, value) VALUES('max_lecture_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(high_water),),
+            )
+            excluded = {
+                r["sample_key"]
+                for r in db.execute("SELECT sample_key FROM excluded_samples").fetchall()
+            }
             for path in sorted(SAMPLES.glob("*.json")):
+                sample_key = path.stem
+                if sample_key in excluded:
+                    continue
                 sample = json.loads(path.read_text())
                 rows = [Passage(**row) for row in sample["passages"]]
                 self._insert(
@@ -68,14 +132,37 @@ class Library:
                     rows,
                     path.with_suffix(".wav"),
                     sample=True,
+                    sample_key=sample_key,
                 )
+        self.retry_pending_cleanups()
 
     @contextmanager
     def connect(self):
         # HTTP readers and the transcription worker must not share a connection.
         with closing(sqlite3.connect(self.directory / "library.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA busy_timeout = 5000")
             yield db
+
+    @contextmanager
+    def _write_transaction(self):
+        # Explicit BEGIN IMMEDIATE serializes concurrent desktop instances before reading target state.
+        db = sqlite3.connect(self.directory / "library.sqlite3", isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA busy_timeout = 5000")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        finally:
+            db.close()
 
     def import_file(
         self,
@@ -113,20 +200,64 @@ class Library:
             raise
 
     @staticmethod
-    def _insert(db, course, title, day, passages, audio=None, sample=False):
+    def _next_lecture_id(db) -> int:
+        # Non-reused lecture IDs across deletions and restarts prevent stale requests hitting replacements.
+        table_max = db.execute("SELECT COALESCE(MAX(id), 0) FROM lectures").fetchone()[0]
+        row = db.execute("SELECT value FROM library_meta WHERE key = 'max_lecture_id'").fetchone()
+        stored_max = int(row["value"]) if row else 0
+        next_id = max(int(table_max), stored_max) + 1
+        return next_id
+
+    @staticmethod
+    def _insert(db, course, title, day, passages, audio=None, sample=False, sample_key=None):
         seconds = duration(audio) if audio else None
         if not passages:
             raise ValueError("No passages to import.")
-        cursor = db.execute(
-            """
-            INSERT INTO lectures(course, title, day, seconds, audio, sample) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(audio) DO NOTHING
-        """,
-            (course, title, day, seconds, audio.name if audio else None, sample),
-        )
-        if not cursor.rowcount:
-            return
-        lecture = cursor.lastrowid
+        has_meta = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_meta'"
+        ).fetchone()
+        has_sample_key = any(r[1] == "sample_key" for r in db.execute("PRAGMA table_info(lectures)"))
+        if has_meta:
+            lecture_id = Library._next_lecture_id(db)
+            if has_sample_key:
+                cursor = db.execute(
+                    """
+                    INSERT INTO lectures(id, course, title, day, seconds, audio, sample, sample_key)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(audio) DO NOTHING
+                """,
+                    (lecture_id, course, title, day, seconds, audio.name if audio else None, sample, sample_key),
+                )
+            else:
+                cursor = db.execute(
+                    """
+                    INSERT INTO lectures(id, course, title, day, seconds, audio, sample)
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(audio) DO NOTHING
+                """,
+                    (lecture_id, course, title, day, seconds, audio.name if audio else None, sample),
+                )
+            if not cursor.rowcount:
+                return
+            lecture = lecture_id
+            db.execute(
+                "INSERT INTO library_meta(key, value) VALUES('max_lecture_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(lecture_id),),
+            )
+            if course.strip():
+                db.execute("INSERT OR IGNORE INTO known_courses(name) VALUES(?)", (course,))
+        else:
+            cursor = db.execute(
+                """
+                INSERT INTO lectures(course, title, day, seconds, audio, sample) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(audio) DO NOTHING
+            """,
+                (course, title, day, seconds, audio.name if audio else None, sample),
+            )
+            if not cursor.rowcount:
+                return
+            lecture = cursor.lastrowid
         for raw in sorted(passages, key=lambda p: p.start or 0):
             p = annotate(raw)
             if audio and (p.start is None or not 0 <= p.start < seconds):
@@ -137,6 +268,170 @@ class Library:
                 (lecture, p.start, min(seconds, p.end) if audio else p.end, p.text, p.tag, p.label),
             )
         return lecture
+
+    def known_courses(self) -> list[str]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT name FROM known_courses "
+                "UNION SELECT DISTINCT course FROM lectures WHERE TRIM(course) != '' "
+                "ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+            return [r[0] for r in rows]
+
+    @staticmethod
+    def is_safe_replay_name(audio_name: str | None) -> bool:
+        return isinstance(audio_name, str) and bool(REPLAY_WAV_RE.fullmatch(audio_name))
+
+    def _validate_and_unlink_replay(self, audio_name: str) -> tuple[str, str | None]:
+        """Validate ownership, regular file type, single link and location before unlinking."""
+        if not self.is_safe_replay_name(audio_name):
+            return "refused", "Refused to delete an unsafe replay filename."
+        with self.connect() as db:
+            ref = db.execute("SELECT 1 FROM lectures WHERE audio = ?", (audio_name,)).fetchone()
+        if ref is not None:
+            return "refused", "Replay file is still referenced by another class."
+        try:
+            lib_dir = self.directory.resolve(strict=True)
+        except OSError as error:
+            return "pending", f"Could not access the library directory: {error}"
+        target = lib_dir / audio_name
+        if target.parent != lib_dir:
+            return "refused", "Refused to delete a file outside the library directory."
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return "absent", None
+        except OSError as error:
+            return "pending", f"Could not inspect the local replay copy: {error}"
+        if not stat.S_ISREG(st.st_mode):
+            return "refused", "Refused to delete a non-regular file or symbolic link."
+        if st.st_nlink != 1:
+            return "refused", "Refused to delete a linked replay file."
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return "absent", None
+        except OSError as error:
+            return "pending", f"Could not remove the local replay copy: {error}"
+        return "deleted", None
+
+    def _clear_cleanup_record(self, audio_name: str) -> None:
+        with self._write_transaction() as db:
+            db.execute("DELETE FROM pending_audio_cleanup WHERE audio_name = ?", (audio_name,))
+
+    def retry_pending_cleanups(self) -> dict:
+        with self.connect() as db:
+            pending_rows = [
+                r["audio_name"]
+                for r in db.execute(
+                    "SELECT audio_name FROM pending_audio_cleanup ORDER BY id"
+                ).fetchall()
+            ]
+        summary = {"cleaned": [], "pending": [], "refused": []}
+        for audio_name in pending_rows:
+            status, _ = self._validate_and_unlink_replay(audio_name)
+            if status in ("deleted", "absent"):
+                self._clear_cleanup_record(audio_name)
+                summary["cleaned"].append(audio_name)
+            elif status == "refused":
+                summary["refused"].append(audio_name)
+            else:
+                summary["pending"].append(audio_name)
+        return summary
+
+    def delete_lecture(
+        self,
+        lecture_id: int,
+        *,
+        expected_course: str | None = None,
+        expected_title: str | None = None,
+        expected_day: str | None = None,
+        expected_sample: bool | None = None,
+    ) -> dict:
+        if isinstance(lecture_id, bool) or not isinstance(lecture_id, int) or lecture_id <= 0:
+            raise ValueError("Invalid class identifier.")
+
+        audio_to_clean: str | None = None
+        cleanup_status = "none"
+        cleanup_error: str | None = None
+        now = datetime.now(timezone.utc).isoformat()
+
+        with self._write_transaction() as db:
+            row = db.execute(
+                "SELECT id, course, title, day, seconds, audio, sample, sample_key "
+                "FROM lectures WHERE id = ?",
+                (lecture_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found", "lecture_id": lecture_id}
+            if (
+                (expected_course is not None and row["course"] != expected_course)
+                or (expected_title is not None and row["title"] != expected_title)
+                or (expected_day is not None and row["day"] != expected_day)
+                or (expected_sample is not None and bool(row["sample"]) != bool(expected_sample))
+            ):
+                return {"status": "stale", "lecture_id": lecture_id}
+
+            is_sample = bool(row["sample"])
+            audio_name = row["audio"]
+            course = row["course"]
+            title = row["title"]
+            day = row["day"]
+
+            # Keep exact course name available for future Import suggestions even when last class is deleted.
+            if course.strip():
+                db.execute("INSERT OR IGNORE INTO known_courses(name) VALUES(?)", (course,))
+
+            # class_scope=all: exclude deleted bundled sample by stable key so next launch will not recreate it.
+            if is_sample:
+                sample_key = row["sample_key"]
+                if not sample_key and audio_name:
+                    sample_key = Path(audio_name).stem
+                if sample_key:
+                    db.execute(
+                        "INSERT OR IGNORE INTO excluded_samples(sample_key, removed_at) VALUES(?, ?)",
+                        (sample_key, now),
+                    )
+            elif audio_name:
+                other_ref = db.execute(
+                    "SELECT 1 FROM lectures WHERE audio = ? AND id != ?",
+                    (audio_name, lecture_id),
+                ).fetchone()
+                if other_ref is not None:
+                    cleanup_status = "refused"
+                    cleanup_error = "Replay file is referenced by another class; file kept."
+                elif not self.is_safe_replay_name(audio_name):
+                    cleanup_status = "refused"
+                    cleanup_error = "Replay file did not pass ownership checks; file kept."
+                else:
+                    db.execute(
+                        "INSERT OR IGNORE INTO pending_audio_cleanup(audio_name, lecture_id, created_at) "
+                        "VALUES(?, ?, ?)",
+                        (audio_name, lecture_id, now),
+                    )
+                    audio_to_clean = audio_name
+
+            db.execute("DELETE FROM study_notes WHERE lecture = ?", (lecture_id,))
+            db.execute("DELETE FROM concept_maps WHERE lecture = ?", (lecture_id,))
+            db.execute("DELETE FROM passages WHERE lecture = ?", (lecture_id,))
+            db.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
+
+        if audio_to_clean is not None:
+            cleanup_status, cleanup_error = self._validate_and_unlink_replay(audio_to_clean)
+            if cleanup_status in ("deleted", "absent"):
+                self._clear_cleanup_record(audio_to_clean)
+
+        return {
+            "status": "deleted",
+            "lecture_id": lecture_id,
+            "course": course,
+            "title": title,
+            "day": day,
+            "sample": is_sample,
+            "had_audio": bool(audio_name),
+            "cleanup_status": cleanup_status,
+            "cleanup_error": cleanup_error,
+        }
 
     def get_lecture(self, lecture: int) -> dict | None:
         with self.connect() as db:
