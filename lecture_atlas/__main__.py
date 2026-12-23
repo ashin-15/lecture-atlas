@@ -3,6 +3,8 @@ import json
 import secrets
 import sqlite3
 import subprocess
+import time
+import urllib.parse
 import wave
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -62,8 +64,21 @@ class ImportJob:
                 self.process.kill()
 
 
+SIGNIN_TIMEOUT_SECONDS = 180.0
+
+
 def _distinct_client_tag(client_id: str) -> str:
     return hashlib.sha256(client_id.encode("utf-8")).hexdigest()[:6]
+
+
+def _safe_pending_auth_url(auth_url: str) -> str:
+    """Block any authorization URL carrying id_token_hint from reaching UI or clipboard."""
+    if not isinstance(auth_url, str) or not auth_url:
+        raise ValueError("Authorization URL is empty.")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query, keep_blank_values=True)
+    if any(key.lower() == "id_token_hint" for key in query):
+        raise ValueError("Refusing to expose an authorization address containing id_token_hint.")
+    return auth_url
 
 
 class Desktop:
@@ -77,6 +92,9 @@ class Desktop:
         self.map_busy = False
         self.login_busy = False
         self.disconnect_busy = False
+        self._closing = False
+        self._signin_lock = Lock()
+        self._pending_signin: dict | None = None
         self.selection_epoch = 0
         self._disconnect_epochs: dict[str, int] = {}
         self.approved_packs: dict[int, dict] = {}
@@ -172,6 +190,7 @@ class Desktop:
             self.import_thread.start()
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
+            self.notify("chatgpt_signin_state", self._pending_signin_payload())
         elif action == "select_account":
             self._submit_account_op(self._handle_select_account, message.get("id"))
         elif action == "select_model":
@@ -185,13 +204,27 @@ class Desktop:
         elif action == "connect_prompt_pack":
             self._submit_account_op(self._handle_connect_prompt_pack)
         elif action == "connect_chatgpt":
-            if self.login_busy:
+            with self._signin_lock:
+                if self.login_busy:
+                    already_busy = True
+                else:
+                    self.login_busy = True
+                    already_busy = False
+            if already_busy:
                 self.notify("account_error", "A ChatGPT sign-in is already waiting for your browser.")
                 return
-            self.login_busy = True
             epoch = self.selection_epoch
             existing_id = message.get("account_id")
-            Thread(target=self._handle_connect_chatgpt, args=(epoch, existing_id), daemon=True).start()
+            attempt_id = secrets.token_hex(8)
+            Thread(
+                target=self._handle_connect_chatgpt,
+                args=(epoch, existing_id, attempt_id),
+                daemon=True,
+            ).start()
+        elif action == "reopen_chatgpt_signin":
+            self._handle_reopen_chatgpt_signin(str(message.get("attempt_id", "")))
+        elif action == "copy_chatgpt_signin":
+            self._handle_copy_chatgpt_signin(str(message.get("attempt_id", "")))
         elif action == "disconnect_account":
             if self.disconnect_busy:
                 self.notify("account_error", "Another account disconnect is already in progress.")
@@ -365,44 +398,203 @@ class Desktop:
         except (ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
 
-    def _handle_connect_chatgpt(self, start_epoch: int, existing_id: str | None = None):
+    def _pending_signin_payload(self) -> dict | None:
+        with self._signin_lock:
+            pending = self._pending_signin
+            if (
+                not pending
+                or pending["callback_result"].done.is_set()
+                or time.monotonic() >= pending["deadline"]
+            ):
+                return None
+            return {
+                "attempt_id": pending["attempt_id"],
+                "auth_url": pending["auth_url"],
+                "open_failed": bool(pending["open_failed"]),
+            }
+
+    def _clear_pending_signin(self, attempt_id: str | None = None) -> dict | None:
+        with self._signin_lock:
+            pending = self._pending_signin
+            if not pending:
+                return None
+            if attempt_id is not None and pending["attempt_id"] != attempt_id:
+                return None
+            self._pending_signin = None
+            return pending
+
+    def _handle_reopen_chatgpt_signin(self, attempt_id: str):
+        with self._signin_lock:
+            pending = self._pending_signin
+            active = (
+                pending is not None
+                and bool(attempt_id)
+                and pending["attempt_id"] == attempt_id
+                and not pending["callback_result"].done.is_set()
+                and time.monotonic() < pending["deadline"]
+            )
+            auth_url = pending["auth_url"] if active else ""
+        if not active:
+            self.notify(
+                "chatgpt_signin_status",
+                "That sign-in request is no longer active.",
+                attempt_id=attempt_id,
+                status="stale",
+                error=True,
+            )
+            return
+        try:
+            opened = bool(webbrowser.open(_safe_pending_auth_url(auth_url)))
+        except (OSError, ValueError):
+            opened = False
+        with self._signin_lock:
+            current = self._pending_signin
+            if current and current["attempt_id"] == attempt_id:
+                current["open_failed"] = not opened
+        if opened:
+            self.notify(
+                "chatgpt_signin_status",
+                "Opened the sign-in page in your browser.",
+                attempt_id=attempt_id,
+                status="opened",
+                error=False,
+            )
+        else:
+            self.notify(
+                "chatgpt_signin_status",
+                "Could not open your browser. Try again or copy the address to finish on this computer.",
+                attempt_id=attempt_id,
+                status="open_failed",
+                error=True,
+            )
+
+    def _handle_copy_chatgpt_signin(self, attempt_id: str):
+        with self._signin_lock:
+            pending = self._pending_signin
+            active = (
+                pending is not None
+                and bool(attempt_id)
+                and pending["attempt_id"] == attempt_id
+                and not pending["callback_result"].done.is_set()
+                and time.monotonic() < pending["deadline"]
+            )
+            auth_url = pending["auth_url"] if active else ""
+        if not active:
+            self.notify(
+                "chatgpt_signin_status",
+                "That sign-in request is no longer active.",
+                attempt_id=attempt_id,
+                status="stale",
+                error=True,
+            )
+            return
+        try:
+            safe_url = _safe_pending_auth_url(auth_url)
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            if clipboard is None:
+                raise RuntimeError("Clipboard unavailable.")
+            clipboard.set_text(safe_url, -1)
+            # Do not call clipboard.store() so Lecture Atlas requests no clipboard persistence.
+        except Exception:
+            self.notify(
+                "chatgpt_signin_status",
+                "Could not copy the address. Select and copy it from the field instead.",
+                attempt_id=attempt_id,
+                status="copy_failed",
+                error=True,
+            )
+            return
+        self.notify(
+            "chatgpt_signin_status",
+            "Sign-in address copied. Keep it private.",
+            attempt_id=attempt_id,
+            status="copied",
+            error=False,
+        )
+
+    def _handle_connect_chatgpt(
+        self,
+        start_epoch: int,
+        existing_id: str | None = None,
+        attempt_id: str | None = None,
+    ):
         server = None
+        server_closed = False
+        attempt_id = attempt_id or secrets.token_hex(8)
         try:
             client = ChatGPTPlanClient()
             info = provider_info("chatgpt_plan")
             existing = self.vault.get_account(existing_id) if existing_id else None
             if existing_id and not existing:
                 raise ValueError("The account you tried to reconnect no longer exists.")
-            existing_secret = (
-                self.vault.get_secret(existing_id)
-                if existing and existing.credential_backend
-                else None
-            )
             pending_client_id = None if existing_id else self.vault.pop_pending_registration()
             expected_client_id = existing.client_id if existing else pending_client_id
-            id_token_hint = (existing_secret or {}).get("id_token") or None
 
             state = secrets.token_urlsafe(24)
             nonce = secrets.token_urlsafe(24)
             verifier, challenge = make_pkce_pair()
             server, redirect_uri, callback_result = _start_loopback_callback(state)
-            auth_url = client.build_authorize_url(
-                redirect_uri=redirect_uri,
-                ext_agent_host_id=self.vault.host_id(),
-                state=state,
-                nonce=nonce,
-                code_challenge=challenge,
-                existing_client_id=expected_client_id,
-                id_token_hint=id_token_hint if existing else None,
+            # Submitted reconnect=show-address choice omits id_token_hint at source so the
+            # same outbound URL is safe to display, reopen, and explicitly copy.
+            auth_url = _safe_pending_auth_url(
+                client.build_authorize_url(
+                    redirect_uri=redirect_uri,
+                    ext_agent_host_id=self.vault.host_id(),
+                    state=state,
+                    nonce=nonce,
+                    code_challenge=challenge,
+                    existing_client_id=expected_client_id,
+                    id_token_hint=None,
+                )
             )
-            if not webbrowser.open(auth_url):
-                raise ProviderError("Could not open your browser for Sign in with ChatGPT.")
+            deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
+            with self._signin_lock:
+                if self._closing:
+                    raise ProviderError("Sign-in cancelled because Lecture Atlas is closing.")
+                self._pending_signin = {
+                    "attempt_id": attempt_id,
+                    "auth_url": auth_url,
+                    "deadline": deadline,
+                    "open_failed": False,
+                    "server": server,
+                    "callback_result": callback_result,
+                }
+            self._idle_notify(
+                "chatgpt_signin_state",
+                {
+                    "attempt_id": attempt_id,
+                    "auth_url": auth_url,
+                    "open_failed": False,
+                },
+            )
+            try:
+                opened = bool(webbrowser.open(auth_url))
+            except OSError:
+                opened = False
+            if not opened:
+                with self._signin_lock:
+                    current = self._pending_signin
+                    if current and current["attempt_id"] == attempt_id:
+                        current["open_failed"] = True
+                self._idle_notify(
+                    "chatgpt_signin_status",
+                    "Could not open your browser automatically. Use Open the sign-in page or Copy address below to finish on this computer.",
+                    attempt_id=attempt_id,
+                    status="open_failed",
+                    error=True,
+                )
             start_disconnect_epoch = self._disconnect_epochs.get(existing_id, 0) if existing_id else 0
-            code, issued_client_id, resource = client.wait_for_callback(
-                callback_result,
-                expected_client_id=expected_client_id,
-                timeout=180.0,
-            )
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                code, issued_client_id, resource = client.wait_for_callback(
+                    callback_result,
+                    expected_client_id=expected_client_id,
+                    timeout=remaining,
+                )
+            finally:
+                # Drop the address and disable actions before token exchange, or on timeout/refusal/exit.
+                self._clear_pending_signin(attempt_id)
+                self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id)
             try:
                 secret_record, identity = client.exchange_code(
                     client_id=issued_client_id,
@@ -477,11 +669,18 @@ class Desktop:
         except (ProviderError, ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
         finally:
-            self.login_busy = False
-            self._idle_notify("login_done")
-            if server is not None:
-                server.shutdown()
-                server.server_close()
+            self._clear_pending_signin(attempt_id)
+            self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id)
+            with self._signin_lock:
+                self.login_busy = False
+            self._idle_notify("login_done", attempt_id=attempt_id)
+            if server is not None and not server_closed:
+                server_closed = True
+                try:
+                    server.shutdown()
+                    server.server_close()
+                except OSError:
+                    pass
 
     def _handle_disconnect_account(self, account_id: str):
         try:
@@ -660,6 +859,18 @@ class Desktop:
         self.view.evaluate_javascript(f"window.receive({payload})", -1)
 
     def close(self, *_):
+        with self._signin_lock:
+            self._closing = True
+            pending = self._pending_signin
+            self._pending_signin = None
+        if pending:
+            pending["callback_result"].error = "Sign-in cancelled because Lecture Atlas closed."
+            pending["callback_result"].done.set()
+            try:
+                pending["server"].shutdown()
+                pending["server"].server_close()
+            except OSError:
+                pass
         if self.job:
             self.job.cancel()
         if self.import_thread and self.import_thread.is_alive():

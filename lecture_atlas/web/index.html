@@ -84,6 +84,18 @@
       </div>
       <span id="vault-badge" class="badge"></span>
     </div>
+    <section id="pending-signin-panel" class="pending-signin" hidden aria-label="Pending ChatGPT sign-in">
+      <label for="pending-signin-url" class="pending-signin-lead">Finish signing in to ChatGPT in a browser on the same computer.</label>
+      <textarea id="pending-signin-url" class="pending-signin-url" readonly rows="3" spellcheck="false" autocomplete="off" aria-describedby="pending-signin-privacy"></textarea>
+      <div class="pending-signin-actions">
+        <div class="pending-signin-buttons">
+          <button type="button" id="pending-signin-open" disabled>Open the sign-in page</button>
+          <button type="button" id="pending-signin-copy" disabled>Copy address</button>
+        </div>
+        <span id="pending-signin-privacy" class="muted-small">Keep this address private.</span>
+      </div>
+      <p id="pending-signin-status" class="pending-signin-status" role="status" aria-live="polite" hidden></p>
+    </section>
     <p id="account-feedback" class="dialog-feedback" hidden></p>
     <div id="account-list" class="stack"></div>
     <div class="divider"></div>

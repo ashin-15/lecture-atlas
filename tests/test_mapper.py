@@ -246,9 +246,14 @@ class MapperTests(unittest.TestCase):
 
         desktop = object.__new__(Desktop)
         desktop.vault = first_vault
-        desktop._idle_notify = lambda *args: None
+        desktop.login_busy = False
+        desktop._closing = False
+        desktop._signin_lock = __import__("threading").Lock()
+        desktop._pending_signin = None
+        desktop._idle_notify = lambda *args, **kwargs: None
         with (
             patch("webbrowser.open", return_value=False) as browser,
+            patch.object(ChatGPTPlanClient, "wait_for_callback", side_effect=ProviderError("stop wait")),
             patch("socket.socket.connect", side_effect=AssertionError("network disabled")),
         ):
             desktop._handle_connect_chatgpt(0)
@@ -286,9 +291,14 @@ class MapperTests(unittest.TestCase):
 
         desktop_legacy = object.__new__(Desktop)
         desktop_legacy.vault = AccountVault(legacy_dir, store=legacy_store)
-        desktop_legacy._idle_notify = lambda *args: None
+        desktop_legacy.login_busy = False
+        desktop_legacy._closing = False
+        desktop_legacy._signin_lock = __import__("threading").Lock()
+        desktop_legacy._pending_signin = None
+        desktop_legacy._idle_notify = lambda *args, **kwargs: None
         with (
             patch("webbrowser.open", return_value=False) as browser,
+            patch.object(ChatGPTPlanClient, "wait_for_callback", side_effect=ProviderError("stop wait")),
             patch("socket.socket.connect", side_effect=AssertionError("network disabled")),
         ):
             desktop_legacy._handle_connect_chatgpt(0)
@@ -1772,3 +1782,225 @@ class MapperTests(unittest.TestCase):
         os.chmod(vault.pending_registration_path, 0o600)
         self.assertIsNone(vault.pop_pending_registration())
         self.assertFalse(vault.pending_registration_path.exists())
+
+    def _make_bare_desktop(self, vault: AccountVault):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Lock
+        from lecture_atlas.__main__ import Desktop
+
+        desktop = object.__new__(Desktop)
+        desktop.vault = vault
+        desktop.login_busy = False
+        desktop.selection_epoch = 0
+        desktop._disconnect_epochs = {}
+        desktop._closing = False
+        desktop._signin_lock = Lock()
+        desktop._pending_signin = None
+        desktop.job = None
+        desktop.import_thread = None
+        desktop._critical_threads = set()
+        desktop._critical_lock = Lock()
+        desktop._account_executor = ThreadPoolExecutor(max_workers=1)
+        events: list[tuple] = []
+        desktop._idle_notify = lambda event, value=None, **details: events.append((event, value, details))
+        desktop._idle_notify_accounts = lambda: events.append(("accounts", None, {}))
+        desktop.notify = lambda event, value=None, **details: events.append((event, value, details))
+        return desktop, events
+
+    def test_pending_signin_exact_url_single_deadline_failures_and_pre_exchange_cleanup(self):
+        """Covers LEA-19/LEA-20: exact URL reuse, launch/copy failure, no clipboard.store, pre-exchange clear."""
+        from threading import Event
+        from lecture_atlas.__main__ import _safe_pending_auth_url
+
+        vault = AccountVault(self.root / "pending-vault", store=MemoryStore())
+        desktop, events = self._make_bare_desktop(vault)
+        try:
+            with self.assertRaises(ValueError):
+                _safe_pending_auth_url("https://auth.openai.com/api/accounts/authorize?id_token_hint=secret.jwt.token")
+
+            opened_urls: list[str] = []
+            order: list[str] = []
+            pending_ready = Event()
+            original_idle_notify = desktop._idle_notify
+
+            def record_notify(event, value=None, **details):
+                original_idle_notify(event, value, **details)
+                if event == "chatgpt_signin_state":
+                    pending_ready.set()
+                if event == "chatgpt_signin_cleared":
+                    order.append("cleared")
+
+            desktop._idle_notify = record_notify
+
+            def fake_browser_open(url):
+                opened_urls.append(url)
+                return len(opened_urls) > 1  # fail first auto-open, succeed on reopen
+
+            def fake_exchange(self_client, **kwargs):
+                order.append("exchange")
+                return (
+                    {"access_token": "tok_x", "refresh_token": "ref_x", "id_token": "id_x", "client_id": "oaiapp_1", "resource": "https://api.openai.com/v1", "token_type": "Bearer", "scope": REQUIRED_CHATGPT_SCOPE},
+                    {"sub": "user-1", "client_id": "oaiapp_1", "email": "u@example.test", "name": "U", "scopes": (REQUIRED_CHATGPT_SCOPE,), "plan": "plan", "expires_at": time.time() + 3600},
+                )
+
+            class FakeClipboard:
+                def __init__(self, fail=False):
+                    self.fail = fail
+                    self.texts: list[str] = []
+                    self.store_calls = 0
+
+                def set_text(self, text, length):
+                    if self.fail:
+                        raise RuntimeError("clipboard locked")
+                    self.texts.append(text)
+
+                def store(self):
+                    self.store_calls += 1
+
+            fake_clip = FakeClipboard()
+            callback_holder: dict = {}
+            from lecture_atlas.providers import _start_loopback_callback as real_start
+
+            def capturing_start(state):
+                srv, redir, res = real_start(state)
+                callback_holder["server"] = srv
+                callback_holder["redirect_uri"] = redir
+                callback_holder["result"] = res
+                callback_holder["state"] = state
+                return srv, redir, res
+
+            with (
+                patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
+                patch("webbrowser.open", side_effect=fake_browser_open),
+                patch("lecture_atlas.__main__.Gtk.Clipboard.get", return_value=fake_clip),
+                patch.object(ChatGPTPlanClient, "exchange_code", new=fake_exchange),
+                patch.object(ChatGPTPlanClient, "fetch_models", return_value=("m1",)),
+            ):
+                desktop.login_busy = True
+                worker = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, "attempt-1"), daemon=True)
+                worker.start()
+                self.assertTrue(pending_ready.wait(timeout=3.0))
+
+                # Allow launch failure notification to record.
+                deadline_wait = time.monotonic() + 2.0
+                while not any(e[0] == "chatgpt_signin_status" and e[2].get("status") == "open_failed" for e in events):
+                    self.assertLess(time.monotonic(), deadline_wait)
+                    time.sleep(0.01)
+
+                # Pending attempt stays live after launch failure with its single deadline.
+                payload = desktop._pending_signin_payload()
+                self.assertIsNotNone(payload)
+                self.assertTrue(payload["open_failed"])
+                original_deadline = desktop._pending_signin["deadline"]
+                expected_url = opened_urls[0]
+                self.assertEqual(payload["auth_url"], expected_url)
+
+                # Stale attempt IDs are rejected without opening browser or copying.
+                desktop._handle_reopen_chatgpt_signin("wrong-id")
+                desktop._handle_copy_chatgpt_signin("wrong-id")
+                self.assertEqual(len(opened_urls), 1)
+                self.assertEqual(fake_clip.texts, [])
+
+                # Reopen reuses the exact URL and keeps the original deadline.
+                desktop._handle_reopen_chatgpt_signin("attempt-1")
+                self.assertEqual(opened_urls[1], expected_url)
+                self.assertEqual(desktop._pending_signin["deadline"], original_deadline)
+
+                # Copy copies the exact URL without calling clipboard.store().
+                desktop._handle_copy_chatgpt_signin("attempt-1")
+                self.assertEqual(fake_clip.texts, [expected_url])
+                self.assertEqual(fake_clip.store_calls, 0)
+
+                # Copy failure announces error while keeping pending state selectable.
+                fake_clip.fail = True
+                desktop._handle_copy_chatgpt_signin("attempt-1")
+                self.assertTrue(any(e[0] == "chatgpt_signin_status" and e[2].get("status") == "copy_failed" for e in events))
+                self.assertIsNotNone(desktop._pending_signin_payload())
+
+                # Deliver synthetic callback via local loopback listener.
+                cb = f"{callback_holder['redirect_uri']}?state={callback_holder['state']}&code=syn-code&client_id=oaiapp_1"
+                with urllib.request.urlopen(cb, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+
+                # Pending address cleared BEFORE exchange_code ran.
+                self.assertIn("cleared", order)
+                self.assertIn("exchange", order)
+                self.assertLess(order.index("cleared"), order.index("exchange"))
+                self.assertIsNone(desktop._pending_signin_payload())
+                self.assertFalse(desktop.login_busy)
+        finally:
+            desktop._account_executor.shutdown(wait=True)
+
+    def test_pending_signin_reconnect_omits_id_token_hint_and_rejects_wrong_account(self):
+        """Covers submitted reconnect=show-address choice and identity mismatch rejection."""
+        vault = AccountVault(self.root / "recon-vault", store=MemoryStore())
+        acct_id = "chatgpt:user-orig:oaiapp_orig"
+        vault.upsert_account(
+            AccountMeta(
+                id=acct_id,
+                provider="chatgpt_plan",
+                label="ChatGPT plan (orig@example.test)",
+                status="connected",
+                billing_note=provider_info("chatgpt_plan")["billing_note"],
+                client_id="oaiapp_orig",
+                scopes=(REQUIRED_CHATGPT_SCOPE,),
+            ),
+            secret_payload={"access_token": "tok_orig", "id_token": "secret.id.token.hint"},
+            select=True,
+        )
+        desktop, events = self._make_bare_desktop(vault)
+        try:
+            opened_urls: list[str] = []
+
+            def fake_exchange(self_client, **kwargs):
+                return (
+                    {"access_token": "tok_new", "refresh_token": "ref_new", "id_token": "id_new", "client_id": "oaiapp_orig", "resource": "https://api.openai.com/v1", "token_type": "Bearer", "scope": REQUIRED_CHATGPT_SCOPE},
+                    {"sub": "user-WRONG", "client_id": "oaiapp_orig", "email": "other@example.test", "name": "Other", "scopes": (REQUIRED_CHATGPT_SCOPE,), "plan": "plan", "expires_at": time.time() + 3600},
+                )
+
+            with (
+                patch("webbrowser.open", side_effect=lambda u: (opened_urls.append(u), True)[1]),
+                patch.object(ChatGPTPlanClient, "wait_for_callback", return_value=("syn-code", "oaiapp_orig", "https://api.openai.com/v1")),
+                patch.object(ChatGPTPlanClient, "exchange_code", new=fake_exchange),
+            ):
+                desktop._handle_connect_chatgpt(0, acct_id, "recon-1")
+
+            self.assertEqual(len(opened_urls), 1)
+            query = parse_qs(urlsplit(opened_urls[0]).query)
+            self.assertNotIn("id_token_hint", query)
+            self.assertEqual(query["client_id"], ["oaiapp_orig"])
+            self.assertEqual(query["ext_agent_host_id"], [vault.host_id()])
+            self.assertTrue(
+                any(
+                    e[0] == "account_error" and "does not match the saved account" in str(e[1])
+                    for e in events
+                )
+            )
+            self.assertIsNone(desktop._pending_signin_payload())
+        finally:
+            desktop._account_executor.shutdown(wait=True)
+
+    def test_pending_signin_close_cancels_wait_immediately(self):
+        """Closing Lecture Atlas clears the pending URL and unblocks the listener immediately."""
+        from threading import Event
+
+        vault = AccountVault(self.root / "close-vault", store=MemoryStore())
+        desktop, _events = self._make_bare_desktop(vault)
+        ready = Event()
+        orig = desktop._idle_notify
+        desktop._idle_notify = lambda e, v=None, **d: (orig(e, v, **d), ready.set() if e == "chatgpt_signin_state" else None)
+
+        with (
+            patch("webbrowser.open", return_value=True),
+            patch("lecture_atlas.__main__.Gtk.main_quit"),
+        ):
+            worker = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, "close-1"), daemon=True)
+            worker.start()
+            self.assertTrue(ready.wait(timeout=3.0))
+            self.assertIsNotNone(desktop._pending_signin_payload())
+            desktop.close()
+            worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(desktop._pending_signin_payload())

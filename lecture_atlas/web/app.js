@@ -16,6 +16,7 @@ let previewRequest = 0, consentPreview = null, consentBinding = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
 let importBusy = false, loginBusy = false, navEpoch = 0;
+let pendingSigninAttemptId = '';
 
 function element(tag, text, style) {
   const item = document.createElement(tag);
@@ -57,6 +58,43 @@ function dialogFeedback(selector, message, error = false) {
   el.hidden = !message;
   el.textContent = message || '';
   el.classList.toggle('error', error);
+}
+
+function setPendingSigninStatus(message, error = false) {
+  const el = $('#pending-signin-status');
+  el.hidden = !message;
+  el.textContent = message || '';
+  el.classList.toggle('error', error);
+}
+
+function clearPendingSigninDom() {
+  pendingSigninAttemptId = '';
+  $('#pending-signin-url').value = '';
+  $('#pending-signin-open').disabled = true;
+  $('#pending-signin-copy').disabled = true;
+  $('#pending-signin-panel').hidden = true;
+  setPendingSigninStatus('');
+}
+
+function showPendingSignin(data) {
+  if (!data || !data.attempt_id || !data.auth_url || !accountsDialog.open) {
+    clearPendingSigninDom();
+    return;
+  }
+  pendingSigninAttemptId = String(data.attempt_id);
+  $('#pending-signin-url').value = String(data.auth_url);
+  $('#pending-signin-open').disabled = false;
+  $('#pending-signin-copy').disabled = false;
+  $('#pending-signin-panel').hidden = false;
+  if (data.open_failed) {
+    setPendingSigninStatus(
+      'Could not open your browser automatically. Use Open the sign-in page or Copy address below to finish on this computer.',
+      true
+    );
+  } else {
+    setPendingSigninStatus('');
+  }
+  $('#pending-signin-panel').scrollIntoView({ block: 'nearest' });
 }
 
 async function read(url) {
@@ -594,10 +632,24 @@ $('#cancel').onclick = () => importDialog.close();
 
 $('#open-accounts').onclick = () => {
   dialogFeedback('#account-feedback', '');
-  send({ action: 'accounts_state' });
+  clearPendingSigninDom();
   accountsDialog.showModal();
+  send({ action: 'accounts_state' });
 };
-$('#close-accounts').onclick = () => accountsDialog.close();
+$('#close-accounts').onclick = () => {
+  clearPendingSigninDom();
+  accountsDialog.close();
+};
+accountsDialog.addEventListener('cancel', () => clearPendingSigninDom());
+accountsDialog.addEventListener('close', () => clearPendingSigninDom());
+$('#pending-signin-open').onclick = () => {
+  if (!pendingSigninAttemptId) return;
+  send({ action: 'reopen_chatgpt_signin', attempt_id: pendingSigninAttemptId });
+};
+$('#pending-signin-copy').onclick = () => {
+  if (!pendingSigninAttemptId) return;
+  send({ action: 'copy_chatgpt_signin', attempt_id: pendingSigninAttemptId });
+};
 
 $('#open-mapper').onclick = () => {
   if (!chapter) return;
@@ -731,8 +783,29 @@ window.receive = message => {
   } else if (message.event === 'account_error') {
     if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
     else notice(message.value, true);
+  } else if (message.event === 'chatgpt_signin_state') {
+    if (!message.value) {
+      clearPendingSigninDom();
+      return;
+    }
+    loginBusy = true;
+    renderAccounts();
+    if (accountsDialog.open) showPendingSignin(message.value);
+    else clearPendingSigninDom();
+  } else if (message.event === 'chatgpt_signin_status') {
+    if (!pendingSigninAttemptId || message.attempt_id !== pendingSigninAttemptId) return;
+    if (message.status === 'stale') {
+      clearPendingSigninDom();
+      return;
+    }
+    if (accountsDialog.open) setPendingSigninStatus(message.value, Boolean(message.error));
+  } else if (message.event === 'chatgpt_signin_cleared') {
+    if (pendingSigninAttemptId && message.attempt_id && message.attempt_id !== pendingSigninAttemptId) return;
+    clearPendingSigninDom();
   } else if (message.event === 'login_done') {
+    if (pendingSigninAttemptId && message.attempt_id && message.attempt_id !== pendingSigninAttemptId) return;
     loginBusy = false;
+    clearPendingSigninDom();
     renderAccounts();
   } else if (message.event === 'consent_preview') {
     if (message.value.request_id !== previewRequest || message.value.lecture_id !== chapter?.id) return;

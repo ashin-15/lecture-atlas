@@ -133,6 +133,14 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .warn-text { color: var(--warn); font-size: 11.5px; }
 .dialog-feedback { margin: 10px 0 0; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--accent); font-size: 12.5px; }
 .dialog-feedback.error { border-color: #945d32; background: #221b19; color: var(--warn); }
+.pending-signin { margin: 12px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: grid; gap: 10px; }
+.pending-signin-lead { color: var(--accent); font-size: 13px; font-weight: 550; }
+.pending-signin-url { width: 100%; height: 68px; max-height: 96px; overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; word-break: break-all; resize: none; background: var(--bg); color: var(--body); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: 11.5px/1.45 var(--mono); }
+.pending-signin-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pending-signin-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pending-signin-buttons button { padding: 7px 12px; font-size: 12.5px; }
+.pending-signin-status { margin: 0; font-size: 12px; color: var(--accent); }
+.pending-signin-status.error { color: var(--warn); }
 .muted-small { color: var(--muted); font-size: 11.5px; }
 .inline-select { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .inline-select select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
