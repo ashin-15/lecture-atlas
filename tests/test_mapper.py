@@ -1868,7 +1868,6 @@ class MapperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _safe_pending_auth_url("https://auth.openai.com/api/accounts/authorize?id_token_hint=secret.jwt.token")
 
-            # Use the real _sync_notify_clear backed by a controlled WebKit evaluate_javascript stub.
             desktop._sync_notify_clear = Desktop._sync_notify_clear.__get__(desktop, Desktop)
             eval_started = Event()
             eval_finish_cb: dict = {}
@@ -1969,8 +1968,6 @@ class MapperTests(unittest.TestCase):
                 with self._no_proxy_get(cb) as resp:
                     self.assertEqual(resp.status, 200)
 
-                # Pump GLib main loop on a helper thread so _sync_notify_clear runs from worker thread.
-                clear_done = Event()
                 with patch.object(GLib.MainContext, "is_owner", return_value=False):
                     ctx = GLib.MainContext.default()
                     deadline = time.monotonic() + 3.0
@@ -1979,28 +1976,31 @@ class MapperTests(unittest.TestCase):
                             ctx.iteration(False)
                         time.sleep(0.01)
                     self.assertTrue(eval_started.is_set())
-                    # Exchange must NOT start before evaluate_javascript_finish completes.
                     self.assertNotIn("exchange", order)
                     eval_finish_cb["run"]()
-                    clear_done.set()
                     worker.join(timeout=5.0)
                 self.assertFalse(worker.is_alive())
-                self.assertTrue(clear_done.is_set())
                 self.assertLess(order.index("clear_finished"), order.index("exchange"))
                 self.assertIsNone(desktop._pending_signin_payload())
                 self.assertFalse(desktop.login_busy)
 
-            # Clear failure must abort before exchange_code starts.
-            for mode in ("submit_error", "finish_error"):
+            real_sync_clear = Desktop._sync_notify_clear.__get__(desktop, Desktop)
+            for mode in ("submit_error", "finish_error", "timeout"):
                 eval_started.clear()
                 eval_finish_cb.clear()
                 order.clear()
+                events.clear()
                 desktop.view = ControlledView(mode)
                 desktop.login_busy = True
+                desktop._sync_notify_clear = (
+                    (lambda aid, seq, timeout=0.05: real_sync_clear(aid, seq, timeout=0.05))
+                    if mode == "timeout"
+                    else real_sync_clear
+                )
                 with (
                     patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
                     patch("webbrowser.open", return_value=True),
-                    patch.object(ChatGPTPlanClient, "exchange_code", side_effect=AssertionError("exchange must not start when clear fails")),
+                    patch.object(ChatGPTPlanClient, "exchange_code") as mock_exchange,
                     patch.object(GLib.MainContext, "is_owner", return_value=False),
                 ):
                     w_fail = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, f"clear-fail-{mode}"), daemon=True)
@@ -2014,13 +2014,20 @@ class MapperTests(unittest.TestCase):
                     while w_fail.is_alive() and time.monotonic() < deadline:
                         while ctx.pending():
                             ctx.iteration(False)
-                        if "run" in eval_finish_cb:
+                        if mode != "timeout" and "run" in eval_finish_cb:
                             fn = eval_finish_cb.pop("run")
                             fn()
                         time.sleep(0.01)
                     w_fail.join(timeout=3.0)
                     self.assertFalse(w_fail.is_alive())
-                    self.assertNotIn("exchange", order)
+                    mock_exchange.assert_not_called()
+                    self.assertTrue(
+                        any(
+                            e[0] == "account_error" and "Could not clear the sign-in address" in str(e[1])
+                            for e in events
+                        ),
+                        f"expected clearance error for mode={mode}, got {events}",
+                    )
         finally:
             release_first_launch.set()
             desktop._account_executor.shutdown(wait=True)
