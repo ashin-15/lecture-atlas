@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import sys
+import wave
 from pathlib import Path
 from typing import Protocol
 
@@ -12,6 +13,7 @@ from .models import Passage
 
 ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv"
+SAMPLE_RATE = 16000
 SETUP = "Local English transcription needs faster-whisper and base.en. Run ./setup-asr from the project folder, then import again."
 
 
@@ -67,14 +69,34 @@ def parse_segments(rows: list[dict]) -> list[Passage]:
     return passages
 
 
+def load_wav(audio: Path):
+    import numpy as np
+
+    with wave.open(str(audio), "rb") as source:
+        channels = source.getnchannels()
+        sample_width = source.getsampwidth()
+        frame_rate = source.getframerate()
+        comptype = source.getcomptype()
+        frame_count = source.getnframes()
+        if channels != 1 or sample_width != 2 or frame_rate != SAMPLE_RATE or comptype != "NONE":
+            raise ValueError("Expected mono 16 kHz signed 16-bit PCM WAV audio.")
+        raw = source.readframes(frame_count)
+    if frame_count == 0 or len(raw) != frame_count * 2:
+        raise ValueError("WAV audio is empty or truncated.")
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
 def recognize(audio: Path, model: Path) -> list[dict]:
     from faster_whisper import WhisperModel
 
     # Without a local tokenizer, faster-whisper falls back to a remote pretrained one.
     if not (model / "tokenizer.json").is_file():
         raise ValueError(SETUP)
+    # Pass PCM samples directly so faster-whisper skips PyAV decoding (av.open rejects
+    # metadata_errors in newer PyAV releases).
+    samples = load_wav(audio)
     engine = WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True)
-    segments, _ = engine.transcribe(str(audio), language="en")
+    segments, _ = engine.transcribe(samples, language="en")
     return [
         {"start": s.start, "end": s.end, "text": s.text, "avg_logprob": s.avg_logprob}
         for s in segments

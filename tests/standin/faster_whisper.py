@@ -2,9 +2,10 @@
 
 import json
 import os
-import wave
 from pathlib import Path
 from types import SimpleNamespace
+
+import numpy as np
 
 
 class WhisperModel:
@@ -17,8 +18,10 @@ class WhisperModel:
     def transcribe(self, audio, *, language):
         if language != "en":
             raise ValueError("Expected English speech.")
-        with wave.open(audio) as source:
-            length = source.getnframes() / source.getframerate()
+        # Require pre-decoded float32 PCM so regressing to a file path fails here too.
+        if not isinstance(audio, np.ndarray) or audio.dtype != np.float32 or audio.ndim != 1:
+            raise ValueError("Expected a 1-D float32 NumPy array.")
+        length = audio.shape[0] / 16000
         sample = Path(__file__).parents[2] / "lecture_atlas/samples/history.json"
         cues = json.loads(sample.read_text())["passages"]
         if length < cues[-1]["end"]:

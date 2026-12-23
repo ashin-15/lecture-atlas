@@ -190,6 +190,43 @@ The decline started earlier in some regions.
                 self.assertEqual(rows[2]["start"], cues[2]["start"])
                 self.assertIn(lecture, [p["lecture"] for p in self.library.search("some regions")])
 
+    def test_load_wav_validates_pcm_and_scales_samples(self):
+        # Validate normalized mono 16 kHz s16le PCM loading used to bypass PyAV re-decoding.
+        import struct
+
+        import numpy as np
+
+        def write_wav(name, *, channels=1, width=2, rate=16000, frames=b""):
+            path = self.root / name
+            with wave.open(str(path), "wb") as out:
+                out.setnchannels(channels)
+                out.setsampwidth(width)
+                out.setframerate(rate)
+                out.writeframes(frames)
+            return path
+
+        raw = struct.pack("<4h", 0, 16384, -32768, 32767)
+        good = write_wav("good.wav", frames=raw)
+        samples = asr.load_wav(good)
+        self.assertEqual(samples.dtype, np.float32)
+        self.assertEqual(samples.ndim, 1)
+        np.testing.assert_allclose(
+            samples,
+            np.array([0.0, 0.5, -1.0, 32767 / 32768.0], dtype=np.float32),
+            atol=1e-7,
+        )
+
+        for label, kwargs in [
+            ("stereo", {"channels": 2, "frames": b"\x00\x00\x00\x00"}),
+            ("8khz", {"rate": 8000, "frames": b"\x00\x00"}),
+            ("8bit", {"width": 1, "frames": b"\x80"}),
+            ("empty", {"frames": b""}),
+        ]:
+            with self.subTest(case=label):
+                bad = write_wav(f"{label}.wav", **kwargs)
+                with self.assertRaises(ValueError):
+                    asr.load_wav(bad)
+
     def test_missing_local_model_explains_setup_before_decoding(self):
         decoder = Mock(wraps=subprocess.run)
         with (
