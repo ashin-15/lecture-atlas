@@ -16,7 +16,7 @@ let previewRequest = 0, consentPreview = null, consentBinding = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
 let importBusy = false, loginBusy = false, navEpoch = 0;
-let pendingSigninAttemptId = '';
+let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0;
 
 function element(tag, text, style) {
   const item = document.createElement(tag);
@@ -62,7 +62,6 @@ function dialogFeedback(selector, message, error = false) {
 
 function setPendingSigninStatus(message, error = false) {
   const el = $('#pending-signin-status');
-  el.hidden = !message;
   el.textContent = message || '';
   el.classList.toggle('error', error);
 }
@@ -73,7 +72,7 @@ function clearPendingSigninDom() {
   $('#pending-signin-open').disabled = true;
   $('#pending-signin-copy').disabled = true;
   $('#pending-signin-panel').hidden = true;
-  setPendingSigninStatus('');
+  setPendingSigninStatus('Waiting for sign-in in your browser.');
 }
 
 function showPendingSignin(data) {
@@ -92,7 +91,7 @@ function showPendingSignin(data) {
       true
     );
   } else {
-    setPendingSigninStatus('');
+    setPendingSigninStatus('Waiting for sign-in in your browser.');
   }
   $('#pending-signin-panel').scrollIntoView({ block: 'nearest' });
 }
@@ -785,26 +784,37 @@ window.receive = message => {
     else notice(message.value, true);
   } else if (message.event === 'chatgpt_signin_state') {
     if (!message.value) {
+      if (message.attempt_seq != null && message.attempt_seq < latestSigninSeq) return;
       clearPendingSigninDom();
       return;
     }
+    const seq = Number(message.value.attempt_seq || 0);
+    if (seq && seq < latestSigninSeq) return;
+    if (seq > latestSigninSeq) latestSigninSeq = seq;
+    activeSigninAttemptId = String(message.value.attempt_id);
     loginBusy = true;
     renderAccounts();
     if (accountsDialog.open) showPendingSignin(message.value);
     else clearPendingSigninDom();
   } else if (message.event === 'chatgpt_signin_status') {
-    if (!pendingSigninAttemptId || message.attempt_id !== pendingSigninAttemptId) return;
+    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    if (!activeSigninAttemptId || message.attempt_id !== activeSigninAttemptId) return;
     if (message.status === 'stale') {
       clearPendingSigninDom();
       return;
     }
-    if (accountsDialog.open) setPendingSigninStatus(message.value, Boolean(message.error));
+    if (pendingSigninAttemptId === activeSigninAttemptId && accountsDialog.open) {
+      setPendingSigninStatus(message.value, Boolean(message.error));
+    }
   } else if (message.event === 'chatgpt_signin_cleared') {
-    if (pendingSigninAttemptId && message.attempt_id && message.attempt_id !== pendingSigninAttemptId) return;
+    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    if (activeSigninAttemptId && message.attempt_id && message.attempt_id !== activeSigninAttemptId) return;
     clearPendingSigninDom();
   } else if (message.event === 'login_done') {
-    if (pendingSigninAttemptId && message.attempt_id && message.attempt_id !== pendingSigninAttemptId) return;
+    if (message.attempt_seq != null && Number(message.attempt_seq) < latestSigninSeq) return;
+    if (activeSigninAttemptId && message.attempt_id && message.attempt_id !== activeSigninAttemptId) return;
     loginBusy = false;
+    activeSigninAttemptId = '';
     clearPendingSigninDom();
     renderAccounts();
   } else if (message.event === 'consent_preview') {

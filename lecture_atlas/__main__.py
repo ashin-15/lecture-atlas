@@ -10,7 +10,7 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 import gi
 
@@ -81,6 +81,60 @@ def _safe_pending_auth_url(auth_url: str) -> str:
     return auth_url
 
 
+class _NonPersistentClipboardOwner:
+    """GTK 3 selection owner that reports ownership failure and never requests clipboard storage."""
+
+    _TARGETS = (
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "TEXT",
+        "STRING",
+    )
+
+    def __init__(self):
+        self._text = ""
+        self._owner = None
+
+    def _ensure_owner(self):
+        if self._owner is not None:
+            return self._owner
+        owner = Gtk.Invisible()
+        for info, target in enumerate(self._TARGETS):
+            Gtk.selection_add_target(owner, Gdk.SELECTION_CLIPBOARD, Gdk.Atom.intern(target, False), info)
+        owner.connect("selection-get", self._on_get)
+        owner.connect("selection-clear-event", self._on_clear)
+        self._owner = owner
+        return owner
+
+    def _on_get(self, _widget, selection_data, _info, _time):
+        if self._text:
+            selection_data.set_text(self._text, -1)
+
+    def _on_clear(self, _widget, _event):
+        self._text = ""
+        return True
+
+    def copy_text(self, text: str) -> bool:
+        owner = self._ensure_owner()
+        self._text = text
+        if not Gtk.selection_owner_set(owner, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME):
+            self._text = ""
+            return False
+        return True
+
+    def clear(self):
+        self._text = ""
+        if self._owner is not None:
+            Gtk.selection_remove_all(self._owner)
+
+    def destroy(self):
+        self.clear()
+        if self._owner is not None:
+            self._owner.destroy()
+            self._owner = None
+
+
 class Desktop:
     def __init__(self, library, url, vault=None):
         self.library = library
@@ -94,7 +148,9 @@ class Desktop:
         self.disconnect_busy = False
         self._closing = False
         self._signin_lock = Lock()
+        self._signin_seq = 0
         self._pending_signin: dict | None = None
+        self._clipboard_owner = _NonPersistentClipboardOwner()
         self.selection_epoch = 0
         self._disconnect_epochs: dict[str, int] = {}
         self.approved_packs: dict[int, dict] = {}
@@ -398,20 +454,40 @@ class Desktop:
         except (ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
 
-    def _pending_signin_payload(self) -> dict | None:
+    def _next_signin_seq(self) -> int:
+        with self._signin_lock:
+            self._signin_seq += 1
+            return self._signin_seq
+
+    def _active_pending_signin(self, attempt_id: str | None = None) -> dict | None:
         with self._signin_lock:
             pending = self._pending_signin
             if (
                 not pending
+                or (attempt_id is not None and (not attempt_id or pending["attempt_id"] != attempt_id))
                 or pending["callback_result"].done.is_set()
                 or time.monotonic() >= pending["deadline"]
             ):
                 return None
             return {
                 "attempt_id": pending["attempt_id"],
+                "attempt_seq": pending["attempt_seq"],
                 "auth_url": pending["auth_url"],
                 "open_failed": bool(pending["open_failed"]),
             }
+
+    def _pending_signin_payload(self, attempt_id: str | None = None) -> dict | None:
+        return self._active_pending_signin(attempt_id)
+
+    def _idle_notify_signin_state(self, attempt_id: str):
+        def _deliver():
+            # Revalidate on the GTK thread so a delayed snapshot never revives an ended attempt.
+            payload = self._pending_signin_payload(attempt_id)
+            if payload is not None:
+                self.notify("chatgpt_signin_state", payload)
+            return False
+
+        GLib.idle_add(_deliver)
 
     def _clear_pending_signin(self, attempt_id: str | None = None) -> dict | None:
         with self._signin_lock:
@@ -423,17 +499,119 @@ class Desktop:
             self._pending_signin = None
             return pending
 
-    def _handle_reopen_chatgpt_signin(self, attempt_id: str):
+    def _shutdown_callback_server(self, pending: dict | None):
+        if not pending or pending.get("server") is None:
+            return
         with self._signin_lock:
-            pending = self._pending_signin
-            active = (
-                pending is not None
-                and bool(attempt_id)
-                and pending["attempt_id"] == attempt_id
-                and not pending["callback_result"].done.is_set()
-                and time.monotonic() < pending["deadline"]
-            )
-            auth_url = pending["auth_url"] if active else ""
+            if pending.get("shutdown_started"):
+                return
+            pending["shutdown_started"] = True
+        server = pending["server"]
+
+        def _close_server():
+            try:
+                server.shutdown()
+                server.server_close()
+            except OSError:
+                pass
+
+        Thread(target=_close_server, daemon=True).start()
+
+    def _sync_notify_clear(self, attempt_id: str, attempt_seq: int, timeout: float = 1.5):
+        payload = json.dumps(
+            {
+                "event": "chatgpt_signin_cleared",
+                "value": None,
+                "attempt_id": attempt_id,
+                "attempt_seq": attempt_seq,
+            }
+        )
+        script = f"window.receive({payload})"
+        owner = getattr(self, "_clipboard_owner", None)
+        view = getattr(self, "view", None)
+        if self._closing or view is None or not hasattr(view, "evaluate_javascript"):
+            if owner is not None:
+                GLib.idle_add(lambda: (owner.clear(), False)[1])
+            self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id, attempt_seq=attempt_seq)
+            return
+        main_context = GLib.MainContext.default()
+        if main_context.is_owner():
+            if owner is not None:
+                owner.clear()
+            view.evaluate_javascript(script, -1)
+            return
+        done = Event()
+
+        def _on_eval_done(webview, res, _user_data):
+            try:
+                webview.evaluate_javascript_finish(res)
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        def _deliver():
+            if owner is not None:
+                owner.clear()
+            if self._closing:
+                done.set()
+                return False
+            try:
+                view.evaluate_javascript(script, -1, None, None, None, _on_eval_done, None)
+            except Exception:
+                done.set()
+            return False
+
+        GLib.idle_add(_deliver)
+        done.wait(timeout=timeout)
+
+    def _launch_browser_async(self, attempt_id: str, attempt_seq: int, auth_url: str, *, initial: bool):
+        def _runner():
+            try:
+                safe_url = _safe_pending_auth_url(auth_url)
+                opened = bool(webbrowser.open(safe_url))
+            except Exception:
+                opened = False
+            with self._signin_lock:
+                current = self._pending_signin
+                still_active = (
+                    current is not None
+                    and current["attempt_id"] == attempt_id
+                    and not current["callback_result"].done.is_set()
+                    and time.monotonic() < current["deadline"]
+                )
+                if still_active:
+                    current["open_failed"] = not opened
+            if not still_active:
+                return
+            if opened:
+                self._idle_notify(
+                    "chatgpt_signin_status",
+                    "Opened the sign-in page in your browser.",
+                    attempt_id=attempt_id,
+                    attempt_seq=attempt_seq,
+                    status="opened",
+                    error=False,
+                )
+            else:
+                msg = (
+                    "Could not open your browser automatically. Use Open the sign-in page or Copy address below to finish on this computer."
+                    if initial
+                    else "Could not open your browser. Try again or copy the address to finish on this computer."
+                )
+                self._idle_notify(
+                    "chatgpt_signin_status",
+                    msg,
+                    attempt_id=attempt_id,
+                    attempt_seq=attempt_seq,
+                    status="open_failed",
+                    error=True,
+                )
+
+        Thread(target=_runner, daemon=True).start()
+
+    def _handle_reopen_chatgpt_signin(self, attempt_id: str):
+        active = self._active_pending_signin(attempt_id)
         if not active:
             self.notify(
                 "chatgpt_signin_status",
@@ -443,42 +621,23 @@ class Desktop:
                 error=True,
             )
             return
-        try:
-            opened = bool(webbrowser.open(_safe_pending_auth_url(auth_url)))
-        except (OSError, ValueError):
-            opened = False
-        with self._signin_lock:
-            current = self._pending_signin
-            if current and current["attempt_id"] == attempt_id:
-                current["open_failed"] = not opened
-        if opened:
-            self.notify(
-                "chatgpt_signin_status",
-                "Opened the sign-in page in your browser.",
-                attempt_id=attempt_id,
-                status="opened",
-                error=False,
-            )
-        else:
-            self.notify(
-                "chatgpt_signin_status",
-                "Could not open your browser. Try again or copy the address to finish on this computer.",
-                attempt_id=attempt_id,
-                status="open_failed",
-                error=True,
-            )
+        self.notify(
+            "chatgpt_signin_status",
+            "Opening the sign-in page in your browser…",
+            attempt_id=active["attempt_id"],
+            attempt_seq=active["attempt_seq"],
+            status="opening",
+            error=False,
+        )
+        self._launch_browser_async(
+            active["attempt_id"],
+            active["attempt_seq"],
+            active["auth_url"],
+            initial=False,
+        )
 
     def _handle_copy_chatgpt_signin(self, attempt_id: str):
-        with self._signin_lock:
-            pending = self._pending_signin
-            active = (
-                pending is not None
-                and bool(attempt_id)
-                and pending["attempt_id"] == attempt_id
-                and not pending["callback_result"].done.is_set()
-                and time.monotonic() < pending["deadline"]
-            )
-            auth_url = pending["auth_url"] if active else ""
+        active = self._active_pending_signin(attempt_id)
         if not active:
             self.notify(
                 "chatgpt_signin_status",
@@ -489,17 +648,16 @@ class Desktop:
             )
             return
         try:
-            safe_url = _safe_pending_auth_url(auth_url)
-            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            if clipboard is None:
-                raise RuntimeError("Clipboard unavailable.")
-            clipboard.set_text(safe_url, -1)
-            # Do not call clipboard.store() so Lecture Atlas requests no clipboard persistence.
+            safe_url = _safe_pending_auth_url(active["auth_url"])
+            owner = self._clipboard_owner
+            if not owner.copy_text(safe_url):
+                raise RuntimeError("Clipboard ownership refused.")
         except Exception:
             self.notify(
                 "chatgpt_signin_status",
                 "Could not copy the address. Select and copy it from the field instead.",
-                attempt_id=attempt_id,
+                attempt_id=active["attempt_id"],
+                attempt_seq=active["attempt_seq"],
                 status="copy_failed",
                 error=True,
             )
@@ -507,7 +665,8 @@ class Desktop:
         self.notify(
             "chatgpt_signin_status",
             "Sign-in address copied. Keep it private.",
-            attempt_id=attempt_id,
+            attempt_id=active["attempt_id"],
+            attempt_seq=active["attempt_seq"],
             status="copied",
             error=False,
         )
@@ -518,9 +677,10 @@ class Desktop:
         existing_id: str | None = None,
         attempt_id: str | None = None,
     ):
-        server = None
-        server_closed = False
+        pending_record = None
         attempt_id = attempt_id or secrets.token_hex(8)
+        attempt_seq = self._next_signin_seq()
+        cleared = False
         try:
             client = ChatGPTPlanClient()
             info = provider_info("chatgpt_plan")
@@ -534,8 +694,7 @@ class Desktop:
             nonce = secrets.token_urlsafe(24)
             verifier, challenge = make_pkce_pair()
             server, redirect_uri, callback_result = _start_loopback_callback(state)
-            # Submitted reconnect=show-address choice omits id_token_hint at source so the
-            # same outbound URL is safe to display, reopen, and explicitly copy.
+            # Omit id_token_hint at source so the same outbound URL is safe to display and copy.
             auth_url = _safe_pending_auth_url(
                 client.build_authorize_url(
                     redirect_uri=redirect_uri,
@@ -548,41 +707,22 @@ class Desktop:
                 )
             )
             deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
+            pending_record = {
+                "attempt_id": attempt_id,
+                "attempt_seq": attempt_seq,
+                "auth_url": auth_url,
+                "deadline": deadline,
+                "open_failed": False,
+                "server": server,
+                "callback_result": callback_result,
+                "shutdown_started": False,
+            }
             with self._signin_lock:
                 if self._closing:
                     raise ProviderError("Sign-in cancelled because Lecture Atlas is closing.")
-                self._pending_signin = {
-                    "attempt_id": attempt_id,
-                    "auth_url": auth_url,
-                    "deadline": deadline,
-                    "open_failed": False,
-                    "server": server,
-                    "callback_result": callback_result,
-                }
-            self._idle_notify(
-                "chatgpt_signin_state",
-                {
-                    "attempt_id": attempt_id,
-                    "auth_url": auth_url,
-                    "open_failed": False,
-                },
-            )
-            try:
-                opened = bool(webbrowser.open(auth_url))
-            except OSError:
-                opened = False
-            if not opened:
-                with self._signin_lock:
-                    current = self._pending_signin
-                    if current and current["attempt_id"] == attempt_id:
-                        current["open_failed"] = True
-                self._idle_notify(
-                    "chatgpt_signin_status",
-                    "Could not open your browser automatically. Use Open the sign-in page or Copy address below to finish on this computer.",
-                    attempt_id=attempt_id,
-                    status="open_failed",
-                    error=True,
-                )
+                self._pending_signin = pending_record
+            self._idle_notify_signin_state(attempt_id)
+            self._launch_browser_async(attempt_id, attempt_seq, auth_url, initial=True)
             start_disconnect_epoch = self._disconnect_epochs.get(existing_id, 0) if existing_id else 0
             remaining = max(0.0, deadline - time.monotonic())
             try:
@@ -592,9 +732,10 @@ class Desktop:
                     timeout=remaining,
                 )
             finally:
-                # Drop the address and disable actions before token exchange, or on timeout/refusal/exit.
+                # Finish clearing the field and disabling actions before starting token exchange.
                 self._clear_pending_signin(attempt_id)
-                self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id)
+                self._sync_notify_clear(attempt_id, attempt_seq)
+                cleared = True
             try:
                 secret_record, identity = client.exchange_code(
                     client_id=issued_client_id,
@@ -669,18 +810,13 @@ class Desktop:
         except (ProviderError, ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
         finally:
-            self._clear_pending_signin(attempt_id)
-            self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id)
+            if not cleared:
+                self._clear_pending_signin(attempt_id)
+                self._idle_notify("chatgpt_signin_cleared", attempt_id=attempt_id, attempt_seq=attempt_seq)
             with self._signin_lock:
                 self.login_busy = False
-            self._idle_notify("login_done", attempt_id=attempt_id)
-            if server is not None and not server_closed:
-                server_closed = True
-                try:
-                    server.shutdown()
-                    server.server_close()
-                except OSError:
-                    pass
+            self._idle_notify("login_done", attempt_id=attempt_id, attempt_seq=attempt_seq)
+            self._shutdown_callback_server(pending_record)
 
     def _handle_disconnect_account(self, account_id: str):
         try:
@@ -866,11 +1002,10 @@ class Desktop:
         if pending:
             pending["callback_result"].error = "Sign-in cancelled because Lecture Atlas closed."
             pending["callback_result"].done.set()
-            try:
-                pending["server"].shutdown()
-                pending["server"].server_close()
-            except OSError:
-                pass
+            self._shutdown_callback_server(pending)
+        owner = getattr(self, "_clipboard_owner", None)
+        if owner is not None:
+            owner.destroy()
         if self.job:
             self.job.cancel()
         if self.import_thread and self.import_thread.is_alive():
