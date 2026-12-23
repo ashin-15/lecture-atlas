@@ -44,6 +44,7 @@
           <h1></h1>
           <div id="meta"></div>
           <div class="heading-actions">
+            <button type="button" id="rename-class" class="secondary-ghost" hidden>Rename class…</button>
             <button type="button" id="delete-class" class="danger-ghost" hidden>Delete class…</button>
           </div>
         </div>
@@ -86,6 +87,20 @@
       <div id="concept-map" hidden></div>
     </aside>
   </div>
+
+  <dialog id="rename-dialog" aria-labelledby="rename-dialog-title" aria-describedby="rename-dialog-target">
+    <form id="rename-form" novalidate>
+      <h1 id="rename-dialog-title">Rename class</h1>
+      <p id="rename-dialog-target" class="delete-target"></p>
+      <label for="rename-title-input">Class title</label>
+      <input id="rename-title-input" name="title" type="text" autocomplete="off">
+      <p id="rename-feedback" class="dialog-feedback" role="status" hidden></p>
+      <div class="actions">
+        <button type="button" id="cancel-rename">Cancel</button>
+        <button type="submit" id="confirm-rename" class="primary">Rename</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="delete-dialog" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-desc">
     <h1 id="delete-dialog-title"></h1>

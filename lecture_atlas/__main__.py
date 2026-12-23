@@ -160,6 +160,7 @@ class Desktop:
         self.map_busy = False
         self.notes_busy = False
         self.delete_busy = False
+        self.rename_busy = False
         self._notes_cancel = Event()
         self.login_busy = False
         self.disconnect_busy = False
@@ -243,7 +244,7 @@ class Desktop:
         action = message.get("action")
 
         if action == "choose":
-            if self.job or self.delete_busy:
+            if self.job or self.delete_busy or self.rename_busy:
                 return
             self.pending = self.choose()
             if self.pending:
@@ -254,7 +255,7 @@ class Desktop:
                     day=date.today().isoformat(),
                     audio=self.pending.suffix.lower() in AUDIO,
                 )
-        elif action == "import" and self.pending and not self.job and not self.delete_busy:
+        elif action == "import" and self.pending and not self.job and not self.delete_busy and not self.rename_busy:
             # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None
             job = ImportJob()
@@ -263,6 +264,8 @@ class Desktop:
             self.import_thread.start()
         elif action == "delete_lecture":
             self._handle_delete_lecture(message)
+        elif action == "rename_lecture":
+            self._handle_rename_lecture(message)
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
             self.notify(
@@ -278,15 +281,15 @@ class Desktop:
                 str(message.get("mmproj_path", "")),
             )
         elif action == "preview_notes_consent":
-            if self.delete_busy:
-                self.notify("notes_consent_error", "Wait for class deletion to finish before creating study notes.")
+            if self.delete_busy or self.rename_busy:
+                self.notify("notes_consent_error", "Wait for the current class change to finish before creating study notes.")
                 return
             self._handle_preview_notes_consent(message)
         elif action == "run_study_notes":
-            if self.notes_busy or self.map_busy or self.delete_busy:
+            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
                 self.notify(
                     "notes_error",
-                    "Another study notes, mapping or deletion operation is already running.",
+                    "Another study notes, mapping, rename or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -298,8 +301,8 @@ class Desktop:
             self._notes_cancel.set()
             self.notify("notes_progress", {"status": "cancelling", "message": "Cancelling… Preserving previous notes."})
         elif action == "toggle_checklist":
-            if self.delete_busy:
-                self.notify("notes_error", "Wait for class deletion to finish before updating the checklist.")
+            if self.delete_busy or self.rename_busy:
+                self.notify("notes_error", "Wait for the current class change to finish before updating the checklist.")
                 return
             self._handle_toggle_checklist(
                 message.get("lecture"),
@@ -353,8 +356,8 @@ class Desktop:
             if usage_url and not webbrowser.open(usage_url):
                 self.notify("account_error", f"Could not open browser. Visit {usage_url} to view ChatGPT usage.")
         elif action == "preview_consent":
-            if self.delete_busy:
-                self.notify("consent_error", "Wait for class deletion to finish before mapping.")
+            if self.delete_busy or self.rename_busy:
+                self.notify("consent_error", "Wait for the current class change to finish before mapping.")
                 return
             self._handle_preview_consent(
                 message.get("lecture"),
@@ -367,10 +370,10 @@ class Desktop:
                 include_explanations=bool(message.get("include_explanations", False)),
             )
         elif action == "run_map":
-            if self.map_busy or self.notes_busy or self.delete_busy:
+            if self.map_busy or self.notes_busy or self.delete_busy or self.rename_busy:
                 self.notify(
                     "map_error",
-                    "A mapping, notes or deletion operation is already running.",
+                    "A mapping, notes, rename or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -378,10 +381,10 @@ class Desktop:
             self.map_busy = True
             self._start_critical_thread(self._handle_run_map, message)
         elif action == "import_prompt_pack":
-            if self.map_busy or self.notes_busy or self.delete_busy:
+            if self.map_busy or self.notes_busy or self.delete_busy or self.rename_busy:
                 self.notify(
                     "pack_error",
-                    "A mapping, notes or deletion operation is already running.",
+                    "A mapping, notes, rename or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
@@ -436,6 +439,8 @@ class Desktop:
     def _busy_reason_for_delete(self) -> str | None:
         if self.delete_busy:
             return "Another class deletion is already in progress."
+        if self.rename_busy:
+            return "Wait for the class rename to finish before deleting a class."
         if self.job:
             return "Wait for the current import and transcription to finish before deleting a class."
         if self.map_busy:
@@ -443,6 +448,166 @@ class Desktop:
         if self.notes_busy:
             return "Wait for study notes generation or cancellation to finish before deleting a class."
         return None
+
+    def _busy_reason_for_rename(self) -> str | None:
+        if self.rename_busy:
+            return "Another class rename is already in progress."
+        if self.delete_busy:
+            return "Wait for class deletion to finish before renaming a class."
+        if self.job:
+            return "Wait for the current import and transcription to finish before renaming a class."
+        if self.map_busy:
+            return "Wait for mapping or Prompt Pack validation to finish before renaming a class."
+        if self.notes_busy:
+            return "Wait for study notes generation or cancellation to finish before renaming a class."
+        return None
+
+    def _idle_finish_rename(self, event, value=None, **details):
+        def _deliver():
+            self.rename_busy = False
+            if event == "lecture_renamed":
+                lid = details.get("lecture")
+                if lid is not None:
+                    self.approved_packs.pop(lid, None)
+            self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def _handle_rename_lecture(self, message: dict):
+        req_id = message.get("request_id")
+        raw_id = message.get("lecture")
+        if not isinstance(req_id, str) or not req_id.strip():
+            self.notify(
+                "rename_error",
+                "Invalid rename request.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            self.notify(
+                "rename_error",
+                "Invalid class identifier.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        expected_course = message.get("course")
+        expected_title = message.get("title")
+        expected_day = message.get("day")
+        expected_sample = message.get("sample")
+        raw_new_title = message.get("new_title")
+        if (
+            not isinstance(expected_course, str)
+            or not isinstance(expected_title, str)
+            or not isinstance(expected_day, str)
+            or not isinstance(expected_sample, bool)
+        ):
+            self.notify(
+                "rename_error",
+                "Missing class identity details for rename.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        try:
+            trimmed = self.library.validate_title(raw_new_title)
+        except ValueError as error:
+            self.notify(
+                "rename_error",
+                str(error),
+                lecture=raw_id,
+                request_id=req_id,
+                status="invalid",
+            )
+            return
+        if trimmed == expected_title:
+            self.notify(
+                "rename_error",
+                "Enter a different class title.",
+                lecture=raw_id,
+                request_id=req_id,
+                status="unchanged",
+            )
+            return
+        busy = self._busy_reason_for_rename()
+        if busy:
+            self.notify(
+                "rename_error",
+                busy,
+                lecture=raw_id,
+                request_id=req_id,
+                status="busy",
+            )
+            return
+        self.rename_busy = True
+
+        def _worker():
+            try:
+                result = self.library.rename_lecture(
+                    raw_id,
+                    trimmed,
+                    expected_course=expected_course,
+                    expected_title=expected_title,
+                    expected_day=expected_day,
+                    expected_sample=expected_sample,
+                )
+            except ValueError as error:
+                self._idle_finish_rename(
+                    "rename_error",
+                    scrub_secrets(str(error)),
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="invalid",
+                )
+                return
+            except (sqlite3.Error, OSError) as error:
+                self._idle_finish_rename(
+                    "rename_error",
+                    scrub_secrets(str(error)),
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="error",
+                )
+                return
+            status = result.get("status")
+            if status == "renamed":
+                self._idle_finish_rename(
+                    "lecture_renamed",
+                    result,
+                    lecture=raw_id,
+                    request_id=req_id,
+                )
+            elif status == "unchanged":
+                self._idle_finish_rename(
+                    "rename_error",
+                    "Enter a different class title.",
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="unchanged",
+                )
+            elif status == "not_found":
+                self._idle_finish_rename(
+                    "rename_error",
+                    "This class was already removed from the library.",
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="not_found",
+                )
+            else:
+                self._idle_finish_rename(
+                    "rename_error",
+                    "This class changed before it was renamed. Review the updated title and try again.",
+                    lecture=raw_id,
+                    request_id=req_id,
+                    status="stale",
+                )
+
+        self._start_critical_thread(_worker)
 
     def _idle_finish_delete(self, event, value=None, **details):
         def _deliver():
@@ -1275,8 +1440,8 @@ class Desktop:
             self.map_busy = False
 
     def _handle_copy_pack(self, lecture_id, pack_id: str):
-        if self.delete_busy:
-            self.notify("pack_error", "Wait for class deletion to finish before copying.")
+        if self.delete_busy or self.rename_busy:
+            self.notify("pack_error", "Wait for the current class change to finish before copying.")
             return
         try:
             lid = int(lecture_id)

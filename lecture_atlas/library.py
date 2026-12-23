@@ -15,6 +15,7 @@ from .models import Passage, annotate
 
 SAMPLES = Path(__file__).parent / "samples"
 REPLAY_WAV_RE = re.compile(r"^[0-9a-f]{32}\.wav$")
+MAX_TITLE_UTF16 = 240
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lectures (
@@ -432,6 +433,73 @@ class Library:
             "cleanup_status": cleanup_status,
             "cleanup_error": cleanup_error,
         }
+
+    @staticmethod
+    def validate_title(raw_title) -> str:
+        """Validate a single-line class title against Import's 240 UTF-16 code unit limit."""
+        if not isinstance(raw_title, str):
+            raise ValueError("Enter a class title.")
+        if "\r" in raw_title or "\n" in raw_title:
+            raise ValueError("Class title must be a single line.")
+        trimmed = raw_title.strip()
+        if not trimmed:
+            raise ValueError("Enter a class title.")
+        # Match HTML maxlength's UTF-16 code unit counting (supplementary characters count as 2).
+        if len(trimmed.encode("utf-16-le")) // 2 > MAX_TITLE_UTF16:
+            raise ValueError(f"Class title must be {MAX_TITLE_UTF16} characters or fewer.")
+        return trimmed
+
+    def rename_lecture(
+        self,
+        lecture_id: int,
+        new_title: str,
+        *,
+        expected_course: str | None = None,
+        expected_title: str | None = None,
+        expected_day: str | None = None,
+        expected_sample: bool | None = None,
+    ) -> dict:
+        if isinstance(lecture_id, bool) or not isinstance(lecture_id, int) or lecture_id <= 0:
+            raise ValueError("Invalid class identifier.")
+        trimmed = self.validate_title(new_title)
+
+        with self._write_transaction() as db:
+            row = db.execute(
+                "SELECT id, course, title, day, seconds, audio, sample "
+                "FROM lectures WHERE id = ?",
+                (lecture_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found", "lecture_id": lecture_id}
+            if (
+                (expected_course is not None and row["course"] != expected_course)
+                or (expected_title is not None and row["title"] != expected_title)
+                or (expected_day is not None and row["day"] != expected_day)
+                or (expected_sample is not None and bool(row["sample"]) != bool(expected_sample))
+            ):
+                return {"status": "stale", "lecture_id": lecture_id}
+            if row["title"] == trimmed:
+                return {
+                    "status": "unchanged",
+                    "lecture_id": lecture_id,
+                    "course": row["course"],
+                    "title": row["title"],
+                    "day": row["day"],
+                    "sample": bool(row["sample"]),
+                }
+            db.execute(
+                "UPDATE lectures SET title = ? WHERE id = ?",
+                (trimmed, lecture_id),
+            )
+            return {
+                "status": "renamed",
+                "lecture_id": lecture_id,
+                "course": row["course"],
+                "old_title": row["title"],
+                "title": trimmed,
+                "day": row["day"],
+                "sample": bool(row["sample"]),
+            }
 
     def get_lecture(self, lecture: int) -> dict | None:
         with self.connect() as db:

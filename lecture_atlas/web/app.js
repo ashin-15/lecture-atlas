@@ -8,8 +8,12 @@ const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
 const packDialog = $('#pack-dialog');
 const notesConsentDialog = $('#notes-consent-dialog');
+const renameDialog = $('#rename-dialog');
+const renameForm = $('#rename-form');
+const renameTitleInput = $('#rename-title-input');
 const deleteDialog = $('#delete-dialog');
 const fields = $('#details').elements;
+const MAX_TITLE_UTF16 = 240;
 
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
@@ -21,7 +25,8 @@ let previewRequest = 0, consentPreview = null, consentBinding = null;
 let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
 let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
-let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0;
+let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0, deleteReturnFocusId = '';
+let renameBusy = false, renameTarget = null, activeRenameRequest = null, renameRequestSeq = 0, renameReturnFocusId = '';
 let importBusy = false, loginBusy = false, navEpoch = 0, clipStopTimer = null;
 let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0, maxEndedSeq = 0;
 
@@ -30,6 +35,24 @@ function element(tag, text, style) {
   if (text != null) item.textContent = text;
   if (style) item.className = style;
   return item;
+}
+
+function makeIconSvg(pathD) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', pathD);
+  svg.append(path);
+  return svg;
+}
+
+function isClassChangeBusy() {
+  return deleteBusy || renameBusy;
+}
+
+function isSearching() {
+  return Boolean(search.value.trim());
 }
 
 function time(seconds) {
@@ -291,35 +314,139 @@ function renderChapterList() {
     $('#chapters').replaceChildren(element('p', 'No classes in this library yet.', 'empty-note'));
     return;
   }
+  const searching = isSearching();
+  const busy = isClassChangeBusy();
   $('#chapters').replaceChildren(...chapters.map(c => {
+    const isCurrent = c.id === chapter?.id;
+    const row = element('div', null, 'chapter-row' + (isCurrent ? ' is-current' : '') + (isCurrent && !searching ? ' has-actions' : ''));
+    row.dataset.lectureId = String(c.id);
+
     const item = element('button', null, 'chapter');
+    item.type = 'button';
     item.id = `chapter-${c.id}`;
-    item.disabled = deleteBusy;
-    item.setAttribute('aria-current', c.id === chapter?.id);
+    item.disabled = busy;
+    item.setAttribute('aria-current', isCurrent);
     const meta = [day(c.day)];
     if (c.seconds) meta.push(time(c.seconds));
     if (c.gaps) meta.push(count(c.gaps, 'gap'));
-    item.append(element('span', c.course, 'code'), element('span', c.title), element('small', meta.join(' · ')));
+    const top = element('div', null, 'chapter-top');
+    top.append(element('span', c.course, 'code'));
+    item.append(top, element('span', c.title, 'chapter-title'), element('small', meta.join(' · ')));
     item.onclick = () => {
-      if (deleteBusy) return;
+      if (isClassChangeBusy()) return;
       openChapter(c.id).catch(showError);
     };
-    return item;
+    row.append(item);
+
+    if (isCurrent && !searching) {
+      const actions = element('div', null, 'chapter-actions');
+      const editBtn = element('button', null, 'chapter-action');
+      editBtn.type = 'button';
+      editBtn.id = `sidebar-rename-${c.id}`;
+      editBtn.title = 'Rename class';
+      editBtn.setAttribute('aria-label', `Rename class ${c.title}`);
+      editBtn.disabled = busy;
+      editBtn.append(makeIconSvg('M13.5 3.5l3 3L6.5 16.5H3.5v-3L13.5 3.5z'));
+      editBtn.onclick = () => {
+        if (isClassChangeBusy()) return;
+        openRenameDialog(editBtn.id);
+      };
+
+      const delBtn = element('button', null, 'chapter-action danger-icon');
+      delBtn.type = 'button';
+      delBtn.id = `sidebar-delete-${c.id}`;
+      delBtn.title = 'Delete class';
+      delBtn.setAttribute('aria-label', `Delete class ${c.title}`);
+      delBtn.disabled = busy;
+      delBtn.append(makeIconSvg('M3.5 5.5h13M7.5 5.5V3.5h5v2M5.5 5.5l.8 11h7.4l.8-11'));
+      delBtn.onclick = () => {
+        if (isClassChangeBusy()) return;
+        openDeleteDialog(delBtn.id);
+      };
+
+      actions.append(editBtn, delBtn);
+      row.append(actions);
+    }
+    return row;
   }));
 }
 
+function syncClassActionVisibility() {
+  const show = Boolean(chapter && !isSearching());
+  const busy = isClassChangeBusy();
+  $('#rename-class').hidden = !show;
+  $('#rename-class').disabled = !show || busy;
+  $('#delete-class').hidden = !show;
+  $('#delete-class').disabled = !show || busy;
+  for (const row of document.querySelectorAll('#chapters .chapter-row')) {
+    const isCurrent = Number(row.dataset.lectureId) === chapter?.id;
+    row.classList.toggle('is-current', isCurrent);
+    row.querySelector('.chapter')?.setAttribute('aria-current', isCurrent);
+    const existing = row.querySelector('.chapter-actions');
+    if (isCurrent && show && !existing) {
+      renderChapterList();
+      return;
+    }
+    if ((!isCurrent || !show) && existing) {
+      existing.remove();
+      row.classList.remove('has-actions');
+    }
+  }
+}
+
+function patchChapterLabels(updated) {
+  const row = document.querySelector(`#chapters .chapter-row[data-lecture-id="${updated.id}"]`);
+  if (row) {
+    const codeEl = row.querySelector('.code');
+    if (codeEl) codeEl.textContent = updated.course;
+    const titleEl = row.querySelector('.chapter-title');
+    if (titleEl) titleEl.textContent = updated.title;
+    const metaEl = row.querySelector('small');
+    if (metaEl) {
+      const meta = [day(updated.day)];
+      if (updated.seconds) meta.push(time(updated.seconds));
+      if (updated.gaps) meta.push(count(updated.gaps, 'gap'));
+      metaEl.textContent = meta.join(' · ');
+    }
+    const editBtn = row.querySelector(`#sidebar-rename-${updated.id}`);
+    if (editBtn) editBtn.setAttribute('aria-label', `Rename class ${updated.title}`);
+    const delBtn = row.querySelector(`#sidebar-delete-${updated.id}`);
+    if (delBtn) delBtn.setAttribute('aria-label', `Delete class ${updated.title}`);
+  }
+  if (chapter?.id === updated.id && !isSearching()) {
+    $('#kicker').textContent = [updated.course, day(updated.day), updated.sample ? 'Sample' : ''].filter(Boolean).join(' · ');
+    $('main h1').textContent = updated.title;
+    $('#meta').textContent = [count(rows.length, 'passage'), 'English',
+      updated.seconds ? 'Local audio' : 'Transcript only', count(updated.gaps, 'gap')].join(' · ');
+  }
+}
+
 function hasActiveHandoff() {
-  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open || deleteDialog.open;
+  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open;
 }
 
 function busyReasonForDelete() {
   if (deleteBusy) return 'Another class deletion is already in progress.';
+  if (renameBusy) return 'Wait for the class rename to finish before deleting a class.';
   if (importBusy) return 'Wait for the current import and transcription to finish before deleting a class.';
   if (activeModelRequest != null) return 'Wait for mapping to finish before deleting a class.';
   if (activePackImportRequest != null) return 'Wait for Prompt Pack validation to finish before deleting a class.';
   if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before deleting a class.';
-  if (consentDialog.open || packDialog.open || notesConsentDialog.open) {
+  if (consentDialog.open || packDialog.open || notesConsentDialog.open || renameDialog.open) {
     return 'Finish or close the open dialog before deleting a class.';
+  }
+  return '';
+}
+
+function busyReasonForRename() {
+  if (renameBusy) return 'Another class rename is already in progress.';
+  if (deleteBusy) return 'Wait for class deletion to finish before renaming a class.';
+  if (importBusy) return 'Wait for the current import and transcription to finish before renaming a class.';
+  if (activeModelRequest != null) return 'Wait for mapping to finish before renaming a class.';
+  if (activePackImportRequest != null) return 'Wait for Prompt Pack validation to finish before renaming a class.';
+  if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before renaming a class.';
+  if (consentDialog.open || packDialog.open || notesConsentDialog.open || deleteDialog.open) {
+    return 'Finish or close the open dialog before renaming a class.';
   }
   return '';
 }
@@ -369,6 +496,8 @@ function clearReaderState() {
   $('#kicker').textContent = '';
   $('main h1').textContent = '';
   $('#meta').textContent = '';
+  $('#rename-class').hidden = true;
+  $('#rename-class').disabled = true;
   $('#delete-class').hidden = true;
   $('#delete-class').disabled = true;
 }
@@ -404,12 +533,13 @@ function showEmptyLibrary(refreshFailed = false) {
 }
 
 function setNavigationFrozen(frozen) {
-  for (const btn of document.querySelectorAll('#chapters .chapter')) btn.disabled = frozen;
+  for (const btn of document.querySelectorAll('#chapters .chapter, #chapters .chapter-action')) btn.disabled = frozen;
   for (const sel of ['#view-notes', '#view-explanation', '#view-transcript', '#tab-timeline', '#tab-map', '#open-mapper', '#choose', '#search']) {
     const el = $(sel);
     if (el) el.disabled = frozen || (sel === '#search' && !chapters.length) || (sel === '#open-mapper' && !chapter);
   }
-  $('#delete-class').disabled = frozen || !chapter;
+  $('#rename-class').disabled = frozen || !chapter || isSearching();
+  $('#delete-class').disabled = frozen || !chapter || isSearching();
 }
 
 async function loadLibrary(selected, auto = false) {
@@ -501,7 +631,7 @@ async function openChapter(id, target, auto = false) {
     $('#duration').textContent = time(chapter.seconds);
     seek.max = chapter.seconds || 0;
     meter(0);
-    for (const c of chapters) $(`#chapter-${c.id}`)?.setAttribute('aria-current', c.id === id);
+    renderChapterList();
     $(`#chapter-${id}`)?.scrollIntoView({ block: 'nearest' });
     renderTimeline();
     renderConceptMap();
@@ -1226,7 +1356,7 @@ function renderConceptMap() {
 
 function showPassages() {
   if (!chapter) {
-    $('#delete-class').hidden = true;
+    syncClassActionVisibility();
     return;
   }
   $('#kicker').textContent = [chapter.course, day(chapter.day), chapter.sample ? 'Sample' : ''].filter(Boolean).join(' · ');
@@ -1235,8 +1365,7 @@ function showPassages() {
   heading.tabIndex = -1;
   $('#meta').textContent = [count(rows.length, 'passage'), 'English',
     chapter.seconds ? 'Local audio' : 'Transcript only', count(chapter.gaps, 'gap')].join(' · ');
-  $('#delete-class').hidden = false;
-  $('#delete-class').disabled = deleteBusy;
+  syncClassActionVisibility();
   $('#passages').replaceChildren(...rows.map((p, i) => passage(p, i, false)));
   if (active) highlight(active);
 }
@@ -1276,7 +1405,7 @@ async function filter() {
   if (!query) return showPassages();
   setReaderMode('transcript');
   $('#return-bar').hidden = true;
-  $('#delete-class').hidden = true;
+  syncClassActionVisibility();
   const matches = await read(`search?q=${encodeURIComponent(query)}`);
   if (ticket !== request) return;
   if (matches.some(hit => !chapters.some(c => c.id === hit.lecture))) {
@@ -1513,7 +1642,7 @@ function requestNotesPreview() {
 }
 
 function openNotesConsentDialog() {
-  if (!chapter || deleteBusy) return;
+  if (!chapter || isClassChangeBusy()) return;
   $('#confirm-voice').checked = false;
   $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
@@ -1652,11 +1781,11 @@ function send(message) {
 
 $('#notice button').onclick = () => notice('');
 $('#choose').onclick = () => {
-  if (deleteBusy) return;
+  if (isClassChangeBusy()) return;
   send({ action: 'choose' });
 };
 $('#empty-import-btn').onclick = () => {
-  if (deleteBusy) return;
+  if (isClassChangeBusy()) return;
   send({ action: 'choose' });
 };
 $('#empty-refresh-btn').onclick = () => {
@@ -1664,13 +1793,213 @@ $('#empty-refresh-btn').onclick = () => {
 };
 $('#cancel').onclick = () => importDialog.close();
 
-function openDeleteDialog() {
-  if (!chapter || search.value.trim()) return;
+function restoreFocusTo(elementId, fallbackId) {
+  const candidate = elementId ? document.getElementById(elementId) : null;
+  if (candidate && !candidate.hidden && !candidate.disabled) {
+    candidate.focus({ preventScroll: true });
+    return;
+  }
+  const fallback = fallbackId ? document.getElementById(fallbackId) : null;
+  if (fallback && !fallback.hidden && !fallback.disabled) {
+    fallback.focus({ preventScroll: true });
+  }
+}
+
+function validateRenameTitle(rawTitle) {
+  if (typeof rawTitle !== 'string') return { error: 'Enter a class title.' };
+  if (/[\r\n]/.test(rawTitle)) return { error: 'Class title must be a single line.' };
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return { error: 'Enter a class title.' };
+  // JS string length counts UTF-16 code units, matching HTML maxlength and Python's UTF-16 check.
+  if (trimmed.length > MAX_TITLE_UTF16) {
+    return { error: `Class title must be ${MAX_TITLE_UTF16} characters or fewer.` };
+  }
+  return { title: trimmed };
+}
+
+function openRenameDialog(triggerId = 'rename-class') {
+  if (!chapter || isSearching()) return;
+  const reason = busyReasonForRename();
+  if (reason) {
+    notice(reason, true);
+    return;
+  }
+  renameTarget = {
+    id: chapter.id,
+    course: chapter.course,
+    title: chapter.title,
+    day: chapter.day,
+    sample: Boolean(chapter.sample),
+  };
+  renameReturnFocusId = triggerId;
+  const targetParts = [renameTarget.course, day(renameTarget.day)];
+  if (renameTarget.sample) targetParts.push('Sample');
+  $('#rename-dialog-target').textContent = targetParts.join(' · ');
+  renameTitleInput.value = renameTarget.title;
+  renameTitleInput.disabled = false;
+  dialogFeedback('#rename-feedback', '');
+  $('#cancel-rename').disabled = false;
+  $('#confirm-rename').disabled = false;
+  $('#confirm-rename').textContent = 'Rename';
+  renameDialog.showModal();
+  renameTitleInput.focus();
+  renameTitleInput.select();
+}
+
+function closeRenameDialogHarmless() {
+  if (renameBusy) return;
+  const returnId = renameReturnFocusId;
+  renameTarget = null;
+  dialogFeedback('#rename-feedback', '');
+  renameDialog.close();
+  if (chapter && !isSearching()) restoreFocusTo(returnId, 'rename-class');
+}
+
+$('#rename-class').onclick = () => openRenameDialog('rename-class');
+$('#cancel-rename').onclick = closeRenameDialogHarmless;
+renameDialog.addEventListener('cancel', event => {
+  if (renameBusy) {
+    event.preventDefault();
+    return;
+  }
+  renameTarget = null;
+  dialogFeedback('#rename-feedback', '');
+});
+renameDialog.addEventListener('close', () => {
+  if (!renameBusy && chapter && !isSearching()) {
+    restoreFocusTo(renameReturnFocusId, 'rename-class');
+  }
+});
+renameForm.onsubmit = event => {
+  event.preventDefault();
+  if (renameBusy || !renameTarget) return;
+  const reason = busyReasonForRename();
+  if (reason) {
+    dialogFeedback('#rename-feedback', reason, true);
+    return;
+  }
+  const checked = validateRenameTitle(renameTitleInput.value);
+  if (checked.error) {
+    dialogFeedback('#rename-feedback', checked.error, true);
+    renameTitleInput.focus();
+    return;
+  }
+  if (checked.title === renameTarget.title) {
+    dialogFeedback('#rename-feedback', 'Enter a different class title.', true);
+    renameTitleInput.focus();
+    return;
+  }
+  const target = renameTarget;
+  const reqId = `ren-${Date.now()}-${++renameRequestSeq}`;
+  renameBusy = true;
+  activeRenameRequest = { id: reqId, target };
+  setNavigationFrozen(true);
+  renameTitleInput.disabled = true;
+  $('#cancel-rename').disabled = true;
+  $('#confirm-rename').disabled = true;
+  $('#confirm-rename').textContent = 'Renaming…';
+  dialogFeedback('#rename-feedback', 'Renaming class…', false);
+  send({
+    action: 'rename_lecture',
+    lecture: target.id,
+    course: target.course,
+    title: target.title,
+    day: target.day,
+    sample: target.sample,
+    new_title: checked.title,
+    request_id: reqId,
+  });
+};
+
+function finishRenameSuccess(target, savedTitle) {
+  const idx = chapters.findIndex(c => c.id === target.id);
+  let updated = null;
+  if (idx >= 0) {
+    updated = { ...chapters[idx], title: savedTitle };
+    chapters[idx] = updated;
+  }
+  if (chapter?.id === target.id) {
+    chapter = { ...chapter, title: savedTitle };
+    updated = updated || chapter;
+  }
+  // Drop any stale in-window preview or transient pack for this class only after commit.
+  if (activePackLecture === target.id) clearPackState();
+  if (consentBinding?.lecture === target.id) invalidateConsentDialog();
+  if (notesBinding?.lecture === target.id) {
+    notesPreviewRequest++;
+    notesPreview = null;
+    notesBinding = null;
+  }
+  const returnId = renameReturnFocusId;
+  renameTarget = null;
+  renameTitleInput.disabled = false;
+  $('#cancel-rename').disabled = false;
+  $('#confirm-rename').disabled = false;
+  $('#confirm-rename').textContent = 'Rename';
+  dialogFeedback('#rename-feedback', '');
+  if (renameDialog.open) renameDialog.close();
+  setNavigationFrozen(false);
+  if (updated) patchChapterLabels(updated);
+  if (chapter && !isSearching()) restoreFocusTo(returnId, 'rename-class');
+  notice(`Renamed class to “${savedTitle}”.`);
+}
+
+async function reconcileStaleTarget(target, kind, messageText) {
+  if (kind === 'rename') {
+    renameTarget = null;
+    renameTitleInput.disabled = false;
+    $('#cancel-rename').disabled = false;
+    $('#confirm-rename').disabled = false;
+    $('#confirm-rename').textContent = 'Rename';
+    dialogFeedback('#rename-feedback', '');
+    if (renameDialog.open) renameDialog.close();
+  } else {
+    deleteTarget = null;
+    $('#cancel-delete').disabled = false;
+    $('#confirm-delete').disabled = false;
+    $('#confirm-delete').textContent = 'Delete class';
+    dialogFeedback('#delete-feedback', '');
+    if (deleteDialog.open) deleteDialog.close();
+  }
+  setNavigationFrozen(false);
+  notice(messageText, true);
+  let refreshed = false;
+  try {
+    refreshed = await refreshCatalog();
+  } catch {
+    notice(`${messageText} Could not refresh the library list.`, true);
+    return;
+  }
+  if (!refreshed) return;
+  if (!chapters.length) {
+    showEmptyLibrary(false);
+    return;
+  }
+  const fresh = chapters.find(c => c.id === target.id);
+  if (!fresh) {
+    if (chapter?.id === target.id) {
+      await finishDeleteSuccess(target, { value: { cleanup_status: 'none' } });
+      notice('This class was already removed from the library.', true);
+    }
+    return;
+  }
+  if (chapter?.id === target.id) {
+    chapter = { ...chapter, course: fresh.course, title: fresh.title, day: fresh.day, sample: fresh.sample, seconds: fresh.seconds, gaps: fresh.gaps };
+  }
+  patchChapterLabels(fresh);
+  if (chapter && !isSearching()) {
+    restoreFocusTo(kind === 'rename' ? renameReturnFocusId : deleteReturnFocusId, kind === 'rename' ? 'rename-class' : 'delete-class');
+  }
+}
+
+function openDeleteDialog(triggerId = 'delete-class') {
+  if (!chapter || isSearching()) return;
   const reason = busyReasonForDelete();
   if (reason) {
     notice(reason, true);
     return;
   }
+  deleteReturnFocusId = triggerId;
   deleteTarget = {
     id: chapter.id,
     course: chapter.course,
@@ -1709,13 +2038,14 @@ function openDeleteDialog() {
 
 function closeDeleteDialogHarmless() {
   if (deleteBusy) return;
+  const returnId = deleteReturnFocusId;
   deleteTarget = null;
   dialogFeedback('#delete-feedback', '');
   deleteDialog.close();
-  if (chapter && !$('#delete-class').hidden) $('#delete-class').focus();
+  if (chapter && !isSearching()) restoreFocusTo(returnId, 'delete-class');
 }
 
-$('#delete-class').onclick = openDeleteDialog;
+$('#delete-class').onclick = () => openDeleteDialog('delete-class');
 $('#cancel-delete').onclick = closeDeleteDialogHarmless;
 deleteDialog.addEventListener('cancel', event => {
   if (deleteBusy) {
@@ -1726,8 +2056,8 @@ deleteDialog.addEventListener('cancel', event => {
   dialogFeedback('#delete-feedback', '');
 });
 deleteDialog.addEventListener('close', () => {
-  if (!deleteBusy && chapter && !$('#delete-class').hidden && !search.value.trim()) {
-    $('#delete-class').focus();
+  if (!deleteBusy && chapter && !isSearching()) {
+    restoreFocusTo(deleteReturnFocusId, 'delete-class');
   }
 });
 $('#confirm-delete').onclick = () => {
@@ -1852,7 +2182,7 @@ $('#pending-signin-copy').onclick = () => {
 };
 
 $('#open-mapper').onclick = () => {
-  if (!chapter || deleteBusy) return;
+  if (!chapter || isClassChangeBusy()) return;
   $('#confirm-sharing').checked = false;
   requestPreview();
   consentDialog.showModal();
@@ -1950,6 +2280,45 @@ window.receive = message => {
       'Lecture Atlas saves a local audio copy and transcribes English with faster-whisper. Nothing is uploaded.' :
       'Lecture Atlas saves this transcript locally. Untimed notes keep their original order.';
     importDialog.showModal();
+  } else if (message.event === 'lecture_renamed') {
+    if (!activeRenameRequest || message.request_id !== activeRenameRequest.id || message.lecture !== activeRenameRequest.target.id) {
+      return;
+    }
+    const target = activeRenameRequest.target;
+    activeRenameRequest = null;
+    renameBusy = false;
+    const savedTitle = typeof message.value?.title === 'string' ? message.value.title : target.title;
+    finishRenameSuccess(target, savedTitle);
+  } else if (message.event === 'rename_error') {
+    if (!activeRenameRequest || message.request_id !== activeRenameRequest.id) {
+      return;
+    }
+    const target = activeRenameRequest.target;
+    activeRenameRequest = null;
+    renameBusy = false;
+    if (message.status === 'not_found') {
+      finishDeleteSuccess(target, { value: { cleanup_status: 'none' } }).catch(() => showEmptyLibrary(true));
+      return;
+    }
+    if (message.status === 'stale') {
+      reconcileStaleTarget(
+        target,
+        'rename',
+        message.value || 'This class changed before it was renamed. Review the updated title and try again.'
+      ).catch(() => {});
+      return;
+    }
+    setNavigationFrozen(false);
+    renameTitleInput.disabled = false;
+    $('#cancel-rename').disabled = false;
+    $('#confirm-rename').disabled = false;
+    $('#confirm-rename').textContent = 'Rename';
+    if (renameDialog.open) {
+      dialogFeedback('#rename-feedback', message.value || 'Could not rename this class.', true);
+      renameTitleInput.focus();
+    } else {
+      notice(message.value || 'Could not rename this class.', true);
+    }
   } else if (message.event === 'lecture_deleted') {
     if (!activeDeleteRequest || message.request_id !== activeDeleteRequest.id || message.lecture !== activeDeleteRequest.target.id) {
       return;
@@ -1971,6 +2340,14 @@ window.receive = message => {
     setNavigationFrozen(false);
     if (message.status === 'not_found') {
       finishDeleteSuccess(target, { value: { cleanup_status: 'none' } }).catch(() => showEmptyLibrary(true));
+      return;
+    }
+    if (message.status === 'stale') {
+      reconcileStaleTarget(
+        target,
+        'delete',
+        message.value || 'This class changed before deletion. Refresh and try again.'
+      ).catch(() => {});
       return;
     }
     $('#cancel-delete').disabled = false;

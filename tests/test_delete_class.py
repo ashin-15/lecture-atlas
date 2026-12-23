@@ -382,6 +382,7 @@ class DeleteClassTests(unittest.TestCase):
         desktop.map_busy = False
         desktop.notes_busy = False
         desktop.delete_busy = False
+        desktop.rename_busy = False
         desktop._notes_cancel = Event()
         desktop.approved_packs = {1: {"pack_id": "p1", "prompt_text": "hello"}}
         desktop.notify = lambda event, value=None, **details: events.append((event, value, details))
