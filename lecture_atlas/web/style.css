@@ -131,6 +131,22 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .account-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .setup-card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); display: grid; gap: 8px; align-content: start; }
+.setup-card.gemma-card { grid-column: 1 / -1; gap: 10px; }
+.gemma-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 14px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12px; color: var(--body); }
+.gemma-meta-row { display: grid; gap: 2px; min-width: 0; }
+.gemma-meta-row .label { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.gemma-meta-row .val { overflow-wrap: anywhere; }
+.gemma-file-list { display: grid; gap: 4px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(16, 23, 39, 0.55); font-size: 12px; color: var(--muted); }
+.gemma-file-row { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.gemma-progress-wrap { display: grid; gap: 5px; }
+.gemma-progress-bar { width: 100%; height: 8px; border-radius: 99px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
+.gemma-progress-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 120ms ease; }
+.gemma-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.gemma-manual { border-top: 1px solid var(--line); padding-top: 8px; }
+.gemma-manual summary { cursor: pointer; font-size: 12px; font-weight: 550; color: var(--muted); }
+.gemma-manual-body { display: grid; gap: 8px; margin-top: 8px; }
+.notes-gemma-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.notes-gemma-bar button { padding: 4px 10px; font-size: 12px; flex-shrink: 0; }
 .setup-card h3 { margin: 0; font-size: 14px; }
 .setup-card p { margin: 0; font-size: 12px; }
 .setup-card label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }

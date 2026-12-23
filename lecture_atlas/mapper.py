@@ -18,6 +18,7 @@ from .audio_notes import (
     extract_clip_wav_bytes,
     find_local_gemma_status,
     merge_clip_results,
+    pair_model_label,
     plan_audio_clips,
     probe_audio_capability,
 )
@@ -1674,6 +1675,7 @@ def run_study_notes(
         completed_clip_ids: list[str] = []
         clip_results: list[dict] = []
 
+        effective_model = expected_model or GEMMA_MODEL_LABEL
         try:
             if audio_client_factory is not None:
                 client = audio_client_factory()
@@ -1683,26 +1685,35 @@ def run_study_notes(
                         model_path=gemma_model_path,
                         mmproj_path=gemma_mmproj_path,
                         llama_server_bin=llama_server_bin,
+                        data_dir=library.directory,
                     )
-                    if not status["ready"]:
+                    if not status["files_present"]:
                         raise AudioNotesError(
                             "Local Gemma 4 E4B is not ready (missing: "
                             + ", ".join(status["missing"])
                             + "). No weights are downloaded automatically."
                         )
+                    if not status["verified"]:
+                        raise AudioNotesError(
+                            status["verification_message"]
+                            or "Local Gemma 4 E4B has not passed the offline joint-input check. Run Test offline in AI Accounts first."
+                        )
+                    effective_model = pair_model_label(status["model_path"], status["mmproj_path"])
+                    device_mode = str(status.get("verification_device", "auto"))
                     factory = server_factory or ManagedLlamaServer
                     server = factory(
                         server_binary=status["server_binary"],
                         model_path=status["model_path"],
                         mmproj_path=status["mmproj_path"],
+                        device_mode=device_mode,
                     )
                     base_url = server.start(cancel_event=cancel_event)
-                    ok, msg = probe_audio_capability(base_url, api_key=server.api_key)
+                    ok, msg = probe_audio_capability(base_url, api_key=server.api_key, strict_props=True)
                     if not ok:
                         raise AudioNotesError(msg)
                     client = LocalGemmaAudioClient(
                         base_url,
-                        model=expected_model or GEMMA_MODEL_LABEL,
+                        model=effective_model,
                         api_key=server.api_key,
                     )
                 elif expected_provider == "local_model":
@@ -1781,7 +1792,7 @@ def run_study_notes(
                 lecture_id,
                 mode="notes",
                 provider=expected_provider or "local_gemma",
-                model=expected_model or GEMMA_MODEL_LABEL,
+                model=effective_model,
                 consent_sha256=preview.sha256,
                 document=doc,
                 coverage=coverage,

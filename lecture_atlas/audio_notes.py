@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
+from .gemma_download import GEMMA_E4B_MODEL_LABEL, GEMMA_E4B_REVISION
 from .redaction import RedactionOptions, format_clock, redact_text
 
 GEMMA_MODEL_LABEL = "Gemma 4 E4B (local offline)"
@@ -33,6 +34,10 @@ _SAMPLE_RATE = 16000
 _SAMPLE_WIDTH = 2
 _CHANNELS = 1
 _BYTES_PER_SECOND = _SAMPLE_RATE * _SAMPLE_WIDTH * _CHANNELS
+_SAMPLES_DIR = Path(__file__).parent / "samples"
+# Passage 2 of math.json: "Take a diagonal matrix with entries two and five. Those are its eigenvalues."
+_VERIFY_CLIP_START = 4.8843125
+_VERIFY_CLIP_END = 10.19225
 
 _AUDIO_UNSUPPORTED_MSG = (
     "Selected local server did not confirm audio input support. "
@@ -414,13 +419,82 @@ def _file_size_safe(path: str) -> int:
         return 0
 
 
+def pair_model_label(model_path: str = "", mmproj_path: str = "") -> str:
+    """Derive an honest display/provenance label for the active local Gemma pair."""
+    mp = model_path.strip()
+    if mp and GEMMA_E4B_REVISION in mp:
+        return GEMMA_E4B_MODEL_LABEL
+    if mp:
+        return f"Gemma 4 E4B (manual · {Path(mp).name})"
+    return GEMMA_MODEL_LABEL
+
+
+def compute_runtime_fingerprint(
+    server_binary: str,
+    model_path: str,
+    mmproj_path: str,
+) -> str:
+    """Hash resolved paths, sizes, and mtimes so any file or launcher change invalidates Ready."""
+    parts: list[str] = []
+    for raw in (server_binary, model_path, mmproj_path):
+        p = Path(raw) if raw else None
+        if p is None or not p.is_file():
+            parts.append("missing")
+            continue
+        try:
+            resolved = p.resolve()
+            st = resolved.stat()
+            parts.append(f"{resolved}|{st.st_size}|{st.st_mtime_ns}")
+        except OSError:
+            parts.append("unreadable")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _verification_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "gemma_verification.json"
+
+
+def load_verification_record(data_dir: Path | None) -> dict | None:
+    if data_dir is None:
+        return None
+    path = _verification_path(data_dir)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_verification_record(data_dir: Path, record: dict) -> None:
+    path = _verification_path(data_dir)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def find_local_gemma_status(
     *,
     model_path: str = "",
     mmproj_path: str = "",
     llama_server_bin: str = "",
+    data_dir: Path | None = None,
 ) -> dict:
-    """Inspect local llama.cpp + Gemma 4 E4B weight readiness without downloading anything."""
+    """Inspect local llama.cpp + Gemma 4 E4B weight and verification readiness without downloading."""
     server_bin = llama_server_bin.strip() or (shutil.which("llama-server") or "")
     server_ok = bool(server_bin) and Path(server_bin).is_file() and os.access(server_bin, os.X_OK)
     model_ok = bool(model_path) and Path(model_path).is_file()
@@ -434,8 +508,40 @@ def find_local_gemma_status(
         missing.append("Gemma 4 E4B GGUF model file")
     if not mmproj_ok:
         missing.append("matching mmproj audio projector file")
+    files_present = not missing
+    fingerprint = (
+        compute_runtime_fingerprint(server_bin, model_path, mmproj_path)
+        if files_present
+        else ""
+    )
+    verification = load_verification_record(data_dir)
+    verified = False
+    verification_state = "untested"
+    verification_message = ""
+    verification_device = "auto"
+    if files_present and verification is not None:
+        if verification.get("fingerprint") == fingerprint:
+            verification_state = str(verification.get("state", "untested"))
+            verification_message = str(verification.get("message", ""))
+            verification_device = str(verification.get("device_mode", "auto"))
+            verified = verification_state == "passed"
+        else:
+            verification_state = "stale"
+            verification_message = "Files or launcher changed since the last offline check. Run Test offline again."
+    elif files_present and data_dir is not None:
+        verification_message = "Run Test offline to verify audio and text together before Notes can use this pair."
+
+    # Callers that do not pass data_dir still inspect file presence only.
+    ready = (files_present and verified) if data_dir is not None else files_present
     return {
-        "ready": not missing,
+        "ready": ready,
+        "files_present": files_present,
+        "verified": verified,
+        "verification_state": verification_state,
+        "verification_message": verification_message,
+        "verification_device": verification_device,
+        "fingerprint": fingerprint,
+        "model_label": pair_model_label(model_path, mmproj_path),
         "server_binary": server_bin if server_ok else "",
         "model_path": model_path if model_ok else "",
         "mmproj_path": mmproj_path if mmproj_ok else "",
@@ -477,6 +583,7 @@ class ManagedLlamaServer:
         mmproj_path: str,
         ctx_size: int = 8192,
         threads: int | None = None,
+        device_mode: str = "auto",
         startup_timeout: float = 60.0,
         popen=subprocess.Popen,
     ):
@@ -485,6 +592,7 @@ class ManagedLlamaServer:
         self.mmproj_path = mmproj_path
         self.ctx_size = ctx_size
         self.threads = threads
+        self.device_mode = "cpu" if device_mode == "cpu" else "auto"
         self.startup_timeout = startup_timeout
         self._popen = popen
         self.process = None
@@ -492,17 +600,7 @@ class ManagedLlamaServer:
         self.api_key = ""
         self.base_url = ""
 
-    def start(self, cancel_event: Event | None = None) -> str:
-        if not Path(self.server_binary).is_file():
-            raise AudioNotesError("llama-server binary is missing.")
-        if not Path(self.model_path).is_file():
-            raise AudioNotesError("Gemma 4 E4B model file is missing.")
-        if not Path(self.mmproj_path).is_file():
-            raise AudioNotesError("Matching mmproj audio projector file is missing.")
-
-        self.port = _find_free_port()
-        self.api_key = secrets.token_urlsafe(24)
-        self.base_url = f"http://127.0.0.1:{self.port}"
+    def build_command(self) -> list[str]:
         cmd = [
             self.server_binary,
             "--model",
@@ -518,11 +616,33 @@ class ManagedLlamaServer:
             "--log-disable",
             "--ctx-size",
             str(self.ctx_size),
+            "--parallel",
+            "1",
+            "--cache-ram",
+            "0",
+            "--reasoning",
+            "off",
             "--api-key",
             self.api_key,
         ]
+        if self.device_mode == "cpu":
+            cmd.extend(["--device", "none", "--n-gpu-layers", "0"])
         if self.threads and self.threads > 0:
             cmd.extend(["--threads", str(self.threads)])
+        return cmd
+
+    def start(self, cancel_event: Event | None = None) -> str:
+        if not Path(self.server_binary).is_file():
+            raise AudioNotesError("llama-server binary is missing.")
+        if not Path(self.model_path).is_file():
+            raise AudioNotesError("Gemma 4 E4B model file is missing.")
+        if not Path(self.mmproj_path).is_file():
+            raise AudioNotesError("Matching mmproj audio projector file is missing.")
+
+        self.port = _find_free_port()
+        self.api_key = secrets.token_urlsafe(24)
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        cmd = self.build_command()
 
         env = {
             **os.environ,
@@ -582,14 +702,21 @@ class ManagedLlamaServer:
         self.stop()
 
 
-def probe_audio_capability(base_url: str, *, api_key: str = "", timeout: float = 5.0) -> tuple[bool, str]:
+def probe_audio_capability(
+    base_url: str,
+    *,
+    api_key: str = "",
+    timeout: float = 5.0,
+    strict_props: bool = False,
+) -> tuple[bool, str]:
     """Verify a loopback server exposes audio modality support before enabling joint analysis."""
     opener = _local_opener()
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    # llama.cpp exposes modalities on /props; fall back to /v1/models check for stand-ins.
-    for path in ("/props", "/v1/models"):
+    # Readiness verification requires /props explicitly; legacy callers may also check /v1/models.
+    paths = ("/props",) if strict_props else ("/props", "/v1/models")
+    for path in paths:
         req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", method="GET", headers=headers)
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -603,16 +730,160 @@ def probe_audio_capability(base_url: str, *, api_key: str = "", timeout: float =
                     return True, "Audio modality confirmed."
                 if modalities.get("audio") is False:
                     return False, _AUDIO_UNSUPPORTED_MSG
-            models = data.get("data") or data.get("models")
-            if isinstance(models, list):
-                for entry in models:
-                    if isinstance(entry, dict):
-                        caps = entry.get("capabilities") or entry.get("modalities") or {}
-                        if isinstance(caps, dict) and caps.get("audio") is True:
-                            return True, "Audio modality confirmed."
-                        if isinstance(caps, list) and "audio" in caps:
-                            return True, "Audio modality confirmed."
+            if not strict_props:
+                models = data.get("data") or data.get("models")
+                if isinstance(models, list):
+                    for entry in models:
+                        if isinstance(entry, dict):
+                            caps = entry.get("capabilities") or entry.get("modalities") or {}
+                            if isinstance(caps, dict) and caps.get("audio") is True:
+                                return True, "Audio modality confirmed."
+                            if isinstance(caps, list) and "audio" in caps:
+                                return True, "Audio modality confirmed."
     return False, _AUDIO_UNSUPPORTED_MSG
+
+
+def _reply_has_spoken_values(reply: dict) -> bool:
+    """Confirm the bundled math sample reply heard both 'two' (2) and 'five' (5)."""
+    raw_values = reply.get("values")
+    tokens: list[str] = []
+    if isinstance(raw_values, list):
+        tokens.extend(str(v).strip().lower() for v in raw_values)
+    elif isinstance(raw_values, (str, int, float)) and not isinstance(raw_values, bool):
+        tokens.append(str(raw_values).strip().lower())
+    joined = " ".join(tokens)
+    has_two = bool(re.search(r"\b(?:two|2)\b", joined))
+    has_five = bool(re.search(r"\b(?:five|5)\b", joined))
+    return has_two and has_five
+
+
+def verify_local_gemma_readiness(
+    *,
+    data_dir: Path,
+    model_path: str,
+    mmproj_path: str,
+    llama_server_bin: str = "",
+    device_mode: str = "auto",
+    cancel_event: Event | None = None,
+    server_factory=None,
+    audio_client_factory=None,
+    sample_wav_path: Path | None = None,
+) -> dict:
+    """Run an offline joint-input check (text-first + bundled math WAV) without saving sample notes."""
+    status = find_local_gemma_status(
+        model_path=model_path,
+        mmproj_path=mmproj_path,
+        llama_server_bin=llama_server_bin,
+        data_dir=None,
+    )
+    if not status["files_present"]:
+        raise AudioNotesError(
+            "Cannot test local Gemma 4 E4B (missing: " + ", ".join(status["missing"]) + ")."
+        )
+    server_bin = status["server_binary"]
+    resolved_model = status["model_path"]
+    resolved_mmproj = status["mmproj_path"]
+    mode = "cpu" if device_mode == "cpu" else "auto"
+    fingerprint = compute_runtime_fingerprint(server_bin, resolved_model, resolved_mmproj)
+    model_label = pair_model_label(resolved_model, resolved_mmproj)
+
+    wav_path = sample_wav_path or (_SAMPLES_DIR / "math.wav")
+    if not wav_path.is_file():
+        raise AudioNotesError("Bundled math.wav sample is missing for offline verification.")
+    wav_bytes = extract_clip_wav_bytes(wav_path, _VERIFY_CLIP_START, _VERIFY_CLIP_END)
+    marker = f"CHECK-{secrets.token_hex(4).upper()}"
+    prompt = (
+        "Offline joint-input readiness check. Listen to the attached audio clip and read this text.\n"
+        f"Text marker: {marker}\n"
+        "The audio describes a diagonal matrix and states two numeric entries. "
+        "Those numbers are intentionally omitted from this text.\n"
+        'Return ONLY a JSON object: {"marker": "<exact text marker>", "values": ["<first spoken entry>", "<second spoken entry>"]}.'
+    )
+    clip = {
+        "clip_id": "verify-math",
+        "start": _VERIFY_CLIP_START,
+        "end": _VERIFY_CLIP_END,
+        "duration": round(_VERIFY_CLIP_END - _VERIFY_CLIP_START, 4),
+    }
+
+    server = None
+    record: dict = {
+        "state": "failed",
+        "fingerprint": fingerprint,
+        "model_label": model_label,
+        "model_path": resolved_model,
+        "mmproj_path": resolved_mmproj,
+        "server_binary": server_bin,
+        "device_mode": mode,
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "message": "",
+        "elapsed_seconds": 0.0,
+    }
+    started = time.monotonic()
+    try:
+        if server_factory is not None:
+            server = server_factory(
+                server_binary=server_bin,
+                model_path=resolved_model,
+                mmproj_path=resolved_mmproj,
+                device_mode=mode,
+            )
+            base_url = server.start(cancel_event=cancel_event)
+            api_key = getattr(server, "api_key", "")
+        elif audio_client_factory is not None:
+            base_url = ""
+            api_key = ""
+        else:
+            server = ManagedLlamaServer(
+                server_binary=server_bin,
+                model_path=resolved_model,
+                mmproj_path=resolved_mmproj,
+                device_mode=mode,
+            )
+            base_url = server.start(cancel_event=cancel_event)
+            api_key = server.api_key
+
+        if base_url:
+            ok, msg = probe_audio_capability(base_url, api_key=api_key, strict_props=True)
+            if not ok:
+                raise AudioNotesError(msg)
+
+        if audio_client_factory is not None:
+            client = audio_client_factory(base_url=base_url, api_key=api_key, model=model_label)
+        else:
+            client = LocalGemmaAudioClient(base_url, model=model_label, api_key=api_key)
+
+        reply = client.analyze_clip(
+            clip=clip,
+            wav_bytes=wav_bytes,
+            prompt_text=prompt,
+            cancel_event=cancel_event,
+        )
+        got_marker = str(reply.get("marker", "")).strip()
+        if got_marker != marker:
+            raise AudioNotesError(
+                "Offline check failed: reply did not echo the required text marker."
+            )
+        if not _reply_has_spoken_values(reply):
+            raise AudioNotesError(
+                "Offline check failed: reply did not report both spoken matrix values from the bundled audio."
+            )
+        elapsed = round(time.monotonic() - started, 2)
+        record["state"] = "passed"
+        record["elapsed_seconds"] = elapsed
+        record["message"] = (
+            f"Verified offline on bundled math sample ({mode} mode, {elapsed:.1f}s)."
+        )
+        save_verification_record(data_dir, record)
+        return record
+    except AudioNotesError as exc:
+        record["elapsed_seconds"] = round(time.monotonic() - started, 2)
+        record["message"] = str(exc)
+        save_verification_record(data_dir, record)
+        raise
+    finally:
+        if server is not None:
+            server.stop()
 
 
 def _parse_json_reply(text: str) -> dict:
@@ -668,6 +939,7 @@ class LocalGemmaAudioClient:
         body = {
             "model": self.model,
             "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {
                     "role": "user",

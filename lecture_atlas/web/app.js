@@ -18,7 +18,17 @@ const MAX_TITLE_UTF16 = 240;
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, currentNotes = null, contextTab = 'timeline';
-let gemmaStatus = { ready: false, missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'] };
+let gemmaStatus = {
+  ready: false,
+  files_present: false,
+  verified: false,
+  verification_state: 'untested',
+  verification_message: '',
+  model_label: 'Gemma 4 E4B (local offline)',
+  missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'],
+  download: null,
+};
+let gemmaDownloadLive = null;
 let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
 const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
@@ -158,6 +168,191 @@ function updateAccountChip() {
   chip.textContent = short;
 }
 
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KiB`;
+  return `${n} B`;
+}
+
+function gemmaStatusSummary() {
+  if (gemmaStatus.checking) return { text: 'Checking offline on bundled math sample…', cls: 'exp-attr' };
+  if (gemmaStatus.ready) {
+    return {
+      text: `Ready · ${gemmaStatus.model_label || 'Gemma 4 E4B'} (${formatBytes(gemmaStatus.total_bytes)} local, verified offline)`,
+      cls: 'exp-attr verbatim',
+    };
+  }
+  if (gemmaStatus.files_present) {
+    const vstate = gemmaStatus.verification_state || 'untested';
+    const label = vstate === 'failed'
+      ? 'Verification failed'
+      : vstate === 'stale'
+        ? 'Needs recheck (files or launcher changed)'
+        : 'Downloaded · not verified yet';
+    return { text: `${label} · ${gemmaStatus.verification_message || 'Run Test offline.'}`, cls: 'warn-text' };
+  }
+  return {
+    text: `Not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}`,
+    cls: 'warn-text',
+  };
+}
+
+function renderGemmaCard(card, entry) {
+  card.classList.add('gemma-card');
+  const dl = gemmaStatus.download;
+  const manifest = dl?.manifest;
+  const stateInfo = gemmaStatusSummary();
+  card.append(element('small', stateInfo.text, stateInfo.cls));
+
+  if (manifest) {
+    const metaGrid = element('div', null, 'gemma-meta-grid');
+    const addMeta = (label, val) => {
+      const row = element('div', null, 'gemma-meta-row');
+      row.append(element('span', label, 'label'), element('span', val, 'val'));
+      metaGrid.append(row);
+    };
+    addMeta('Pinned model', `${manifest.display_name} (${manifest.revision.slice(0, 8)})`);
+    addMeta('License & source', `${manifest.license} · ${manifest.host}/${manifest.repo}`);
+    addMeta('Total size', `${formatBytes(manifest.total_bytes)} (${(manifest.total_bytes / (1024 ** 3)).toFixed(2)} GiB)`);
+    addMeta(
+      'Disk space',
+      `${formatBytes(dl.free_bytes)} free · ${dl.installed ? 'installed' : `${formatBytes(dl.required_bytes)} needed (+1 GiB buffer)`}`
+    );
+    addMeta('Destination', dl.destination_dir);
+    addMeta('Launcher', dl.launcher_ok ? `Found (${dl.server_binary})` : 'Missing llama-server binary');
+    card.append(metaGrid);
+
+    const fileList = element('div', null, 'gemma-file-list');
+    (dl.files_progress || []).forEach(fp => {
+      const row = element('div', null, 'gemma-file-row');
+      row.append(element('span', fp.filename, 'mono'));
+      row.append(element('span', `${formatBytes(fp.downloaded_bytes)} / ${formatBytes(fp.total_bytes)} · ${fp.status}`));
+      fileList.append(row);
+    });
+    card.append(fileList);
+    card.append(element('p', dl.privacy_note, 'muted-small'));
+
+    const dlState = gemmaDownloadLive?.state || dl.state;
+    const dlGot = gemmaDownloadLive?.downloaded_bytes != null ? gemmaDownloadLive.downloaded_bytes : dl.downloaded_bytes;
+    const dlTotal = dl.total_bytes || manifest.total_bytes;
+    const pct = dlTotal > 0 ? Math.min(100, Math.round((dlGot / dlTotal) * 100)) : 0;
+    if (dlState === 'downloading' || dlState === 'verifying' || dlState === 'paused' || dlState === 'cancelling' || dl.has_partials) {
+      const wrap = element('div', null, 'gemma-progress-wrap');
+      const bar = element('div', null, 'gemma-progress-bar');
+      const fill = element('div', null, 'gemma-progress-fill');
+      fill.style.width = `${pct}%`;
+      bar.append(fill);
+      const progMsg = gemmaDownloadLive?.message || `${dlState} · ${pct}% (${formatBytes(dlGot)} / ${formatBytes(dlTotal)})`;
+      wrap.append(bar, element('small', progMsg, 'muted-small'));
+      card.append(wrap);
+    }
+
+    if (dl.error && dlState === 'failed') {
+      card.append(element('small', `Download error: ${dl.error}`, 'warn-text'));
+    }
+
+    const actions = element('div', null, 'gemma-actions');
+    const isBusy = dlState === 'downloading' || dlState === 'verifying' || dlState === 'cancelling';
+    if (isBusy) {
+      const cancelBtn = element('button', dlState === 'cancelling' ? 'Stopping…' : 'Cancel download');
+      cancelBtn.type = 'button';
+      cancelBtn.disabled = dlState === 'cancelling';
+      cancelBtn.onclick = () => send({ action: 'cancel_gemma_download' });
+      actions.append(cancelBtn);
+    } else if (!dl.installed) {
+      const canDownload = Boolean(dl.launcher_ok && dl.space_ok && dl.writable_ok);
+      const dlBtn = element('button', dl.has_partials ? 'Resume download' : `Download Gemma 4 E4B (${formatBytes(manifest.total_bytes)})`, 'primary');
+      dlBtn.id = 'gemma-download-btn';
+      dlBtn.type = 'button';
+      dlBtn.disabled = !canDownload;
+      dlBtn.onclick = () => {
+        gemmaDownloadLive = { state: 'downloading', downloaded_bytes: dl.downloaded_bytes, message: 'Starting download…' };
+        send({ action: 'download_gemma' });
+        renderProviderGrid();
+      };
+      actions.append(dlBtn);
+      if (dl.has_partials) {
+        const discardBtn = element('button', 'Discard partial');
+        discardBtn.type = 'button';
+        discardBtn.onclick = () => send({ action: 'discard_gemma_partials' });
+        actions.append(discardBtn);
+      }
+      if (!dl.space_ok) {
+        actions.append(element('small', 'Insufficient free disk space.', 'warn-text'));
+      }
+    } else {
+      const managedActive = gemmaStatus.active_source === 'managed';
+      const managedVerified = managedActive && gemmaStatus.ready;
+      const testBtn = element('button', gemmaStatus.checking ? 'Testing…' : 'Test offline', managedVerified ? '' : 'primary');
+      testBtn.id = 'gemma-verify-managed-btn';
+      testBtn.type = 'button';
+      testBtn.disabled = Boolean(gemmaStatus.checking);
+      testBtn.onclick = () => send({ action: 'verify_gemma', target: 'managed', device_mode: 'auto' });
+      actions.append(testBtn);
+
+      if (gemmaStatus.verification_state === 'failed') {
+        const cpuBtn = element('button', 'Retry on CPU');
+        cpuBtn.id = 'gemma-verify-cpu-btn';
+        cpuBtn.type = 'button';
+        cpuBtn.disabled = Boolean(gemmaStatus.checking);
+        cpuBtn.onclick = () => send({ action: 'verify_gemma', target: 'managed', device_mode: 'cpu' });
+        actions.append(cpuBtn);
+      }
+
+      const useBtn = element('button', managedVerified ? 'Active pair' : 'Use this pair');
+      useBtn.id = 'gemma-activate-btn';
+      useBtn.type = 'button';
+      useBtn.disabled = managedVerified || Boolean(gemmaStatus.checking);
+      useBtn.onclick = () => send({ action: 'activate_gemma_pair', target: 'managed' });
+      actions.append(useBtn);
+    }
+    card.append(actions);
+  }
+
+  const manual = element('details', null, 'gemma-manual');
+  manual.open = Boolean(gemmaStatus.active_source === 'manual' || (!dl?.installed && gemmaStatus.configured_model_path));
+  manual.append(element('summary', 'Manual Gemma 4 E4B paths (advanced)'));
+  const body = element('div', null, 'gemma-manual-body');
+  const modelLabel = element('label', 'Gemma 4 E4B GGUF path');
+  const modelInput = element('input');
+  modelInput.id = 'gemma-model-path';
+  modelInput.type = 'text';
+  modelInput.value = gemmaStatus.configured_model_path || '';
+  modelInput.placeholder = '/path/to/gemma-4-e4b.gguf';
+  modelLabel.append(modelInput);
+  const mmLabel = element('label', 'Matching mmproj audio path');
+  const mmInput = element('input');
+  mmInput.id = 'gemma-mmproj-path';
+  mmInput.type = 'text';
+  mmInput.value = gemmaStatus.configured_mmproj_path || '';
+  mmInput.placeholder = '/path/to/mmproj-gemma-4-e4b.gguf';
+  mmLabel.append(mmInput);
+  const mActions = element('div', null, 'gemma-actions');
+  const saveBtn = element('button', 'Save local Gemma paths');
+  saveBtn.type = 'button';
+  saveBtn.onclick = () => send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
+  mActions.append(saveBtn);
+  if (gemmaStatus.files_present && gemmaStatus.active_source === 'manual') {
+    const testManualBtn = element('button', gemmaStatus.checking ? 'Testing…' : 'Test offline');
+    testManualBtn.type = 'button';
+    testManualBtn.disabled = Boolean(gemmaStatus.checking);
+    testManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'active', device_mode: 'auto' });
+    mActions.append(testManualBtn);
+    if (gemmaStatus.verification_state === 'failed') {
+      const cpuManualBtn = element('button', 'Retry on CPU');
+      cpuManualBtn.type = 'button';
+      cpuManualBtn.disabled = Boolean(gemmaStatus.checking);
+      cpuManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'active', device_mode: 'cpu' });
+      mActions.append(cpuManualBtn);
+    }
+  }
+  body.append(modelLabel, mmLabel, mActions);
+  manual.append(body);
+  card.append(manual);
+}
+
 function renderProviderGrid() {
   const grid = $('#provider-grid');
   const catalog = accountState.catalog || [];
@@ -168,28 +363,7 @@ function renderProviderGrid() {
     card.append(element('p', entry.billing_note, 'muted-small'));
     card.append(element('p', entry.privacy_note, 'muted-small'));
     if (entry.id === 'local_gemma') {
-      const statusText = gemmaStatus.ready
-        ? `Ready (${Math.round((gemmaStatus.total_bytes || 0) / (1024 * 1024))} MiB local)`
-        : `Not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}`;
-      card.append(element('small', statusText, gemmaStatus.ready ? 'exp-attr verbatim' : 'warn-text'));
-      const modelLabel = element('label', 'Gemma 4 E4B GGUF path');
-      const modelInput = element('input');
-      modelInput.id = 'gemma-model-path';
-      modelInput.type = 'text';
-      modelInput.value = gemmaStatus.configured_model_path || '';
-      modelInput.placeholder = '/path/to/gemma-4-e4b.gguf';
-      modelLabel.append(modelInput);
-      const mmLabel = element('label', 'Matching mmproj audio path');
-      const mmInput = element('input');
-      mmInput.id = 'gemma-mmproj-path';
-      mmInput.type = 'text';
-      mmInput.value = gemmaStatus.configured_mmproj_path || '';
-      mmInput.placeholder = '/path/to/mmproj-gemma-4-e4b.gguf';
-      mmLabel.append(mmInput);
-      const btn = element('button', 'Save local Gemma paths');
-      btn.type = 'button';
-      btn.onclick = () => send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
-      card.append(modelLabel, mmLabel, btn);
+      renderGemmaCard(card, entry);
     } else if (entry.id === 'chatgpt_plan') {
       const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
       btn.type = 'button';
@@ -1558,11 +1732,12 @@ function updateNotesApproveButton() {
   const mode = selectedNotesMode();
   const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && activeNotesRequest == null);
   const ambigBlocked = mode === 'notes' && notesPreview && (notesPreview.ambiguous_cuts || []).length > 0;
-  const gemmaBlocked = mode === 'notes' && notesPreview && notesPreview.audio_clips && notesPreview.audio_clips.length === 0;
+  const gemmaClipsBlocked = mode === 'notes' && notesPreview && notesPreview.audio_clips && notesPreview.audio_clips.length === 0;
+  const gemmaNotReady = mode === 'notes' && !gemmaStatus.ready;
   const voiceOk = mode !== 'notes' || $('#confirm-voice').checked;
   const shareNeeded = mode === 'notes_text_only' && needsSharingConfirm(notesBinding?.acct);
   const shareOk = !shareNeeded || $('#confirm-notes-sharing').checked;
-  $('#approve-notes').disabled = !ready || !voiceOk || !shareOk || Boolean(ambigBlocked) || Boolean(gemmaBlocked);
+  $('#approve-notes').disabled = !ready || !voiceOk || !shareOk || Boolean(ambigBlocked) || Boolean(gemmaClipsBlocked) || gemmaNotReady;
 }
 
 function requestNotesPreview() {
@@ -1596,7 +1771,7 @@ function requestNotesPreview() {
   } else if (mode === 'notes' && (!acct || acct.provider !== 'local_gemma')) {
     provider = 'local_gemma';
     accountId = 'local_gemma';
-    model = 'Gemma 4 E4B (local offline)';
+    model = gemmaStatus.model_label || 'Gemma 4 E4B (local offline)';
     endpoint = '';
   }
 
@@ -1611,8 +1786,9 @@ function requestNotesPreview() {
     acct,
     include_reconstruction: includeReconstruction,
   };
+  const activeGemmaLabel = gemmaStatus.model_label || 'Gemma 4 E4B (local offline)';
   $('#notes-dest').textContent = mode === 'notes'
-    ? 'Destination: App-managed offline Gemma 4 E4B (llama-server bound to 127.0.0.1, --offline, --log-disable)'
+    ? `Destination: ${activeGemmaLabel} (llama-server bound to 127.0.0.1, --offline, --log-disable)`
     : mode === 'notes_offline'
       ? 'Destination: Built-in offline grouping (source excerpts only, not AI study notes)'
       : `Destination: ${acct ? `${acct.label} · Transcript only` : 'No account selected for Transcript only'}`;
@@ -2165,6 +2341,7 @@ $('#open-accounts').onclick = () => {
   clearPendingSigninDom();
   accountsDialog.showModal();
   send({ action: 'accounts_state' });
+  send({ action: 'gemma_status' });
 };
 $('#close-accounts').onclick = () => {
   clearPendingSigninDom();
@@ -2373,18 +2550,55 @@ window.receive = message => {
     importBusy = false;
     $('#choose').disabled = false;
     notice(message.value, true);
-  } else if (message.event === 'gemma_status') {
-    gemmaStatus = message.value || gemmaStatus;
+  } else if (message.event === 'gemma_download_progress') {
+    gemmaDownloadLive = message.value || null;
     if (accountsDialog.open) renderProviderGrid();
+  } else if (message.event === 'gemma_status') {
+    const prevModelLabel = gemmaStatus.model_label;
+    gemmaStatus = message.value || gemmaStatus;
+    if (gemmaStatus.download && gemmaStatus.download.state !== 'downloading' && gemmaStatus.download.state !== 'verifying') {
+      gemmaDownloadLive = null;
+    }
+    if (accountsDialog.open) renderProviderGrid();
+    if (notesConsentDialog.open) {
+      if (prevModelLabel !== gemmaStatus.model_label && selectedNotesMode() === 'notes') {
+        requestNotesPreview();
+      } else {
+        updateNotesApproveButton();
+      }
+    }
   } else if (message.event === 'notes_consent_preview') {
     if (message.value.request_id !== notesPreviewRequest || message.value.lecture_id !== chapter?.id) return;
     notesPreview = message.value;
     if (message.value.gemma_status) gemmaStatus = message.value.gemma_status;
     const gs = $('#notes-gemma-status');
     if (selectedNotesMode() === 'notes') {
-      gs.textContent = gemmaStatus.ready
-        ? `Local Gemma 4 E4B ready (${Math.round((gemmaStatus.total_bytes || 0) / (1024 * 1024))} MiB on disk).`
-        : `Local Gemma 4 E4B not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}. Configure local paths in AI Accounts, or choose Transcript only / Offline excerpts.`;
+      const bar = element('div', null, 'notes-gemma-bar');
+      if (gemmaStatus.ready) {
+        bar.append(element('span', `${gemmaStatus.model_label || 'Gemma 4 E4B'} ready (${formatBytes(gemmaStatus.total_bytes)} on disk, verified offline).`));
+      } else {
+        const msgText = gemmaStatus.files_present
+          ? `${gemmaStatus.model_label || 'Gemma 4 E4B'} is not verified yet. ${gemmaStatus.verification_message || 'Run Test offline in AI Accounts.'}`
+          : `Local Gemma 4 E4B not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}. Download or configure it in AI Accounts, or choose Transcript only / Offline excerpts.`;
+        bar.append(element('span', msgText));
+        const openBtn = element('button', 'Open AI Accounts');
+        openBtn.id = 'open-accounts-from-notes';
+        openBtn.type = 'button';
+        openBtn.onclick = () => {
+          stopClipPreview();
+          notesPreviewRequest++;
+          notesPreview = null;
+          notesBinding = null;
+          notesConsentDialog.close();
+          dialogFeedback('#account-feedback', '');
+          clearPendingSigninDom();
+          accountsDialog.showModal();
+          send({ action: 'accounts_state' });
+          send({ action: 'gemma_status' });
+        };
+        bar.append(openBtn);
+      }
+      gs.replaceChildren(bar);
       gs.hidden = false;
     } else {
       gs.hidden = true;

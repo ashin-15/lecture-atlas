@@ -20,7 +20,14 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 from .asr import FasterWhisper
-from .audio_notes import GEMMA_MODEL_LABEL, AudioNotesError, find_local_gemma_status
+from .audio_notes import (
+    GEMMA_MODEL_LABEL,
+    AudioNotesError,
+    find_local_gemma_status,
+    pair_model_label,
+    verify_local_gemma_readiness,
+)
+from .gemma_download import GemmaDownloader, GemmaDownloadError, scrub_download_error
 from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
 from .mapper import (
@@ -162,6 +169,11 @@ class Desktop:
         self.delete_busy = False
         self.rename_busy = False
         self._notes_cancel = Event()
+        self.gemma_downloader = GemmaDownloader(self.library.directory)
+        self._gemma_download_cancel = Event()
+        self._gemma_download_busy = False
+        self._gemma_verify_cancel = Event()
+        self._gemma_verify_busy = False
         self.login_busy = False
         self.disconnect_busy = False
         self._closing = False
@@ -280,6 +292,20 @@ class Desktop:
                 str(message.get("model_path", "")),
                 str(message.get("mmproj_path", "")),
             )
+        elif action == "download_gemma":
+            self._handle_download_gemma()
+        elif action == "cancel_gemma_download":
+            self._gemma_download_cancel.set()
+            self.notify("gemma_download_progress", {"state": "cancelling", "message": "Stopping download and preserving partial files…"})
+        elif action == "discard_gemma_partials":
+            self._handle_discard_gemma_partials()
+        elif action == "verify_gemma":
+            self._handle_verify_gemma(
+                target=str(message.get("target", "active")),
+                device_mode=str(message.get("device_mode", "auto")),
+            )
+        elif action == "activate_gemma_pair":
+            self._handle_activate_gemma_pair(target=str(message.get("target", "managed")))
         elif action == "preview_notes_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("notes_consent_error", "Wait for the current class change to finish before creating study notes.")
@@ -1240,38 +1266,162 @@ class Desktop:
         status = find_local_gemma_status(
             model_path=cfg["model_path"],
             mmproj_path=cfg["mmproj_path"],
+            data_dir=self.library.directory,
         )
+        dl = self.gemma_downloader.status(llama_server_bin=status.get("server_binary", ""))
+        managed_paths = self.gemma_downloader.managed_paths()
+        active_source = ""
+        if cfg["model_path"] and cfg["model_path"] == managed_paths.get("model"):
+            active_source = "managed"
+        elif cfg["model_path"]:
+            active_source = "manual"
         status["configured_model_path"] = cfg["model_path"]
         status["configured_mmproj_path"] = cfg["mmproj_path"]
+        status["active_source"] = active_source
+        status["checking"] = self._gemma_verify_busy
+        status["download"] = dl
         return status
+
+    def _save_gemma_config_and_select(self, mp: str, mm: str, *, require_verified: bool) -> dict:
+        status = find_local_gemma_status(
+            model_path=mp,
+            mmproj_path=mm,
+            data_dir=self.library.directory,
+        )
+        if require_verified and not status["ready"]:
+            raise AudioNotesError(
+                status["verification_message"]
+                or "Run Test offline and pass before activating this pair."
+            )
+        self._gemma_config_path().write_text(
+            json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
+            encoding="utf-8",
+        )
+        if status["ready"]:
+            info = provider_info("local_gemma")
+            label = pair_model_label(mp, mm)
+            self.selection_epoch += 1
+            self.vault.upsert_account(
+                AccountMeta(
+                    id="local_gemma",
+                    provider="local_gemma",
+                    label=label,
+                    status="connected",
+                    billing_note=info["billing_note"],
+                    usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
+                    model=label,
+                ),
+                select=True,
+            )
+            self._idle_notify_accounts()
+        return self._gemma_status_payload()
 
     def _handle_configure_gemma(self, model_path: str, mmproj_path: str):
         try:
             mp = model_path.strip()
             mm = mmproj_path.strip()
-            self._gemma_config_path().write_text(
-                json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
-                encoding="utf-8",
-            )
-            status = self._gemma_status_payload()
-            if status["ready"]:
-                info = provider_info("local_gemma")
-                self.selection_epoch += 1
-                self.vault.upsert_account(
-                    AccountMeta(
-                        id="local_gemma",
-                        provider="local_gemma",
-                        label=GEMMA_MODEL_LABEL,
-                        status="connected",
-                        billing_note=info["billing_note"],
-                        usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local",
-                        model=GEMMA_MODEL_LABEL,
-                    ),
-                    select=True,
-                )
-                self._idle_notify_accounts()
+            status = self._save_gemma_config_and_select(mp, mm, require_verified=False)
             self.notify("gemma_status", status)
-        except (ValueError, OSError) as error:
+            if status["files_present"] and not status["verified"]:
+                self.notify(
+                    "account_notice",
+                    "Paths saved. Run Test offline before Notes can use this pair.",
+                )
+        except (ValueError, OSError, AudioNotesError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
+
+    def _handle_download_gemma(self):
+        if self._gemma_download_busy:
+            self.notify("account_error", "A Gemma 4 E4B download is already in progress.")
+            return
+        self._gemma_download_busy = True
+        self._gemma_download_cancel = Event()
+
+        def _worker():
+            try:
+                def _on_progress(prog: dict):
+                    self._idle_notify("gemma_download_progress", prog)
+
+                self.gemma_downloader.download(
+                    cancel_event=self._gemma_download_cancel,
+                    progress_callback=_on_progress,
+                )
+                status = self._gemma_status_payload()
+                self._idle_notify("gemma_status", status)
+                if status["download"]["state"] == "downloaded":
+                    self._idle_notify(
+                        "account_notice",
+                        "Gemma 4 E4B files downloaded and verified. Run Test offline, then choose Use this pair.",
+                    )
+                elif status["download"]["state"] == "paused":
+                    self._idle_notify(
+                        "account_notice",
+                        "Download paused. Partial files are saved for resume.",
+                    )
+            except (GemmaDownloadError, ValueError, OSError) as error:
+                self._idle_notify("account_error", scrub_download_error(error))
+                self._idle_notify("gemma_status", self._gemma_status_payload())
+            finally:
+                self._gemma_download_busy = False
+
+        Thread(target=_worker, daemon=True).start()
+
+    def _handle_discard_gemma_partials(self):
+        try:
+            self.gemma_downloader.discard_partials()
+            self.notify("gemma_status", self._gemma_status_payload())
+            self.notify("account_notice", "Discarded partial download files.")
+        except (GemmaDownloadError, OSError) as error:
+            self.notify("account_error", scrub_download_error(error))
+
+    def _handle_verify_gemma(self, *, target: str = "active", device_mode: str = "auto"):
+        if self._gemma_verify_busy:
+            self.notify("account_error", "An offline verification test is already running.")
+            return
+        if target == "managed":
+            paths = self.gemma_downloader.managed_paths()
+            mp = paths.get("model", "")
+            mm = paths.get("mmproj", "")
+        else:
+            cfg = self._read_gemma_config()
+            mp = cfg["model_path"]
+            mm = cfg["mmproj_path"]
+        self._gemma_verify_busy = True
+        self._gemma_verify_cancel = Event()
+        self.notify("gemma_status", self._gemma_status_payload())
+
+        def _worker():
+            try:
+                record = verify_local_gemma_readiness(
+                    data_dir=self.library.directory,
+                    model_path=mp,
+                    mmproj_path=mm,
+                    device_mode="cpu" if device_mode == "cpu" else "auto",
+                    cancel_event=self._gemma_verify_cancel,
+                )
+                self._idle_notify("account_notice", record["message"])
+            except (AudioNotesError, ValueError, OSError) as error:
+                self._idle_notify("account_error", scrub_secrets(str(error)))
+            finally:
+                self._gemma_verify_busy = False
+                self._idle_notify("gemma_status", self._gemma_status_payload())
+
+        self._start_critical_thread(_worker)
+
+    def _handle_activate_gemma_pair(self, *, target: str = "managed"):
+        try:
+            if target == "managed":
+                if not self.gemma_downloader.is_installed():
+                    raise AudioNotesError("Download and verify the managed Gemma 4 E4B pair first.")
+                paths = self.gemma_downloader.managed_paths()
+                mp, mm = paths.get("model", ""), paths.get("mmproj", "")
+            else:
+                cfg = self._read_gemma_config()
+                mp, mm = cfg["model_path"], cfg["mmproj_path"]
+            status = self._save_gemma_config_and_select(mp, mm, require_verified=True)
+            self.notify("gemma_status", status)
+            self.notify("account_notice", f"Activated {status['model_label']}.")
+        except (ValueError, OSError, AudioNotesError) as error:
             self.notify("account_error", scrub_secrets(str(error)))
 
     def _handle_preview_notes_consent(self, message: dict):
@@ -1536,6 +1686,12 @@ class Desktop:
         notes_cancel = getattr(self, "_notes_cancel", None)
         if notes_cancel is not None:
             notes_cancel.set()
+        dl_cancel = getattr(self, "_gemma_download_cancel", None)
+        if dl_cancel is not None:
+            dl_cancel.set()
+        verify_cancel = getattr(self, "_gemma_verify_cancel", None)
+        if verify_cancel is not None:
+            verify_cancel.set()
         if self.import_thread and self.import_thread.is_alive():
             self.import_thread.join(timeout=5.0)
         self._account_executor.shutdown(wait=True, cancel_futures=False)

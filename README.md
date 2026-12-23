@@ -17,6 +17,21 @@ Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 
 - Search all lectures for a phrase. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
 
+## Study notes and local Gemma 4 E4B
+
+Open any lecture on the **Notes** tab and choose **Create study notes**. Paired **Audio + transcript** notes run locally through an app-managed, offline `llama-server` (`127.0.0.1`, `--offline`, `--no-webui`, `--log-disable`, `--ctx-size 8192`, `--parallel 1`, `--cache-ram 0`, `--reasoning off`) with no automatic downloads or cloud fallback.
+
+In **AI Accounts**, the **Local Gemma 4 E4B (audio + text)** card offers:
+
+- **In-app download (explicit only):** Pinned public Apache 2.0 release `google/gemma-4-E4B-it-qat-q4_0-gguf` at revision `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`:
+  - `gemma-4-E4B_q4_0-it.gguf` (5,154,941,280 bytes)
+  - `gemma-4-E4B-it-mmproj.gguf` (991,552,256 bytes)
+  - Total: 6.15 GB (5.72 GiB), plus a 1 GiB free-space buffer during download.
+- Stored privately under `lecture-atlas/models/gemma-4/<revision>/` in the XDG data directory with restricted HTTPS redirects to reviewed Hugging Face delivery hosts, resumable partials, full SHA-256 verification, and atomic publication. Hugging Face sees only the model request and network address, never credentials, recordings, transcripts, or notes.
+- **Offline joint-input readiness check:** Before **Ready** or activation, **Test offline** starts the managed server offline (Vulkan auto-fit by default, with an explicit **Retry on CPU** option if needed), confirms `/props` audio support, and sends the bundled math sample WAV with a text-first prompt withholding the spoken numbers and including a text marker. Both spoken values and the marker must appear in the structured reply. Changing files or `llama-server` invalidates readiness and requires retesting.
+- **Manual paths:** Existing manual Gemma 4 E4B GGUF and `mmproj` paths remain available under **Manual Gemma 4 E4B paths**.
+- **Explicit alternatives:** **Transcript only** (no audio sent) and **Offline excerpts** (rule-based, zero network) remain available whenever local Gemma is unready.
+
 ## Optional AI concept mapping
 
 Open **AI Accounts** (starts with **No account** selected):
