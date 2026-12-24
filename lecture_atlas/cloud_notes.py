@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import math
 import re
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 from .mapper import (
     _QUESTION_START_RE,
@@ -39,13 +42,10 @@ NOTES_LABEL = "Cloud notes · transcript only"
 NOTES_PROVIDERS = ("chatgpt_plan", "claude_api")
 DEFAULT_CAP_USD = 3.0
 MAX_OUTGOING_CHARS = 600_000
-# Math-heavy English averages under four characters per token; three keeps the estimate on the safe side.
-CHARS_PER_TOKEN = 3.0
 TYPICAL_OUTPUT_TOKENS = 12_000
-# USD per million tokens, input then output, from the published Claude Opus 5.6 rates; unknown models use the same
-# rates so an estimate is never lower than the dearest known model.
+# USD per million tokens, input then output. Only models listed here can be sent to: a model with no verified
+# price cannot be held to the spending cap, so it is refused instead of guessed.
 CLAUDE_RATES = {"claude-opus-5-6": (4.0, 20.0)}
-CLAUDE_DEFAULT_RATE = (4.0, 20.0)
 
 MAX_RUN_CHARS = 4000
 MAX_LIST_ITEMS = 60
@@ -74,7 +74,8 @@ def parse_cap(raw: object) -> float:
 
 def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
     """Worst-case and typical spend for one request; ChatGPT plan sends carry no separate bill."""
-    input_tokens = math.ceil(len(outgoing_text) / CHARS_PER_TOKEN)
+    # A token is at least one byte, so the UTF-8 byte count bounds the input tokens whatever the text is.
+    input_tokens = len(outgoing_text.encode("utf-8"))
     if provider != "claude_api":
         return {
             "billable": False,
@@ -83,15 +84,17 @@ def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
             "worst_case_usd": 0.0,
             "summary": "No separate bill: uses your ChatGPT plan allowance.",
         }
-    rate_in, rate_out = CLAUDE_RATES.get(model, CLAUDE_DEFAULT_RATE)
+    if model not in CLAUDE_RATES:
+        raise ValueError(f"No verified price for {model or 'this model'}, so the spending cap cannot be enforced. Choose a priced Claude model.")
+    rate_in, rate_out = CLAUDE_RATES[model]
     base = input_tokens * rate_in / 1e6
     typical = base + TYPICAL_OUTPUT_TOKENS * rate_out / 1e6
     worst = base + CLAUDE_MAX_OUTPUT_TOKENS * rate_out / 1e6
     return {
         "billable": True,
         "input_tokens": input_tokens,
-        "typical_usd": round(typical, 4),
-        "worst_case_usd": round(worst, 4),
+        "typical_usd": typical,
+        "worst_case_usd": worst,
         "summary": (
             f"About ${typical:.2f} typical, at most ${worst:.2f} if the reply reaches the "
             f"{CLAUDE_MAX_OUTPUT_TOKENS:,}-token limit (estimated from published rates, billed by Anthropic)."
@@ -133,10 +136,9 @@ def prepare_cloud_notes_preview(
         include_reconstruction=include_reconstruction,
     )
     estimate = estimate_cost(provider, model, draft.outgoing_text)
-    cap = parse_cap(max_cost_usd)
     cost_line = estimate["summary"]
     if estimate["billable"]:
-        cost_line += f" Your cap for this lecture: ${cap:.2f}."
+        cost_line += f" Your cap for this lecture: ${parse_cap(max_cost_usd):.2f}."
     return build_preview(
         lecture,
         passages,
@@ -163,6 +165,7 @@ class _Ctx:
         self.by_id = {int(p["id"]): p for p in passages}
         self.order = {int(p["id"]): i for i, p in enumerate(passages)}
         self.supported_math: set[str] = set()
+        self.transcript = " ".join(_words(str(p.get("text", ""))) for p in passages)
         self.withheld: list[dict] = []
         self.verified_blocks = 0
         self.flagged_blocks = 0
@@ -186,20 +189,32 @@ def _math_relations(node: object) -> bool:
     return False
 
 
-def _norm_math(math_obj: dict) -> str:
-    return _norm_exact(str(math_obj.get("text", ""))).lower()
-
-
 def _words(text: str) -> str:
     return " ".join(re.sub(r"[^0-9a-z]+", " ", text.lower()).split())
 
 
-def _clean_math(raw: object) -> dict | None:
+def _norm_math(math_obj: dict) -> str:
+    # Case and symbols stay: x and X, or mu and M, are different quantities.
+    return _norm_exact(str(math_obj.get("text", "")))
+
+
+def _clean_math(raw: object, ctx: _Ctx, what: str = "equation") -> dict | None:
+    """A valid math object, or None with the rejected expression listed as withheld."""
     math_obj, issues = validate_math_ast(raw)
-    return None if math_obj is None or issues else math_obj
+    if math_obj is None or issues:
+        shown = raw.get("text") if isinstance(raw, dict) else raw
+        ctx.withhold(what, shown if isinstance(shown, str) else "(unreadable expression)", "malformed equation")
+        return None
+    return math_obj
 
 
-def _runs(raw: object, ctx: _Ctx, *, sourced: bool) -> list:
+def _math_ok(math_obj: dict, quotes: str, ctx: _Ctx) -> bool:
+    """The transcript spells equations in words: the spoken wording must sit inside the cited quotes, or repeat a supported equation."""
+    spoken = _words(math_obj["spoken"])
+    return _norm_math(math_obj) in ctx.supported_math or bool(spoken and spoken in quotes)
+
+
+def _runs(raw: object, ctx: _Ctx, *, quotes: str) -> list:
     """Normalise text or mixed text/math runs. An inline relation (an equation) needs support or becomes plain text."""
     if isinstance(raw, str):
         raw = [raw]
@@ -211,12 +226,11 @@ def _runs(raw: object, ctx: _Ctx, *, sourced: bool) -> list:
             if part:
                 runs.append(part[:MAX_RUN_CHARS])
         elif isinstance(part, dict) and isinstance(part.get("math"), dict):
-            math_obj = _clean_math(part["math"])
+            math_obj = _clean_math(part["math"], ctx, "inline equation")
             if math_obj is None:
                 continue
-            if _math_relations(math_obj["expr"]) and not (sourced or _norm_math(math_obj) in ctx.supported_math):
+            if _math_relations(math_obj["expr"]) and not _math_ok(math_obj, quotes, ctx):
                 ctx.withhold("inline equation", math_obj["text"], "no spoken support in the transcript")
-                runs.append(math_obj["text"])
             else:
                 runs.append({"math": math_obj})
     return runs
@@ -267,6 +281,7 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
     sources = _sources(raw.get("sources"), ctx, f"{btype or 'block'} source")
     verified_sources = [s for s in sources if s["verified"]]
     sourced = bool(verified_sources)
+    quoted = " ".join(_words(s["quote"]) for s in verified_sources)
     block: dict = {"type": btype, "sources": sources, "verified": sourced}
 
     def finish() -> dict:
@@ -277,7 +292,7 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
         return block
 
     if btype in ("paragraph", "main_idea", "note"):
-        runs = _runs(raw.get("text"), ctx, sourced=sourced)
+        runs = _runs(raw.get("text"), ctx, quotes=quoted)
         if not runs:
             return None
         block["text"] = runs
@@ -294,12 +309,10 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
         return finish()
     if btype == "formula":
         lines_raw = raw.get("lines") if isinstance(raw.get("lines"), list) else [raw.get("math")]
-        lines = [m for m in (_clean_math(x) for x in lines_raw[:8]) if m]
+        lines = [m for m in (_clean_math(x, ctx, "formula") for x in lines_raw[:8]) if m]
         if not lines:
             return None
-        # The transcript spells equations in words, so a line stands only when its spoken wording is inside a verified quote.
-        quoted = " ".join(_words(s["quote"]) for s in verified_sources)
-        spoken_ok = [m for m in lines if _words(m["spoken"]) and _words(m["spoken"]) in quoted]
+        spoken_ok = [m for m in lines if _math_ok(m, quoted, ctx)]
         if len(spoken_ok) != len(lines):
             ctx.withhold("formula", " ; ".join(m["text"] for m in lines if m not in spoken_ok), "no spoken support in the transcript")
             lines = spoken_ok
@@ -307,25 +320,25 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
             return None
         block["lines"] = lines
         block["boxed"] = any(m["boxed"] for m in lines)
-        caption = _runs(raw.get("caption"), ctx, sourced=True)
+        caption = _runs(raw.get("caption"), ctx, quotes=quoted)
         if caption:
             block["caption"] = caption
         for m in lines:
             ctx.supported_math.add(_norm_math(m))
         return finish()
     if btype in ("bullets", "numbered"):
-        items = [_runs(i, ctx, sourced=sourced) for i in (raw.get("items") if isinstance(raw.get("items"), list) else [])[:MAX_LIST_ITEMS]]
+        items = [_runs(i, ctx, quotes=quoted) for i in (raw.get("items") if isinstance(raw.get("items"), list) else [])[:MAX_LIST_ITEMS]]
         items = [i for i in items if i]
         if not items:
             return None
         block["items"] = items
         block["style"] = "letters" if btype == "numbered" and str(raw.get("style", "")).lower() == "letters" else "decimal"
-        title = _runs(raw.get("title"), ctx, sourced=sourced)
+        title = _runs(raw.get("title"), ctx, quotes=quoted)
         if title:
             block["title"] = title
         return finish()
     if btype == "subheading":
-        runs = _runs(raw.get("text"), ctx, sourced=True)
+        runs = _runs(raw.get("text"), ctx, quotes=quoted)
         if not runs:
             return None
         block["text"] = runs
@@ -333,13 +346,13 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
         block["verified"] = True
         return block
     if btype == "table":
-        headers = [_runs(h, ctx, sourced=sourced) for h in (raw.get("headers") if isinstance(raw.get("headers"), list) else [])[:MAX_TABLE_COLS]]
+        headers = [_runs(h, ctx, quotes=quoted) for h in (raw.get("headers") if isinstance(raw.get("headers"), list) else [])[:MAX_TABLE_COLS]]
         cols = len(headers)
         rows = []
         for row in (raw.get("rows") if isinstance(raw.get("rows"), list) else [])[:MAX_TABLE_ROWS]:
             if not isinstance(row, list) or cols == 0:
                 continue
-            cells = [_runs(c, ctx, sourced=sourced) for c in row[:cols]]
+            cells = [_runs(c, ctx, quotes=quoted) for c in row[:cols]]
             cells += [[] for _ in range(cols - len(cells))]
             rows.append(cells)
         if not rows or not any(headers):
@@ -352,8 +365,8 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
         for card in (raw.get("cards") if isinstance(raw.get("cards"), list) else [])[:12]:
             if not isinstance(card, dict) or not _text(card.get("title"), 160):
                 continue
-            math_obj = _clean_math(card.get("math")) if card.get("math") is not None else None
-            if math_obj is not None and not (sourced or _norm_math(math_obj) in ctx.supported_math):
+            math_obj = _clean_math(card.get("math"), ctx, "card formula") if card.get("math") is not None else None
+            if math_obj is not None and not _math_ok(math_obj, quoted, ctx):
                 ctx.withhold("card formula", math_obj["text"], "no spoken support in the transcript")
                 math_obj = None
             elif math_obj is not None:
@@ -361,7 +374,7 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
             entry = {"title": _text(card.get("title"), 160)}
             if math_obj is not None:
                 entry["math"] = math_obj
-            text = _runs(card.get("text"), ctx, sourced=sourced)
+            text = _runs(card.get("text"), ctx, quotes=quoted)
             if text:
                 entry["text"] = text
             cards.append(entry)
@@ -397,7 +410,7 @@ def _clean_section(raw: object, ctx: _Ctx, index: int, *, prefix: str, require_r
         "blocks": blocks,
         "issues": [] if rng is not None or (not require_range and raw.get("start_passage_id") is None and raw.get("end_passage_id") is None) else issues,
     }
-    revise = [_runs(r, ctx, sourced=True) for r in (raw.get("revise") if isinstance(raw.get("revise"), list) else [])[:MAX_LIST_ITEMS]]
+    revise = [_runs(r, ctx, quotes=ctx.transcript) for r in (raw.get("revise") if isinstance(raw.get("revise"), list) else [])[:MAX_LIST_ITEMS]]
     section["revise"] = [r for r in revise if r]
     return section
 
@@ -414,7 +427,7 @@ def _section_spans(section: dict) -> list[dict]:
 
 def _first_text(section: dict) -> str:
     for block in section["blocks"]:
-        if block["type"] in ("paragraph", "main_idea") and block.get("text"):
+        if block["type"] in ("paragraph", "main_idea") and block.get("text") and block.get("verified"):
             return _plain(block["text"])[:600]
     return section["title"]
 
@@ -429,7 +442,7 @@ def _timeline(raw: object, ctx: _Ctx) -> tuple[list[dict], list[dict]]:
         if rng is None or ctx.order[rng["start_passage_id"]] <= last_order:
             continue
         last_order = ctx.order[rng["end_passage_id"]]
-        points = [_runs(p, ctx, sourced=False) for p in (entry.get("points") if isinstance(entry.get("points"), list) else [])[:MAX_LIST_ITEMS]]
+        points = [_runs(p, ctx, quotes="") for p in (entry.get("points") if isinstance(entry.get("points"), list) else [])[:MAX_LIST_ITEMS]]
         rows.append({"title": _text(entry.get("title"), 200), "range": rng, "points": [p for p in points if p]})
     covered = [False] * len(ctx.passages)
     for row in rows:
@@ -468,9 +481,9 @@ def _map_levels(raw: object, ctx: _Ctx, topic_ids: set[str]) -> dict:
             if not isinstance(card, dict) or not _text(card.get("title"), 160):
                 continue
             sources = _sources(card.get("sources"), ctx, "Map card source")
-            sourced = any(s["verified"] for s in sources)
-            math_obj = _clean_math(card.get("math")) if card.get("math") is not None else None
-            if math_obj is not None and not (sourced or _norm_math(math_obj) in ctx.supported_math):
+            quoted = " ".join(_words(s["quote"]) for s in sources if s["verified"])
+            math_obj = _clean_math(card.get("math"), ctx, "map card formula") if card.get("math") is not None else None
+            if math_obj is not None and not _math_ok(math_obj, quoted, ctx):
                 ctx.withhold("map card formula", math_obj["text"], "no spoken support in the transcript")
                 math_obj = None
             tone = str(card.get("tone", "plain")).strip().lower()
@@ -497,14 +510,14 @@ def _formula_sheet(raw: object, ctx: _Ctx, section_ids: list[str]) -> list[dict]
     for idx, f in enumerate((raw if isinstance(raw, list) else [])[:MAX_LIST_ITEMS]):
         if not isinstance(f, dict) or f.get("is_reconstruction") or RECONSTRUCTION_LABEL.lower() in str(f.get("label", "")).lower():
             continue
-        math_obj = _clean_math(f.get("math"))
+        math_obj = _clean_math(f.get("math"), ctx, "formula sheet entry")
         if math_obj is None:
             continue
         key = _norm_math(math_obj)
         if key in seen:
             continue
         sources = [s for s in _sources(f.get("sources"), ctx, f"Formula {idx + 1} source") if s["verified"]]
-        if not sources:
+        if not sources or not _math_ok(math_obj, " ".join(_words(s["quote"]) for s in sources), ctx):
             ctx.withhold("formula sheet entry", math_obj["text"], "no spoken support in the transcript")
             continue
         seen.add(key)
@@ -590,8 +603,6 @@ def validate_cloud_notes(
     section_ids = [s["id"] for s in [*topics, *highlights]]
 
     timeline, timeline_gaps = _timeline(raw.get("timeline"), ctx)
-    if not topics and not timeline:
-        raise ValueError("Study notes contained no topics or timeline. Existing notes were kept.")
     title = _text(raw.get("title"), 200)
     if not title:
         raise ValueError("Study notes had no title. Existing notes were kept.")
@@ -600,8 +611,22 @@ def validate_cloud_notes(
     checklist = _checklist(raw.get("learning_checklist"), ctx, section_ids)
     concept_map = _map_levels(raw.get("map"), ctx, {t["id"] for t in topics})
 
-    progression = [r for r in (_runs(p, ctx, sourced=True) for p in (raw.get("progression") if isinstance(raw.get("progression"), list) else [])[:MAX_LIST_ITEMS]) if r]
+    progression = [r for r in (_runs(p, ctx, quotes=ctx.transcript) for p in (raw.get("progression") if isinstance(raw.get("progression"), list) else [])[:MAX_LIST_ITEMS]) if r]
     connections = [c for c in (_text(c, 400) for c in (raw.get("connections") if isinstance(raw.get("connections"), list) else [])[:20]) if c]
+
+    missing = [
+        name
+        for name, present in (
+            ("topics", topics),
+            ("timeline", timeline),
+            ("overview", _text(raw.get("overview"), 2000)),
+            ("concept map", concept_map["levels"]),
+            ("connections", connections),
+        )
+        if not present
+    ]
+    if missing:
+        raise ValueError(f"The reply was missing a usable {', '.join(missing)}, so it was not saved. Existing notes were kept.")
 
     effective_reconstruction = bool(include_reconstruction)
     reconstructions = _validate_reconstructions(
@@ -661,6 +686,78 @@ def validate_cloud_notes(
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _dispatch(
+    vault,
+    account,
+    preview: RedactedPreview,
+    passages: list[dict],
+    lecture: dict,
+    *,
+    max_cost_usd: object,
+    chatgpt_config: ChatGPTAuthConfig | None,
+    claude_base_url: str | None,
+    cancel_event,
+    progress_callback,
+) -> tuple[dict, dict]:
+    """Cap check, the one send, validation. Shared by real notes and the sample test; saves nothing."""
+    if len(preview.outgoing_text) > MAX_OUTGOING_CHARS:
+        raise ValueError(
+            f"This lecture is too long to send in one request ({len(preview.outgoing_text):,} characters; "
+            f"the limit is {MAX_OUTGOING_CHARS:,})."
+        )
+    estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
+    cap = parse_cap(max_cost_usd) if estimate["billable"] else 0.0
+    if estimate["billable"] and estimate["worst_case_usd"] > cap:
+        raise ValueError(
+            f"The worst-case cost ${estimate['worst_case_usd']:.2f} is above your ${cap:.2f} cap for this lecture. "
+            "Raise the cap or redact text, then approve again. Nothing was sent."
+        )
+    _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
+    if progress_callback:
+        progress_callback({"status": "sending", "message": f"Waiting for {account.label} to write the notes…"})
+
+    usage: dict | None = None
+    try:
+        if account.provider == "chatgpt_plan":
+            client = ChatGPTPlanClient(chatgpt_config)
+            token = _ensure_chatgpt_token(vault, account, client)
+            _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
+            raw = client.map_text_sse(token, preview, model=account.model, require_concepts=False, timeout=180)
+        else:
+            secret = vault.get_secret(account.id) or {}
+            api_key = str(secret.get("api_key", ""))
+            if not api_key:
+                raise ProviderError("The Claude API key is missing. Add it again in AI Accounts.")
+            _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
+            raw, usage = ClaudeAPIClient(claude_base_url).write_document(api_key, preview, model=account.model)
+    except ProviderError as err:
+        vault.record_error(account.id, str(err))
+        raise
+    _check_cancel(cancel_event, "Cancelled after the request was sent. Existing notes were kept.")
+    if progress_callback:
+        progress_callback({"status": "checking", "message": "Checking every quote, time and formula against the transcript…"})
+    document, map_data = validate_cloud_notes(
+        raw,
+        passages,
+        lecture,
+        provider_label=account.label,
+        model=account.model,
+        include_reconstruction=preview.include_reconstruction,
+    )
+    if usage:
+        rate_in, rate_out = CLAUDE_RATES[account.model]
+        document["usage"] = {
+            **usage,
+            "spend_usd": round(usage["input_tokens"] * rate_in / 1e6 + usage["output_tokens"] * rate_out / 1e6, 4),
+        }
+    return document, map_data
+
+
+def _check_cancel(cancel_event, message: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ValueError(message)
+
+
 def run_cloud_notes(
     library,
     vault,
@@ -711,6 +808,8 @@ def run_cloud_notes(
         raise ValueError("Selected account is no longer connected. Choose another option.")
     if account.provider not in NOTES_PROVIDERS:
         raise ValueError("This account type can no longer write notes. Choose ChatGPT plan or Claude in AI Accounts.")
+    if vault.selected_id() != account_id:
+        raise ValueError("The selected AI account changed after your preview. Review and approve again.")
     if account.provider != expected_provider:
         raise ValueError("Selected provider changed after preview. Review and approve again.")
     if not expected_model or account.model != expected_model:
@@ -719,56 +818,19 @@ def run_cloud_notes(
         raise ValueError(
             "Confirm you have permission to share this text and that it excludes prohibited children's data."
         )
-    if len(preview.outgoing_text) > MAX_OUTGOING_CHARS:
-        raise ValueError(
-            f"This lecture is too long to send in one request ({len(preview.outgoing_text):,} characters; "
-            f"the limit is {MAX_OUTGOING_CHARS:,})."
-        )
-    estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
-    cap = parse_cap(max_cost_usd)
-    if estimate["billable"] and estimate["worst_case_usd"] > cap:
-        raise ValueError(
-            f"The worst-case cost ${estimate['worst_case_usd']:.2f} is above your ${cap:.2f} cap for this lecture. "
-            "Raise the cap or redact text, then approve again. Nothing was sent."
-        )
-    if cancel_event is not None and cancel_event.is_set():
-        raise ValueError("Cancelled before sending. Existing notes were kept.")
-    if progress_callback:
-        progress_callback({"status": "sending", "message": f"Waiting for {account.label} to write the notes…"})
-
-    usage: dict | None = None
-    try:
-        if account.provider == "chatgpt_plan":
-            client = ChatGPTPlanClient(chatgpt_config)
-            token = _ensure_chatgpt_token(vault, account, client)
-            raw = client.map_text_sse(token, preview, model=account.model, require_concepts=False, timeout=180)
-        else:
-            secret = vault.get_secret(account.id) or {}
-            api_key = str(secret.get("api_key", ""))
-            if not api_key:
-                raise ProviderError("The Claude API key is missing. Add it again in AI Accounts.")
-            raw, usage = ClaudeAPIClient(claude_base_url).write_document(api_key, preview, model=account.model)
-    except ProviderError as err:
-        vault.record_error(account.id, str(err))
-        raise
-    if cancel_event is not None and cancel_event.is_set():
-        raise ValueError("Cancelled after the request was sent. Existing notes were kept.")
-    if progress_callback:
-        progress_callback({"status": "checking", "message": "Checking every quote, time and formula against the transcript…"})
-    document, map_data = validate_cloud_notes(
-        raw,
+    document, map_data = _dispatch(
+        vault,
+        account,
+        preview,
         passages,
         lecture,
-        provider_label=account.label,
-        model=account.model,
-        include_reconstruction=preview.include_reconstruction,
+        max_cost_usd=max_cost_usd,
+        chatgpt_config=chatgpt_config,
+        claude_base_url=claude_base_url,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
     )
-    if usage:
-        rate_in, rate_out = CLAUDE_RATES.get(account.model, CLAUDE_DEFAULT_RATE)
-        document["usage"] = {
-            **usage,
-            "spend_usd": round(usage["input_tokens"] * rate_in / 1e6 + usage["output_tokens"] * rate_out / 1e6, 4),
-        }
+    _check_cancel(cancel_event, "Cancelled before saving. Existing notes were kept.")
     vault.clear_error(account.id)
     seconds = lecture.get("seconds")
     coverage = {
@@ -788,3 +850,80 @@ def run_cloud_notes(
         coverage=coverage,
         map_data=map_data,
     )
+
+
+SAMPLE_CONSENT = (
+    "Sends the text of one bundled sample lecture, never your own lectures, to the selected provider and saves nothing."
+)
+
+
+@contextmanager
+def _sample_library():
+    """A throwaway library holding only the bundled sample chapters, so a test never reads or writes the person's lectures."""
+    from .library import Library
+
+    with tempfile.TemporaryDirectory(prefix="lecture-atlas-sample-") as scratch:
+        library = Library(Path(scratch))
+        sample = next((lec for lec in library.catalog() if lec.get("sample")), None)
+        if sample is None:
+            raise ValueError("No bundled sample lecture is available to test with.")
+        yield library, sample["id"]
+
+
+def prepare_sample_test(account) -> RedactedPreview:
+    """Preview of the bundled sample chapter that a connection test would send, with its cost shown."""
+    with _sample_library() as (library, lecture_id):
+        return prepare_cloud_notes_preview(
+            library, lecture_id, None, account_id=account.id, provider=account.provider, model=account.model
+        )
+
+
+def run_sample_test(
+    vault,
+    account_id: str,
+    *,
+    approved_sha256: str,
+    max_cost_usd: object = None,
+    chatgpt_config: ChatGPTAuthConfig | None = None,
+    claude_base_url: str | None = None,
+    cancel_event=None,
+) -> dict:
+    """Prove a connected provider can write the document from the bundled sample; lecture notes are never touched."""
+    account = vault.get_account(account_id or "")
+    if not account or account.provider not in NOTES_PROVIDERS:
+        raise ValueError("Connect ChatGPT plan or Claude in AI Accounts first.")
+    if vault.selected_id() != account.id:
+        raise ValueError("Select this account first, then test it.")
+    with _sample_library() as (library, lecture_id):
+        preview = prepare_cloud_notes_preview(
+            library, lecture_id, None, account_id=account.id, provider=account.provider, model=account.model
+        )
+        verify_consent_digest(
+            lecture_id,
+            preview.outgoing_text,
+            approved_sha256,
+            account_id=account.id,
+            provider=account.provider,
+            model=account.model,
+            mode=NOTES_MODE,
+            include_reconstruction=False,
+        )
+        document, _ = _dispatch(
+            vault,
+            account,
+            preview,
+            library.passages(lecture_id),
+            library.get_lecture(lecture_id),
+            max_cost_usd=max_cost_usd,
+            chatgpt_config=chatgpt_config,
+            claude_base_url=claude_base_url,
+            cancel_event=cancel_event,
+            progress_callback=None,
+        )
+    return {
+        "ok": True,
+        "topics": len(document["topics"]),
+        "timeline": len(document["timeline"]),
+        "verified_items": document["verified_items"],
+        "flagged_items": document["flagged_items"],
+    }

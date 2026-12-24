@@ -66,8 +66,10 @@ CLOUD_NOTES_INSTRUCTIONS = (
     "Never add a formula the speaker did not say, even a standard one. If a spoken symbol is uncertain, say so in a note block instead of guessing. "
     "Your own confidence is never evidence. Mark skipped steps or missing board work with a note block of kind \"gap\", and uncertain wording with kind \"unclear\"; never fill them in silently. "
     "Write learning_checklist entries as study statements, never questions, quizzes or exercises.\n"
-    "Use this structure; every part is optional except title, timeline and topics, and an absent part is simply left out: "
-    "if the lecture has no equations, write no formula blocks, formula_sheet or equation cards.\n"
+    "Use this structure. title, overview, timeline, topics, connections and a map with at least one level are required, and a reply "
+    "missing any of them is rejected and not saved. Everything else is optional and simply left out when the lecture has no such material: "
+    "if the lecture has no equations, write no formula blocks, formula_sheet or equation cards. "
+    "Every MATH \"spoken\" field must copy the lecturer's own words for that equation from a cited quote.\n"
     + _MATH_SCHEMA + "\n"
     "BLOCK = one of: "
     '{"type":"paragraph","text":RUNS,"sources":[...]}; '

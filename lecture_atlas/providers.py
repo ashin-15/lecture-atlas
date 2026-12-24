@@ -1008,6 +1008,8 @@ def parse_claude_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -
         raise ProviderError("Claude's reply hit the output limit and was cut off. Existing notes were kept.")
     if stop_reason == "refusal":
         raise ProviderError("Claude declined to write notes for this text. Existing notes were kept.")
+    if stop_reason != "end_turn":
+        raise ProviderError("Claude did not finish its reply normally, so it was not used. Existing notes were kept.")
     text = "".join(chunks)
     if not text.strip():
         raise ProviderError("Claude completed without text output.")

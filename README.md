@@ -22,7 +22,7 @@ Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 
 Audio is transcribed on this computer with local Whisper, and audio is never sent anywhere. The app does no listening in the cloud. Open a lecture and choose **Create study notes** (or **Map**). One selected provider then writes the whole document, including the concept map, from the approved transcript text in a single request:
 
 - **ChatGPT plan:** Sign in with ChatGPT (PKCE, `store=false`, text only). It uses your plan allowance and has no separate bill.
-- **Claude:** Paste an Anthropic API key under **AI Accounts**. The key is checked against the model list (no lecture text), is stored in the system keyring or the app vault, and is sent only to Anthropic. Claude is billed by Anthropic per token. The notes dialog shows a worst-case estimate and a per-lecture cap (default $3); a request whose worst case is above the cap is refused before anything leaves the computer.
+- **Claude:** Paste an Anthropic API key under **AI Accounts**. The key is checked against the model list (no lecture text), is stored only in the system keyring (if the keyring is unavailable the key is not saved and the app says so, it never falls back to a plain file), and is sent only to Anthropic. Claude is billed by Anthropic per token, and only models with a verified price can be used. The notes dialog shows a worst-case estimate (input counted at one token per byte, output at the full limit) and a per-lecture cap (default $3); a request whose worst case is above the cap is refused before anything leaves the computer. **Test with bundled sample** in **AI Accounts** sends only a bundled sample chapter to the selected provider, after showing its cost, and saves nothing.
 
 There is no second stage, no automatic switching and no local generation. The app never falls back to another provider.
 
@@ -63,7 +63,7 @@ Speech recognition can be wrong. Check uncertain wording against the audio. The 
 
 ## Local data
 
-The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
+The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. Claude API keys are kept only in the OS keyring. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
 
 ## Checks
 

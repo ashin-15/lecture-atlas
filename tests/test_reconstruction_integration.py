@@ -1,9 +1,4 @@
-"""Bounded algebra reconstruction inside the cloud study document (LEA-24 bridge option, LEA-26, LEA-53).
-
-Intent: the approved bridge reuses the standalone reconstruction validator inside
-the document, binds its opt-in to consent review, keeps the concept map and
-revision surfaces clean, and stays out of the formula sheet and checklist.
-"""
+"""Bounded algebra reconstruction inside the cloud study document: opt-in, labels, gaps and what it never reaches."""
 
 from __future__ import annotations
 
@@ -69,6 +64,10 @@ class ReconstructionIntegrationTests(unittest.TestCase):
 
         raw = {
             "title": "Fourier series and the Basel sum",
+            "overview": "The lecture works one sum through Parseval.",
+            "connections": ["Parseval turns the series into the sum."],
+            "timeline": [{"title": "Basel example", "start_passage_id": self.p0["id"], "end_passage_id": self.p2["id"], "points": []}],
+            "map": {"levels": [{"cards": [{"title": "Basel sum", "subtitle": "Parseval", "topic_id": "sec-basel"}]}]},
             "topics": [
                 {
                     "id": "sec-basel",
@@ -122,7 +121,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         return rec
 
     def test_valid_basel_bridge_attaches_to_notes_only_and_preserves_gap(self):
-        # Intent: Approved bridge appears only in Notes with exact label, separate inputs, and preserved gap.
         doc, map_data = self._validate(self._base_raw([self._valid_basel_rec()]), include=True)
         self.assertTrue(doc["reconstructions_enabled"])
         recs = doc["topics"][0]["reconstructions"]
@@ -146,7 +144,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertNotIn(RECONSTRUCTION_LABEL, map_text)
 
     def test_reconstructions_withheld_when_opt_in_is_false(self):
-        # Intent: Default opt-in off must never display or expose reconstructed steps.
         doc, _ = self._validate(self._base_raw([self._valid_basel_rec()]), include=False)
         self.assertFalse(doc["reconstructions_enabled"])
         rec = doc["reconstructions"][0]
@@ -155,7 +152,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertTrue(rec["preserve_gap"])
 
     def test_final_only_basel_preserves_gap_without_steps(self):
-        # Intent: Without a clear start anchor, preserve the gap and withhold steps.
         rec = self._valid_basel_rec(start_anchor=None)
         doc, _ = self._validate(self._base_raw([rec]), include=True)
         out = doc["reconstructions"][0]
@@ -165,7 +161,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertIn("missing_start_anchor", {i["code"] for i in out["issues"]})
 
     def test_ambiguous_step_expression_is_rejected(self):
-        # Intent: A step whose sign is unclear never becomes reconstruction text.
         ambig_step = self._valid_basel_rec(
             steps=[{"step_id": "s-1", "expression": "4S = +/- 2π²/3"}]
         )
@@ -174,7 +169,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertIn("ambiguous_step_expression", {i["code"] for i in doc2["reconstructions"][0]["issues"]})
 
     def test_mismatched_examples_and_attribution_leaks_and_missing_premises_rejected(self):
-        # Intent: Reuse LEA-27 checks for mismatched examples, attribution leaks, and unsupported premises.
         mismatch = self._valid_basel_rec(
             start_anchor={
                 "anchor_id": "a-sq",
@@ -220,7 +214,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertIn("unsupported_premise", {i["code"] for i in doc3["reconstructions"][0]["issues"]})
 
     def test_revision_material_excludes_reconstructions(self):
-        # Intent: Formula sheet and learning checklist never accept reconstructed items.
         extra_formulas = [
             {
                 "label": f"{RECONSTRUCTION_LABEL}: 4S = 2π²/3",
@@ -262,7 +255,6 @@ class ReconstructionIntegrationTests(unittest.TestCase):
 
 
     def test_consent_digest_binds_reconstruction_opt_in(self):
-        # Intent: LEA-24 requires invalidating approval whenever reconstruction opt-in changes.
         kwargs = dict(account_id="claude_api", provider="claude_api", model="claude-opus-5-6")
         p_off = prepare_cloud_notes_preview(self.library, self.lid, include_reconstruction=False, **kwargs)
         p_on = prepare_cloud_notes_preview(self.library, self.lid, include_reconstruction=True, **kwargs)

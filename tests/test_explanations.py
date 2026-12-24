@@ -314,7 +314,6 @@ class ExplanationTests(unittest.TestCase):
             )
 
     def test_older_map_without_steps_stays_readable(self):
-        # Intent: LEA-22 maps saved without steps stay readable, and a bad reply never replaces the last good map.
         passage = self.hist_passages[1]
         plain = json.dumps({"concepts": [{"title": "Freight costs", "spans": [{"passage_id": passage["id"], "quote": "freight costs"}]}]})
         old_map = import_prompt_pack(self.library, self.hist["id"], plain)
@@ -352,7 +351,6 @@ class ExplanationTests(unittest.TestCase):
         self.assertEqual(self.library.concept_map(self.hist["id"]), saved)
 
     def test_prompt_pack_reply_returns_validated_explanation_steps(self):
-        # Intent: LEA-22 a reply with explanation steps is validated against exact quotes and keeps boxed math.
         p0, p2, p3 = self.math_passages[0], self.math_passages[2], self.math_passages[3]
         reply_payload = {
             "concepts": [

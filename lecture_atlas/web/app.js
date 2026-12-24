@@ -187,8 +187,10 @@ function renderGemmaCleanup() {
     btn.disabled = true;
     send({ action: 'delete_gemma_files' });
   };
+  const odd = Array.isArray(gemmaFiles.unexpected) ? gemmaFiles.unexpected : [];
   box.replaceChildren(
     element('p', 'Gemma is retired and no longer used. Its downloaded files stay on disk until you delete them here.', 'muted-small'),
+    ...(odd.length ? [element('p', `These entries are not plain Gemma files, so deletion will stop until you remove them yourself: ${odd.join(', ')}`, 'warn-text')] : []),
     btn
   );
 }
@@ -246,6 +248,30 @@ function renderProviderGrid() {
   }));
 }
 
+let sampleTest = null;
+
+// Two clicks: the first shows what the bundled sample test would cost, the second sends it. No lecture of yours is read or changed.
+function sampleTestButton(acct) {
+  const armed = sampleTest && sampleTest.account_id === acct.id && sampleTest.sha256;
+  const btn = element('button', armed ? `Send bundled sample (${sampleTest.cost}) · click to confirm` : 'Test with bundled sample');
+  btn.type = 'button';
+  btn.id = 'sample-test';
+  btn.onclick = () => {
+    if (!armed) {
+      sampleTest = { account_id: acct.id, sha256: '', cost: '' };
+      btn.disabled = true;
+      send({ action: 'preview_sample_test', account_id: acct.id });
+      return;
+    }
+    const approved = sampleTest;
+    sampleTest = null;
+    btn.disabled = true;
+    dialogFeedback('#account-feedback', 'Sending the bundled sample to your selected provider…', false);
+    send({ action: 'run_sample_test', account_id: approved.account_id, approved_sha256: approved.sha256, max_cost_usd: '' });
+  };
+  return btn;
+}
+
 function renderAccounts() {
   updateAccountChip();
   $('#vault-badge').textContent = accountState.vault_backend ? `Vault: ${accountState.vault_backend}` : 'Vault ready';
@@ -300,6 +326,9 @@ function renderAccounts() {
       usageBtn.type = 'button';
       usageBtn.onclick = () => send({ action: 'open_usage', provider: 'claude_api' });
       actions.append(usageBtn);
+    }
+    if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && acct.id === accountState.selected_id) {
+      actions.append(sampleTestButton(acct));
     }
     const useBtn = element('button', acct.id === accountState.selected_id ? 'Selected' : 'Use');
     useBtn.type = 'button';
@@ -1187,7 +1216,8 @@ function renderBlockV2(block, sec, index) {
   const wrap = element('div', null, 'nv2-block' + (block.verified === false && block.type !== 'note' ? ' unverified' : ''));
   wrap.append(node);
   const verified = (block.sources || []).filter(s => s.verified);
-  if (verified.length) {
+  const failed = (block.sources || []).filter(s => !s.verified);
+  if (verified.length || failed.length) {
     const row = element('div', null, 'exp-sources');
     verified.slice(0, 2).forEach((src, sIdx) => {
       const btnId = `notes-src-${sec.id}-${index}-${sIdx}`;
@@ -1197,8 +1227,13 @@ function renderBlockV2(block, sec, index) {
         origin: { fromMode: 'notes', sectionId: sec.id, focusId: btnId, title: sec.title },
       }));
     });
+    failed.slice(0, 2).forEach((src, fIdx) => {
+      row.append(makeSourceButton(src, { id: `notes-bad-${sec.id}-${index}-${fIdx}`, labelPrefix: 'Source', origin: null }));
+    });
     wrap.append(row);
-  } else if (block.verified === false && block.type !== 'note' && block.type !== 'subheading') {
+    if (failed.length) wrap.append(element('small', `${failed.length} cited quote${failed.length === 1 ? '' : 's'} failed the check against the transcript.`, 'warn-text'));
+  }
+  if (!verified.length && block.verified === false && block.type !== 'note' && block.type !== 'subheading') {
     wrap.append(element('small', 'Unverified: no exact lecture quote backs this block.', 'warn-text'));
   }
   (block.issues || []).forEach(issue => wrap.append(element('small', issue, 'warn-text')));
@@ -1382,7 +1417,7 @@ function renderStudyNotes() {
   if (!currentNotes || !currentNotes.document) {
     const empty = element('div', null, 'notes-empty');
     empty.append(element('h3', 'No study notes yet for this lecture'));
-    empty.append(element('p', 'Create structured study notes from the local recording and aligned transcript, or open Transcript to read the original passages. Analysis never starts automatically on import.'));
+    empty.append(element('p', 'Create structured study notes from the transcript text (no audio is sent), or open Transcript to read the original passages. Analysis never starts automatically on import.'));
     const btnRow = element('div', null, 'notes-banner-actions');
     const createBtn = element('button', 'Create study notes', 'primary');
     createBtn.type = 'button';
@@ -1877,9 +1912,13 @@ function notesRedactionOptions() {
   };
 }
 
+// Only a visible Claude cap is sent. An invalid or empty entry becomes 0, which the app rejects, so it never silently resets to the default.
 function notesCapValue() {
-  const raw = $('#notes-cap').value.trim();
-  return raw === '' ? '3' : raw;
+  const acct = selectedAccount();
+  if (!acct || acct.provider !== 'claude_api') return '';
+  const input = $('#notes-cap');
+  const n = input.valueAsNumber;
+  return input.validity.valid && Number.isFinite(n) && n > 0 ? String(n) : '0';
 }
 
 function updateNotesApproveButton() {
@@ -2018,10 +2057,30 @@ function updateApproveButton() {
   $('#approve-map').disabled = !ready || !shareOk;
 }
 
+const PLAIN_MAP_PROVIDERS = ['chatgpt_plan', 'prompt_pack'];
+
 function requestPreview() {
   if (!chapter) return;
   const acct = selectedAccount();
   consentPreview = null;
+  if (!acct || acct.retired || !PLAIN_MAP_PROVIDERS.includes(acct.provider)) {
+    // The plain map only runs on ChatGPT plan or a Prompt Pack; a Claude key writes the full notes from Create study notes.
+    consentBinding = null;
+    previewRequest++;
+    $('#confirm-sharing').checked = false;
+    $('#confirm-sharing').disabled = true;
+    $('#sharing-gate').hidden = true;
+    $('#preview-stats').textContent = '';
+    $('#preview-digest').textContent = '';
+    $('#replace-warning').hidden = true;
+    $('#consent-dest').textContent = acct && !acct.retired
+      ? `${acct.label} writes the full study notes. The plain map needs ChatGPT plan or a Claude Prompt Pack.`
+      : 'The plain map needs ChatGPT plan or a Claude Prompt Pack. Choose one in AI Accounts.';
+    $('#consent-preview').textContent = 'Nothing to preview for this account.';
+    dialogFeedback('#consent-feedback', '');
+    updateApproveButton();
+    return;
+  }
   $('#confirm-sharing').checked = false;
   $('#confirm-sharing').disabled = true;
   $('#preview-stats').textContent = '';
@@ -2042,7 +2101,7 @@ function requestPreview() {
   if (acct?.billing_note) destParts.push(acct.billing_note);
   $('#consent-dest').textContent = acct ?
     `Destination: ${destParts.join(' · ')}` :
-    'No account selected. Choose an account or Offline grouping first.';
+    'No account selected. Choose ChatGPT plan or a Prompt Pack first.';
   const showGate = needsSharingConfirm(acct);
   $('#sharing-gate').hidden = !showGate;
   const includeExp = $('#include-explanations').checked;
@@ -2743,6 +2802,9 @@ window.receive = message => {
         requestPreview();
       }
     }
+  } else if (message.event === 'sample_test_preview') {
+    sampleTest = { account_id: message.value.account_id, sha256: message.value.sha256, cost: message.value.estimated_cost_short };
+    renderAccounts();
   } else if (message.event === 'account_notice') {
     dialogFeedback('#account-feedback', message.value, false);
     notice(message.value, false);

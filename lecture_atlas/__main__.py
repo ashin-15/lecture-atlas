@@ -20,7 +20,14 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 from .asr import FasterWhisper
-from .cloud_notes import prepare_cloud_notes_preview, run_cloud_notes
+from .cloud_notes import (
+    CLAUDE_RATES,
+    estimate_cost,
+    prepare_cloud_notes_preview,
+    prepare_sample_test,
+    run_cloud_notes,
+    run_sample_test,
+)
 from .gemma_cleanup import delete_gemma_files, gemma_files_status
 from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
@@ -152,6 +159,10 @@ class _NonPersistentClipboardOwner:
 
 
 class Desktop:
+    # Loopback stand-in endpoints for disposable checks; None means the real providers.
+    claude_base_url: str | None = None
+    chatgpt_config = None
+
     def __init__(self, library, url, vault=None):
         self.library = library
         self.url = url
@@ -282,6 +293,15 @@ class Desktop:
             self.notify("gemma_files", gemma_files_status(self.library.directory))
         elif action == "delete_gemma_files":
             self._handle_delete_gemma_files()
+        elif action == "preview_sample_test":
+            self._handle_preview_sample_test(message)
+        elif action == "run_sample_test":
+            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
+                self.notify("account_error", "Wait for the running operation to finish before testing.")
+                return
+            self.notes_busy = True
+            self._notes_cancel = Event()
+            self._start_critical_thread(self._handle_run_sample_test, message)
         elif action == "preview_notes_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("notes_consent_error", "Wait for the current class change to finish before creating study notes.")
@@ -757,7 +777,9 @@ class Desktop:
         try:
             if not key:
                 raise ValueError("Paste your Anthropic API key first.")
-            models = ClaudeAPIClient().list_models(key)
+            models = [m for m in ClaudeAPIClient(self.claude_base_url).list_models(key) if m in CLAUDE_RATES]
+            if not models:
+                raise ValueError("This key has no Claude model with a verified price, so the spending cap cannot be enforced.")
             info = provider_info("claude_api")
             chosen = str(model).strip()
             if chosen not in models:
@@ -776,6 +798,7 @@ class Desktop:
                 ),
                 {"api_key": key},
                 select=True,
+                require_keyring=True,
             )
             self._idle_notify_accounts()
             self._idle_notify("account_notice", "Claude key checked and saved. Nothing was sent from a lecture.")
@@ -1227,6 +1250,43 @@ class Desktop:
         finally:
             self.disconnect_busy = False
 
+    def _handle_preview_sample_test(self, message: dict):
+        try:
+            account = self.vault.get_account(str(message.get("account_id", "")))
+            if not account or account.provider not in ("chatgpt_plan", "claude_api"):
+                raise ValueError("Connect ChatGPT plan or Claude first.")
+            preview = prepare_sample_test(account)
+            estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
+            short = f"worst case ${estimate['worst_case_usd']:.2f}" if estimate["billable"] else "no separate bill"
+            self.notify(
+                "sample_test_preview",
+                {"account_id": account.id, "sha256": preview.sha256, "estimated_cost_short": short},
+            )
+        except (ValueError, TypeError, sqlite3.Error, OSError) as error:
+            self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify_accounts()
+
+    def _handle_run_sample_test(self, message: dict):
+        try:
+            result = run_sample_test(
+                self.vault,
+                str(message.get("account_id", "")),
+                approved_sha256=str(message.get("approved_sha256", "")),
+                max_cost_usd=message.get("max_cost_usd"),
+                chatgpt_config=self.chatgpt_config,
+                claude_base_url=self.claude_base_url,
+                cancel_event=self._notes_cancel,
+            )
+            self._idle_notify(
+                "account_notice",
+                f"Sample test passed: {result['topics']} topics and {result['timeline']} timeline rows. No lecture of yours was read or changed.",
+            )
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+        finally:
+            self.notes_busy = False
+            self._idle_notify_accounts()
+
     def _handle_preview_notes_consent(self, message: dict):
         try:
             preview = prepare_cloud_notes_preview(
@@ -1266,6 +1326,8 @@ class Desktop:
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
                 include_reconstruction=bool(message.get("include_reconstruction", False)),
                 max_cost_usd=message.get("max_cost_usd"),
+                chatgpt_config=self.chatgpt_config,
+                claude_base_url=self.claude_base_url,
                 cancel_event=self._notes_cancel,
                 progress_callback=on_progress,
             )

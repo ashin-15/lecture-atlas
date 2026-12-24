@@ -449,7 +449,9 @@ class AccountVault:
         secret_payload: dict | None = None,
         *,
         select: bool = False,
+        require_keyring: bool = False,
     ) -> AccountMeta:
+        """Save an account. require_keyring refuses the plaintext file fallback for a new secret."""
         with self._vault_lock(), self._lock:
             state = self._load()
             accounts = self._parse_accounts(state["accounts"])
@@ -459,8 +461,19 @@ class AccountVault:
 
             written_store: CredentialStore | None = None
             previous_secret: str | None = None
+            stale_store: CredentialStore | None = None
             if secret_payload is not None:
-                if existing and existing.credential_backend:
+                if require_keyring and self._explicit_store is None:
+                    try:
+                        target_store = self._secret_store_factory()
+                    except Exception:
+                        raise ValueError(
+                            "The system keyring is not available, so this key was not saved. "
+                            "Unlock or start your keyring (Secret Service) and try again."
+                        ) from None
+                    if existing and existing.credential_backend and existing.credential_backend != target_store.backend_name:
+                        stale_store = self._store_for_backend(existing.credential_backend)
+                elif existing and existing.credential_backend:
                     target_store = self._store_for_backend(existing.credential_backend)
                 else:
                     target_store = self._store_for_write()
@@ -487,6 +500,11 @@ class AccountVault:
                     else:
                         written_store.set(meta.id, previous_secret)
                 raise
+            if stale_store is not None:
+                try:
+                    stale_store.delete(meta.id)
+                except ValueError:
+                    pass
             return meta
 
     def update_model(self, account_id: str, model: str) -> AccountMeta:
