@@ -15,7 +15,7 @@ archive=$(release archive-name)
 cd "$root"
 step "version guard" release check-version
 step "workflow policy" release check-workflows
-step "python compile" clean python3 -m compileall -q lecture_atlas tools tests
+step "python compile" clean python3 -m compileall -q lecture_atlas tools tests install.py
 step "javascript syntax" clean node --check lecture_atlas/web/app.js
 step "shell syntax" sh -n setup-asr tools/check.sh tools/env.sh tools/isolate.sh tools/launch.sh tools/rehearse.sh
 if command -v shellcheck >/dev/null; then
@@ -32,5 +32,6 @@ step "build again into another folder" release build --out "$work/again"
 step "archive is reproducible" cmp "$dist/$archive" "$work/again/$archive"
 step "verify assets" release verify-assets --assets "$dist"
 step "extracted archive" sh "$root/tools/launch.sh" "$dist"
+step "installer journey (install, launch, rerun, uninstall; offline)" gui env PYTHONPATH="$guard" python3 "$root/tools/journey.py" "$dist" "$version"
 step "release rehearsal (stand-in gh, nothing published)" sh "$root/tools/rehearse.sh" "$dist" "$version"
 printf '\nAll checks passed.\n'
