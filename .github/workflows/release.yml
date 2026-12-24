@@ -1,0 +1,171 @@
+name: Release
+
+# Manual only. A run without approved_sha256 is a rehearsal: it checks and builds, writes nothing.
+# With the digest a rehearsal reported, `stage` creates a draft from exactly those bytes after a
+# reviewer approves the `release` environment, and `publish` locks that same draft only after a
+# second approval of `release-publish`, by release id. Write jobs do not start unless the owner has
+# confirmed the environments are protected and the run is a manual dispatch on main, and they refuse
+# unless the immutable-release and reviewer settings read as enabled at that moment.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 0.1.0 (must match pyproject.toml and CHANGELOG.md)
+        required: true
+        type: string
+      approved_sha256:
+        description: Archive sha256 reported by a rehearsal run; leave empty to rehearse
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-yaml python3-numpy python3-cryptography \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-gstreamer-1.0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            ffmpeg xvfb dbus dbus-bin shellcheck
+          sudo apt-get check
+      - name: Full check and archive
+        env:
+          CI: "true"
+          CHECK_DIST_DIR: ${{ github.workspace }}/dist
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: tools/check.sh
+      - name: Release guards (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 tools/release.py preflight --version "$VERSION" --repo "$REPO" \
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  stage:
+    if: inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Create the draft from the tested bytes and show its fingerprints
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          APPROVED: ${{ inputs.approved_sha256 }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          # Fine-grained read-only administration token, an environment secret; only the settings check uses it.
+          GH_LOCK_TOKEN: ${{ secrets.RELEASE_LOCK_CHECK_TOKEN }}
+        run: |
+          python3 tools/release.py stage --version "$VERSION" --repo "$REPO" \
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
+            --approved-sha256 "$APPROVED" > stage.txt
+          cat stage.txt
+          grep '^release_id=' stage.txt >> "$GITHUB_OUTPUT"
+
+  publish:
+    if: inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Recheck the same draft and publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          APPROVED: ${{ inputs.approved_sha256 }}
+          RELEASE_ID: ${{ needs.stage.outputs.release_id }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          # Fine-grained read-only administration token, an environment secret; only the settings check uses it.
+          GH_LOCK_TOKEN: ${{ secrets.RELEASE_LOCK_CHECK_TOKEN }}
+        run: |
+          python3 tools/release.py publish --version "$VERSION" --repo "$REPO" \
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
+            --approved-sha256 "$APPROVED" --release-id "$RELEASE_ID"
+
+  verify-published:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-yaml python3-numpy python3-cryptography \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-gstreamer-1.0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            ffmpeg xvfb dbus dbus-bin shellcheck
+          sudo apt-get check
+      - name: Verify signatures and re-download every attachment (read-only token)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          APPROVED: ${{ inputs.approved_sha256 }}
+          COMMIT: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 tools/release.py verify-published --version "$VERSION" --repo "$REPO" \
+            --approved-sha256 "$APPROVED" --commit "$COMMIT" --download-to published
+      - name: Launch the published archive without credentials
+        env:
+          CI: "true"
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: tools/launch.sh published

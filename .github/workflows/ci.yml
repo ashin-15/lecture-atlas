@@ -1,0 +1,50 @@
+name: CI
+
+# Runs proposed code, so it holds a read-only token, no secrets and no environment.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-yaml python3-numpy python3-cryptography \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-gstreamer-1.0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            ffmpeg xvfb dbus dbus-bin shellcheck
+          sudo apt-get check
+          sudo dpkg --audit
+      - name: Full check
+        env:
+          CI: "true"
+          CHECK_DIST_DIR: ${{ github.workspace }}/dist
+          # Hosted runners block the user namespaces WebKit's sandbox needs; the runner is disposable.
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: tools/check.sh
+      - name: Keep the tested archive briefly
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-archive
+          path: dist/
+          retention-days: 3
+          if-no-files-found: error
