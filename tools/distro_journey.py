@@ -54,8 +54,10 @@ def main():
         print(prepared.stdout)
         as_user = "su tester -c "
         # The installer asks once; the package manager then shows its transaction and asks itself (apt and
-        # pacman both default to yes on an empty line, and pacman may offer provider choices).
-        pty = ("printf '%s\\n' {answer} '' '' '' '' '' '' | script -qec 'python3 -I /src/install.py' /dev/null")
+        # pacman both default to yes on an empty line, and pacman may offer provider choices). Later
+        # answers are spaced out because sudo and the managers discard input typed ahead.
+        pty = ("(printf '%s\\n' {answer}; for i in 1 2 3 4 5 6; do sleep 8; printf '\\n'; done) | "
+               "script -qec 'python3 -I /src/install.py' /dev/null")
 
         def step(script):
             r = docker("exec", name, "sh", "-c", f"cd /home/tester && {as_user}\"{script}\"", check=False)
