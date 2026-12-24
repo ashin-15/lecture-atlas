@@ -18,18 +18,7 @@ const MAX_TITLE_UTF16 = 240;
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, currentNotes = null, contextTab = 'timeline';
-let gemmaStatus = {
-  ready: false,
-  files_present: false,
-  verified: false,
-  verification_state: 'untested',
-  verification_message: '',
-  model_label: 'Gemma 4 E4B (local offline)',
-  missing: ['llama-server binary', 'Gemma 4 E4B GGUF model file', 'matching mmproj audio projector file'],
-  download: null,
-};
-let gemmaDownloadLive = null;
-const accountDrafts = { gemmaModel: null, gemmaMmproj: null, localUrl: null, localModel: null };
+let gemmaFiles = { present: false, bytes: 0 };
 let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
 const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
@@ -38,7 +27,7 @@ let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
 let activePackLecture = null, activePackId = '', packDialogGen = 0;
 let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0, deleteReturnFocusId = '';
 let renameBusy = false, renameTarget = null, activeRenameRequest = null, renameRequestSeq = 0, renameReturnFocusId = '';
-let importBusy = false, loginBusy = false, navEpoch = 0, clipStopTimer = null;
+let importBusy = false, loginBusy = false, navEpoch = 0;
 let pendingSigninAttemptId = '', activeSigninAttemptId = '', latestSigninSeq = 0, maxEndedSeq = 0;
 
 function element(tag, text, style) {
@@ -159,12 +148,10 @@ function updateAccountChip() {
     chip.textContent = 'No account';
     return;
   }
-  const short = {
-    local_gemma: 'Gemma 4 local',
+  const short = acct.retired ? 'Retired account' : {
     chatgpt_plan: acct.model ? `ChatGPT · ${acct.model}` : 'ChatGPT',
-    local_model: acct.model ? `Local · ${acct.model}` : 'Local LLM',
+    claude_api: acct.model ? `Claude · ${acct.model}` : 'Claude',
     prompt_pack: 'Prompt Pack',
-    offline: 'Offline map'
   }[acct.provider] || acct.label;
   chip.textContent = short;
 }
@@ -177,320 +164,46 @@ function formatBytes(bytes) {
   return `${n} B`;
 }
 
-function gemmaStatusSummary() {
-  const dl = gemmaStatus.download;
-  if (gemmaStatus.checking) return { text: 'Checking offline on bundled math sample…', cls: 'exp-attr' };
-  if (gemmaStatus.ready) {
-    return {
-      text: `Ready · ${gemmaStatus.model_label || 'Gemma 4 E4B'} (${formatBytes(gemmaStatus.total_bytes)} local, verified offline)`,
-      cls: 'exp-attr verbatim',
-    };
+let claudeKeyDraft = '';
+
+function renderGemmaCleanup() {
+  const box = $('#gemma-cleanup');
+  if (!gemmaFiles.present) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
   }
-  if (gemmaStatus.files_present) {
-    const vstate = gemmaStatus.verification_state || 'untested';
-    const label = vstate === 'failed'
-      ? 'Verification failed'
-      : vstate === 'stale'
-        ? 'Needs recheck (files or launcher changed)'
-        : 'Configured · not verified yet';
-    return { text: `${label} · ${gemmaStatus.verification_message || 'Run Test offline.'}`, cls: 'warn-text' };
-  }
-  if (dl?.installed) {
-    const mv = dl.verification_state || 'untested';
-    const label = mv === 'failed'
-      ? 'Downloaded · verification failed'
-      : mv === 'stale'
-        ? 'Downloaded · needs recheck'
-        : mv === 'passed'
-          ? 'Downloaded · verified (click Use this pair to activate)'
-          : 'Downloaded · not verified yet';
-    return {
-      text: `${label}${dl.verification_message ? ` · ${dl.verification_message}` : ''}`,
-      cls: mv === 'passed' ? 'exp-attr verbatim' : 'warn-text',
-    };
-  }
-  return {
-    text: `Not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}`,
-    cls: 'warn-text',
+  box.hidden = false;
+  const btn = element('button', `Delete downloaded Gemma files (${formatBytes(gemmaFiles.bytes)})`);
+  btn.type = 'button';
+  btn.id = 'delete-gemma-files';
+  let armed = false;
+  btn.onclick = () => {
+    if (!armed) {
+      armed = true;
+      btn.textContent = 'Click again to delete the Gemma model files for good';
+      return;
+    }
+    btn.disabled = true;
+    send({ action: 'delete_gemma_files' });
   };
-}
-
-function updateGemmaProgressInPlace(prog) {
-  if (!prog) return;
-  const fill = document.getElementById('gemma-progress-fill');
-  const msg = document.getElementById('gemma-progress-msg');
-  const cancelBtn = document.getElementById('gemma-cancel-btn');
-  const total = Number(prog.total_bytes || gemmaStatus.download?.total_bytes || 0);
-  const got = prog.downloaded_bytes != null
-    ? Number(prog.downloaded_bytes)
-    : Number(gemmaDownloadLive?.downloaded_bytes ?? gemmaStatus.download?.downloaded_bytes ?? 0);
-  const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : 0;
-  if (fill) fill.style.width = `${pct}%`;
-  const overall = `${pct}% (${formatBytes(got)} / ${formatBytes(total)})`;
-  if (msg) msg.textContent = prog.message ? `${prog.message} · ${overall}` : `${prog.state} · ${overall}`;
-  if (prog.current_file) {
-    const fSpan = document.querySelector(`[data-gemma-file="${prog.current_file}"]`);
-    if (fSpan) {
-      fSpan.textContent = `${formatBytes(prog.file_downloaded)} / ${formatBytes(prog.file_total)} · ${prog.state}`;
-    }
-  }
-  if (cancelBtn) {
-    cancelBtn.textContent = prog.state === 'cancelling' ? 'Stopping…' : 'Cancel download';
-    cancelBtn.disabled = prog.state === 'cancelling';
-  }
-}
-
-function renderGemmaCard(card, entry) {
-  card.classList.add('gemma-card');
-  const dl = gemmaStatus.download;
-  const manifest = dl?.manifest;
-  const stateInfo = gemmaStatusSummary();
-  card.append(element('small', stateInfo.text, stateInfo.cls));
-
-  if (manifest) {
-    const metaGrid = element('div', null, 'gemma-meta-grid');
-    const addMeta = (label, val) => {
-      const row = element('div', null, 'gemma-meta-row');
-      row.append(element('span', label, 'label'), element('span', val, 'val'));
-      metaGrid.append(row);
-    };
-    addMeta('Pinned model', `${manifest.display_name} (${manifest.revision.slice(0, 8)})`);
-    addMeta('License & source', `${manifest.license} · ${manifest.host}/${manifest.repo}`);
-    addMeta('Total size', `${formatBytes(manifest.total_bytes)} (${(manifest.total_bytes / (1024 ** 3)).toFixed(2)} GiB)`);
-    addMeta(
-      'Disk space',
-      `${formatBytes(dl.free_bytes)} free · ${dl.installed ? 'installed' : `${formatBytes(dl.required_bytes)} needed (+1 GiB buffer)`}`
-    );
-    addMeta('Destination', dl.destination_dir);
-    addMeta('Launcher', dl.launcher_ok ? `Found (${dl.server_binary})` : 'Missing llama-server binary');
-    card.append(metaGrid);
-
-    const fileList = element('div', null, 'gemma-file-list');
-    (dl.files_progress || []).forEach(fp => {
-      const row = element('div', null, 'gemma-file-row');
-      row.append(element('span', fp.filename, 'mono'));
-      const statSpan = element('span', `${formatBytes(fp.downloaded_bytes)} / ${formatBytes(fp.total_bytes)} · ${fp.status}`);
-      statSpan.dataset.gemmaFile = fp.filename;
-      row.append(statSpan);
-      fileList.append(row);
-    });
-    card.append(fileList);
-    card.append(element('p', dl.privacy_note, 'muted-small'));
-
-    const dlState = gemmaDownloadLive?.state || dl.state;
-    const dlGot = gemmaDownloadLive?.downloaded_bytes != null ? gemmaDownloadLive.downloaded_bytes : dl.downloaded_bytes;
-    const dlTotal = dl.total_bytes || manifest.total_bytes;
-    const pct = dlTotal > 0 ? Math.min(100, Math.round((dlGot / dlTotal) * 100)) : 0;
-    const showProg = dlState === 'downloading' || dlState === 'verifying' || dlState === 'paused' || dlState === 'cancelling' || dl.has_partials;
-    const wrap = element('div', null, 'gemma-progress-wrap');
-    wrap.id = 'gemma-progress-wrap';
-    wrap.hidden = !showProg;
-    const bar = element('div', null, 'gemma-progress-bar');
-    const fill = element('div', null, 'gemma-progress-fill');
-    fill.id = 'gemma-progress-fill';
-    fill.style.width = `${pct}%`;
-    bar.append(fill);
-    const overallTxt = `${pct}% (${formatBytes(dlGot)} / ${formatBytes(dlTotal)})`;
-    const progMsg = gemmaDownloadLive?.message
-      ? `${gemmaDownloadLive.message} · ${overallTxt}`
-      : `${dlState} · ${overallTxt}`;
-    const msgEl = element('small', progMsg, 'muted-small');
-    msgEl.id = 'gemma-progress-msg';
-    wrap.append(bar, msgEl);
-    card.append(wrap);
-
-    if (dl.error && dlState === 'failed') {
-      card.append(element('small', `Download error: ${dl.error}`, 'warn-text'));
-    }
-
-    const actions = element('div', null, 'gemma-actions');
-    const isBusy = dlState === 'downloading' || dlState === 'verifying' || dlState === 'cancelling';
-    if (isBusy) {
-      const cancelBtn = element('button', dlState === 'cancelling' ? 'Stopping…' : 'Cancel download');
-      cancelBtn.id = 'gemma-cancel-btn';
-      cancelBtn.type = 'button';
-      cancelBtn.disabled = dlState === 'cancelling';
-      cancelBtn.onclick = () => send({ action: 'cancel_gemma_download' });
-      actions.append(cancelBtn);
-    } else if (!dl.installed) {
-      const canDownload = Boolean(dl.launcher_ok && dl.space_ok && dl.writable_ok);
-      const dlBtn = element('button', dl.has_partials ? 'Resume download' : `Download Gemma 4 E4B (${formatBytes(manifest.total_bytes)})`, 'primary');
-      dlBtn.id = 'gemma-download-btn';
-      dlBtn.type = 'button';
-      dlBtn.disabled = !canDownload;
-      dlBtn.onclick = () => {
-        gemmaDownloadLive = { state: 'downloading', downloaded_bytes: dl.downloaded_bytes, total_bytes: dlTotal, message: 'Starting download…' };
-        send({ action: 'download_gemma' });
-        const pw = document.getElementById('gemma-progress-wrap');
-        if (pw) pw.hidden = false;
-        dlBtn.id = 'gemma-cancel-btn';
-        dlBtn.className = '';
-        dlBtn.textContent = 'Cancel download';
-        dlBtn.onclick = () => send({ action: 'cancel_gemma_download' });
-        updateGemmaProgressInPlace(gemmaDownloadLive);
-      };
-      actions.append(dlBtn);
-      if (dl.has_partials) {
-        const discardBtn = element('button', 'Discard partial');
-        discardBtn.type = 'button';
-        discardBtn.onclick = () => send({ action: 'discard_gemma_partials' });
-        actions.append(discardBtn);
-      }
-      if (!dl.writable_ok) {
-        actions.append(element('small', 'Destination folder is not writable. Check folder permissions.', 'warn-text'));
-      }
-      if (!dl.space_ok) {
-        actions.append(element('small', 'Insufficient free disk space.', 'warn-text'));
-      }
-    } else {
-      const managedActive = gemmaStatus.active_source === 'managed';
-      const managedVerified = Boolean(dl.verified);
-      const managedActiveReady = managedActive && gemmaStatus.ready;
-      const testBtn = element('button', gemmaStatus.checking && gemmaStatus.checking_target === 'managed' ? 'Testing…' : 'Test offline', managedVerified ? '' : 'primary');
-      testBtn.id = 'gemma-verify-managed-btn';
-      testBtn.type = 'button';
-      testBtn.disabled = Boolean(gemmaStatus.checking);
-      testBtn.onclick = () => send({ action: 'verify_gemma', target: 'managed', device_mode: 'auto' });
-      actions.append(testBtn);
-
-      if (dl.verification_state === 'failed') {
-        const cpuBtn = element('button', 'Retry on CPU');
-        cpuBtn.id = 'gemma-verify-cpu-btn';
-        cpuBtn.type = 'button';
-        cpuBtn.disabled = Boolean(gemmaStatus.checking);
-        cpuBtn.onclick = () => send({ action: 'verify_gemma', target: 'managed', device_mode: 'cpu' });
-        actions.append(cpuBtn);
-      }
-
-      const useBtn = element('button', managedActiveReady ? 'Active pair' : 'Use this pair', managedVerified && !managedActiveReady ? 'primary' : '');
-      useBtn.id = 'gemma-activate-btn';
-      useBtn.type = 'button';
-      useBtn.disabled = managedActiveReady || !managedVerified || Boolean(gemmaStatus.checking);
-      useBtn.onclick = () => send({ action: 'activate_gemma_pair', target: 'managed' });
-      actions.append(useBtn);
-    }
-    card.append(actions);
-  }
-
-  const mc = gemmaStatus.manual_candidate;
-  const manual = element('details', null, 'gemma-manual');
-  manual.open = Boolean(
-    gemmaStatus.active_source === 'manual'
-    || mc
-    || accountDrafts.gemmaModel !== null
-    || accountDrafts.gemmaMmproj !== null
-    || (!dl?.installed && gemmaStatus.configured_model_path)
+  box.replaceChildren(
+    element('p', 'Gemma is retired and no longer used. Its downloaded files stay on disk until you delete them here.', 'muted-small'),
+    btn
   );
-  manual.append(element('summary', 'Manual Gemma 4 E4B paths (advanced)'));
-  const body = element('div', null, 'gemma-manual-body');
-  const modelLabel = element('label', 'Gemma 4 E4B GGUF path');
-  const modelInput = element('input');
-  modelInput.id = 'gemma-model-path';
-  modelInput.type = 'text';
-  modelInput.value = accountDrafts.gemmaModel !== null
-    ? accountDrafts.gemmaModel
-    : (mc?.model_path || gemmaStatus.configured_model_path || '');
-  modelInput.placeholder = '/path/to/gemma-4-e4b.gguf';
-  modelLabel.append(modelInput);
-  const mmLabel = element('label', 'Matching mmproj audio path');
-  const mmInput = element('input');
-  mmInput.id = 'gemma-mmproj-path';
-  mmInput.type = 'text';
-  mmInput.value = accountDrafts.gemmaMmproj !== null
-    ? accountDrafts.gemmaMmproj
-    : (mc?.mmproj_path || gemmaStatus.configured_mmproj_path || '');
-  mmInput.placeholder = '/path/to/mmproj-gemma-4-e4b.gguf';
-  mmLabel.append(mmInput);
-  if (mc) {
-    const mcText = mc.verified
-      ? `Staged manual pair verified (${mc.model_label}). Click Use this pair to activate.`
-      : mc.verification_message || (mc.files_present ? 'Staged manual pair is untested. Run Test offline.' : `Missing: ${(mc.missing || []).join(', ')}`);
-    body.append(element('small', mcText, mc.verified ? 'exp-attr verbatim' : 'warn-text'));
-  }
-  const mActions = element('div', null, 'gemma-actions');
-  const saveBtn = element('button', 'Stage manual paths');
-  saveBtn.id = 'gemma-stage-manual-btn';
-  saveBtn.type = 'button';
-  saveBtn.onclick = () => {
-    accountDrafts.gemmaModel = null;
-    accountDrafts.gemmaMmproj = null;
-    send({ action: 'configure_gemma', model_path: modelInput.value, mmproj_path: mmInput.value });
-  };
-  mActions.append(saveBtn);
-  const testManualBtn = mc?.files_present
-    ? element('button', gemmaStatus.checking && gemmaStatus.checking_target === 'manual' ? 'Testing…' : 'Test offline')
-    : null;
-  const cpuManualBtn = mc?.files_present && mc.verification_state === 'failed'
-    ? element('button', 'Retry on CPU')
-    : null;
-  const useManualBtn = mc?.files_present ? element('button', 'Use this pair') : null;
-  const syncManualCandidateButtons = () => {
-    if (!mc?.files_present) return;
-    const matchesStaged = modelInput.value.trim() === mc.model_path && mmInput.value.trim() === mc.mmproj_path;
-    if (testManualBtn) testManualBtn.disabled = !matchesStaged || Boolean(gemmaStatus.checking);
-    if (cpuManualBtn) cpuManualBtn.disabled = !matchesStaged || Boolean(gemmaStatus.checking);
-    if (useManualBtn) useManualBtn.disabled = !matchesStaged || !mc.verified || Boolean(gemmaStatus.checking);
-  };
-  modelInput.oninput = () => {
-    accountDrafts.gemmaModel = modelInput.value;
-    syncManualCandidateButtons();
-  };
-  mmInput.oninput = () => {
-    accountDrafts.gemmaMmproj = mmInput.value;
-    syncManualCandidateButtons();
-  };
-  if (testManualBtn) {
-    testManualBtn.id = 'gemma-verify-manual-btn';
-    testManualBtn.type = 'button';
-    testManualBtn.onclick = () => send({
-      action: 'verify_gemma',
-      target: 'manual',
-      device_mode: 'auto',
-      expected_model_path: mc.model_path,
-      expected_mmproj_path: mc.mmproj_path,
-    });
-    mActions.append(testManualBtn);
-  }
-  if (cpuManualBtn) {
-    cpuManualBtn.type = 'button';
-    cpuManualBtn.onclick = () => send({
-      action: 'verify_gemma',
-      target: 'manual',
-      device_mode: 'cpu',
-      expected_model_path: mc.model_path,
-      expected_mmproj_path: mc.mmproj_path,
-    });
-    mActions.append(cpuManualBtn);
-  }
-  if (useManualBtn) {
-    useManualBtn.id = 'gemma-activate-manual-btn';
-    useManualBtn.type = 'button';
-    useManualBtn.onclick = () => send({
-      action: 'activate_gemma_pair',
-      target: 'manual',
-      expected_model_path: mc.model_path,
-      expected_mmproj_path: mc.mmproj_path,
-    });
-    mActions.append(useManualBtn);
-  }
-  syncManualCandidateButtons();
-  body.append(modelLabel, mmLabel, mActions);
-  manual.append(body);
-  card.append(manual);
 }
 
 function renderProviderGrid() {
   const grid = $('#provider-grid');
   const catalog = accountState.catalog || [];
+  renderGemmaCleanup();
   grid.replaceChildren(...catalog.map(entry => {
     const card = element('section', null, 'setup-card');
     card.append(element('h3', entry.name));
     card.append(element('p', `${entry.auth_kind} · ${entry.cost}`));
     card.append(element('p', entry.billing_note, 'muted-small'));
     card.append(element('p', entry.privacy_note, 'muted-small'));
-    if (entry.id === 'local_gemma') {
-      renderGemmaCard(card, entry);
-    } else if (entry.id === 'chatgpt_plan') {
+    if (entry.id === 'chatgpt_plan') {
       const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
       btn.type = 'button';
       btn.disabled = loginBusy;
@@ -502,40 +215,31 @@ function renderProviderGrid() {
         send({ action: 'connect_chatgpt' });
       };
       card.append(btn);
-    } else if (entry.id === 'local_model') {
-      const urlLabel = element('label', 'Loopback URL');
-      const urlInput = element('input');
-      urlInput.id = 'local-url';
-      urlInput.type = 'url';
-      urlInput.placeholder = 'http://127.0.0.1:11434/v1';
-      if (accountDrafts.localUrl !== null) urlInput.value = accountDrafts.localUrl;
-      urlInput.oninput = () => { accountDrafts.localUrl = urlInput.value; };
-      urlLabel.append(urlInput);
-      const modelLabel = element('label', 'Model name');
-      const modelInput = element('input');
-      modelInput.id = 'local-model';
-      modelInput.type = 'text';
-      modelInput.placeholder = 'llama3.2';
-      if (accountDrafts.localModel !== null) modelInput.value = accountDrafts.localModel;
-      modelInput.oninput = () => { accountDrafts.localModel = modelInput.value; };
-      modelLabel.append(modelInput);
-      const btn = element('button', 'Save local model');
+    } else if (entry.id === 'claude_api') {
+      const keyLabel = element('label', 'Anthropic API key');
+      const keyInput = element('input');
+      keyInput.id = 'claude-key';
+      keyInput.type = 'password';
+      keyInput.autocomplete = 'off';
+      keyInput.spellcheck = false;
+      keyInput.placeholder = 'sk-ant-…';
+      keyInput.value = claudeKeyDraft;
+      keyInput.oninput = () => { claudeKeyDraft = keyInput.value; };
+      keyLabel.append(keyInput);
+      const btn = element('button', 'Check and save key');
       btn.type = 'button';
       btn.onclick = () => {
-        accountDrafts.localUrl = null;
-        accountDrafts.localModel = null;
-        send({ action: 'connect_local', endpoint: urlInput.value, model: modelInput.value });
+        const key = claudeKeyDraft;
+        claudeKeyDraft = '';
+        keyInput.value = '';
+        dialogFeedback('#account-feedback', 'Checking the key with Anthropic. No lecture text is sent.', false);
+        send({ action: 'connect_claude', api_key: key, model: '' });
       };
-      card.append(urlLabel, modelLabel, btn);
+      card.append(keyLabel, btn);
     } else if (entry.id === 'prompt_pack') {
       const btn = element('button', 'Use manual Prompt Pack');
       btn.type = 'button';
       btn.onclick = () => send({ action: 'connect_prompt_pack' });
-      card.append(btn);
-    } else if (entry.id === 'offline') {
-      const btn = element('button', 'Use offline grouping');
-      btn.type = 'button';
-      btn.onclick = () => send({ action: 'select_account', id: 'offline' });
       card.append(btn);
     }
     return card;
@@ -550,7 +254,7 @@ function renderAccounts() {
 
   const list = $('#account-list');
   if (!accountState.accounts.length) {
-    list.replaceChildren(element('p', 'No account connected or selected. Pick an option below to configure mapping.', 'empty-note'));
+    list.replaceChildren(element('p', 'No account connected or selected. Pick ChatGPT plan or Claude below to write study notes.', 'empty-note'));
     return;
   }
   list.replaceChildren(...accountState.accounts.map(acct => {
@@ -572,6 +276,7 @@ function renderAccounts() {
       selWrap.append(sel);
       info.append(selWrap);
     }
+    if (acct.retired) info.append(element('small', 'Retired: this account type is no longer used. Choose ChatGPT plan or Claude.', 'warn-text'));
     if (acct.last_error) info.append(element('small', acct.last_error, 'warn-text'));
 
     const actions = element('div', null, 'account-actions');
@@ -587,12 +292,18 @@ function renderAccounts() {
       };
       const usageBtn = element('button', 'Usage');
       usageBtn.type = 'button';
-      usageBtn.onclick = () => send({ action: 'open_usage' });
+      usageBtn.onclick = () => send({ action: 'open_usage', provider: 'chatgpt_plan' });
       actions.append(reconBtn, usageBtn);
+    }
+    if (acct.provider === 'claude_api') {
+      const usageBtn = element('button', 'Usage');
+      usageBtn.type = 'button';
+      usageBtn.onclick = () => send({ action: 'open_usage', provider: 'claude_api' });
+      actions.append(usageBtn);
     }
     const useBtn = element('button', acct.id === accountState.selected_id ? 'Selected' : 'Use');
     useBtn.type = 'button';
-    useBtn.disabled = acct.id === accountState.selected_id;
+    useBtn.disabled = acct.retired || acct.id === accountState.selected_id;
     useBtn.onclick = () => send({ action: 'select_account', id: acct.id });
     const discBtn = element('button', 'Disconnect');
     discBtn.type = 'button';
@@ -772,7 +483,6 @@ function pickFallbackChapter(deleted, list) {
 }
 
 function detachPlayback() {
-  stopClipPreview();
   audio.pause();
   pendingSeek = null;
   audio.removeAttribute('src');
@@ -861,7 +571,6 @@ async function loadLibrary(selected, auto = false) {
   if (!chapters.length) {
     showEmptyLibrary(false);
     send({ action: 'accounts_state' });
-    send({ action: 'gemma_status' });
     return;
   }
   $('#empty-library').hidden = true;
@@ -873,7 +582,6 @@ async function loadLibrary(selected, auto = false) {
   $('#open-accounts').disabled = false;
   $('#open-mapper').disabled = false;
   send({ action: 'accounts_state' });
-  send({ action: 'gemma_status' });
 }
 
 function clearPackState() {
@@ -1063,7 +771,7 @@ const SAFE_MATH_OPS = new Set([
   '=', '≠', '≈', '≡', '<', '>', '≤', '≥', '+', '-', '−', '±', '∓',
   '×', '·', '÷', '/', '(', ')', '[', ']', '{', '}', ',', '.', ';', ':',
   '∫', '∑', '∏', '∞', '→', '⇒', '⇔', '∂', '∇', '√', '∈', '∉', '⊂', '⊆',
-  '|', '‖', '!', '′', "'"
+  '|', '‖', '!', '′', "'", '⋯', '…', '∼', '⟨', '⟩', '∠'
 ]);
 
 function mEl(tag, text) {
@@ -1116,21 +824,24 @@ function buildMathNode(ast, depth = 0) {
       row.append(open, buildMathNode(ast.inner, depth + 1), close);
       return row;
     }
-    case 'int': {
+    case 'int':
+    case 'sum':
+    case 'prod': {
       const row = mEl('mrow');
-      const op = mEl('mo', '∫');
+      const op = mEl('mo', { int: '∫', sum: '∑', prod: '∏' }[ast.type]);
       op.setAttribute('largeop', 'true');
       op.setAttribute('symmetric', 'true');
+      const tag = ast.type === 'int' ? { both: 'msubsup', lo: 'msub', hi: 'msup' } : { both: 'munderover', lo: 'munder', hi: 'mover' };
       if (ast.lower && ast.upper) {
-        const limits = mEl('msubsup');
+        const limits = mEl(tag.both);
         limits.append(op, buildMathNode(ast.lower, depth + 1), buildMathNode(ast.upper, depth + 1));
         row.append(limits);
       } else if (ast.lower) {
-        const sub = mEl('msub');
+        const sub = mEl(tag.lo);
         sub.append(op, buildMathNode(ast.lower, depth + 1));
         row.append(sub);
       } else if (ast.upper) {
-        const sup = mEl('msup');
+        const sup = mEl(tag.hi);
         sup.append(op, buildMathNode(ast.upper, depth + 1));
         row.append(sup);
       } else {
@@ -1214,6 +925,458 @@ function attrLabel(attr) {
   }[attr] || 'AI paraphrase of lecture';
 }
 
+function appendReconstructions(secEl, sec) {
+  const recs = Array.isArray(sec.reconstructions) ? sec.reconstructions : [];
+  recs.forEach(rec => {
+    if (!rec.allowed || !Array.isArray(rec.steps) || !rec.steps.length) {
+      const withheldBox = element('div', null, 'notes-rec-withheld');
+      withheldBox.append(element('span', 'Gap preserved · AI reconstruction withheld', 'notes-rec-scope'));
+      secEl.append(withheldBox);
+      return;
+    }
+    const key = `${chapter ? chapter.id : 0}:${rec.id}`;
+    const isHidden = hiddenReconstructions.has(key);
+    const card = element('aside', null, 'notes-reconstruction' + (isHidden ? ' collapsed' : ''));
+    card.setAttribute('aria-label', rec.label || 'AI reconstruction · not spoken');
+    card.dataset.recId = rec.id;
+
+    const rHead = element('div', null, 'notes-rec-head');
+    const badges = element('div', null, 'notes-rec-badges');
+    badges.append(element('span', rec.label || 'AI reconstruction · not spoken', 'notes-rec-badge'));
+    badges.append(element('span', 'Structural check only · math not verified', 'notes-rec-scope'));
+    const toggle = element('button', isHidden ? 'Show reconstruction' : 'Hide reconstruction', 'notes-rec-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!isHidden));
+    toggle.onclick = () => {
+      if (hiddenReconstructions.has(key)) hiddenReconstructions.delete(key);
+      else hiddenReconstructions.add(key);
+      renderStudyNotes();
+    };
+    rHead.append(badges, toggle);
+    card.append(rHead);
+
+    const ki = rec.known_inputs || {};
+    if (ki.start?.expression || ki.end?.expression) {
+      const inputsBox = element('div', null, 'notes-rec-inputs');
+      inputsBox.append(element('strong', 'Known source inputs'));
+      if (ki.start?.expression) {
+        inputsBox.append(element('div', `From: ${ki.start.expression}`, 'notes-rec-input-line'));
+      }
+      if (ki.end?.expression) {
+        inputsBox.append(element('div', `To: ${ki.end.expression}`, 'notes-rec-input-line'));
+      }
+      card.append(inputsBox);
+    }
+
+    if (!isHidden) {
+      const stepList = element('ol', null, 'notes-rec-steps');
+      rec.steps.forEach(st => {
+        const li = element('li', st.expression);
+        li.dataset.stepId = st.step_id || '';
+        stepList.append(li);
+      });
+      card.append(stepList);
+    }
+    secEl.append(card);
+  });
+}
+
+function buildRevisionCards(doc) {
+  const formulas = Array.isArray(doc.formula_sheet) ? doc.formula_sheet : [];
+  const checklist = Array.isArray(doc.learning_checklist) ? doc.learning_checklist : [];
+  if (formulas.length || checklist.length) {
+    const revGrid = element('div', null, 'notes-revision');
+    if (formulas.length) {
+      const fCard = element('section', null, 'notes-rev-card');
+      fCard.id = 'notes-formula-sheet';
+      fCard.append(element('h3', 'Formula sheet'));
+      formulas.forEach(f => {
+        const row = element('div', null, 'notes-formula-item');
+        row.append(element('strong', f.label));
+        if (f.math && f.math.expr) row.append(renderMathBlock(f.math));
+        if (f.conditions) row.append(element('small', `Conditions: ${f.conditions}`));
+        const linkRow = element('div', null, 'exp-sources');
+        if (f.section_id) {
+          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
+          jumpSec.type = 'button';
+          jumpSec.onclick = () => openNotesSection(f.section_id);
+          linkRow.append(jumpSec);
+        }
+        (f.sources || []).slice(0, 1).forEach(src => {
+          const btnId = `notes-fsrc-${f.id}`;
+          linkRow.append(makeSourceButton(src, {
+            id: btnId,
+            labelPrefix: 'Source',
+            origin: { fromMode: 'notes', sectionId: f.section_id, focusId: btnId, title: f.label },
+          }));
+        });
+        row.append(linkRow);
+        fCard.append(row);
+      });
+      revGrid.append(fCard);
+    }
+    if (checklist.length) {
+      const cCard = element('section', null, 'notes-rev-card');
+      cCard.id = 'notes-checklist';
+      cCard.append(element('h3', 'Learning checklist'));
+      const tickState = currentNotes.checklist_state || {};
+      checklist.forEach(ch => {
+        const row = element('label', null, 'notes-check-item');
+        const box = element('input');
+        box.type = 'checkbox';
+        box.checked = Boolean(tickState[ch.id]);
+        box.onchange = () => send({ action: 'toggle_checklist', lecture: chapter.id, item_id: ch.id, checked: box.checked });
+        const body = element('div', null, 'notes-check-body');
+        body.append(element('span', ch.text));
+        const linkRow = element('div', null, 'exp-sources');
+        if (ch.section_id) {
+          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
+          jumpSec.type = 'button';
+          jumpSec.onclick = e => {
+            e.preventDefault();
+            openNotesSection(ch.section_id);
+          };
+          linkRow.append(jumpSec);
+        }
+        (ch.sources || []).slice(0, 1).forEach(src => {
+          const btnId = `notes-csrc-${ch.id}`;
+          linkRow.append(makeSourceButton(src, {
+            id: btnId,
+            labelPrefix: 'Source',
+            origin: { fromMode: 'notes', sectionId: ch.section_id, focusId: btnId, title: 'Learning checklist' },
+          }));
+        });
+        body.append(linkRow);
+        row.append(box, body);
+        cCard.append(row);
+      });
+      revGrid.append(cCard);
+    }
+    return revGrid;
+  }
+  return null;
+}
+
+function inlineMath(mathObj) {
+  const math = mEl('math');
+  math.setAttribute('display', 'inline');
+  math.setAttribute('aria-label', mathObj.spoken || mathObj.text || 'Equation');
+  math.append(buildMathNode(mathObj.expr, 0));
+  return math;
+}
+
+function appendRuns(parent, runs) {
+  (Array.isArray(runs) ? runs : [runs]).forEach(part => {
+    if (typeof part === 'string') parent.append(document.createTextNode(part));
+    else if (part && part.math && part.math.expr) parent.append(inlineMath(part.math));
+  });
+  return parent;
+}
+
+function runsWithBoldLabel(parent, runs) {
+  const list = Array.isArray(runs) ? runs.slice() : [runs];
+  const first = list[0];
+  const match = typeof first === 'string' ? first.match(/^([^:]{1,40}):\s+([\s\S]*)$/) : null;
+  if (match) {
+    parent.append(element('strong', `${match[1]}: `));
+    list[0] = match[2];
+  }
+  return appendRuns(parent, list);
+}
+
+function rangeLabel(range) {
+  if (!range || range.start == null) return 'Untimed';
+  const from = time(range.start);
+  return range.end != null && range.end > range.start ? `${from}–${time(range.end)}` : from;
+}
+
+function renderFormulaBlock(block) {
+  const wrap = element('div', null, 'nv2-formula' + (block.boxed ? ' boxed' : '') + ((block.lines || []).length > 1 ? ' multiline' : ''));
+  (block.lines || []).forEach(line => {
+    const math = mEl('math');
+    math.setAttribute('display', 'block');
+    math.setAttribute('aria-label', line.spoken || line.text || 'Equation');
+    math.append(buildMathNode(line.expr, 0));
+    wrap.append(math);
+  });
+  const plain = (block.lines || []).map(l => l.text).filter(Boolean);
+  if (plain.length) {
+    const details = element('details', null, 'exp-math-fallback');
+    details.append(element('summary', 'Plain text'), element('code', plain.join('\n')));
+    wrap.append(details);
+  }
+  if (Array.isArray(block.caption) && block.caption.length) {
+    wrap.append(appendRuns(element('p', null, 'nv2-caption'), block.caption));
+  }
+  return wrap;
+}
+
+const NOTE_LABELS = { caveat: 'Note', gap: 'Gap in the lecture', unclear: 'Unclear wording' };
+
+function renderBlockV2(block, sec, index) {
+  let node;
+  switch (block.type) {
+    case 'paragraph':
+      node = appendRuns(element('p', null, 'nv2-p'), block.text);
+      break;
+    case 'main_idea':
+      node = element('div', null, 'nv2-main-idea');
+      node.append(element('strong', 'Main idea'), appendRuns(element('p'), block.text));
+      break;
+    case 'note':
+      node = element('div', null, 'nv2-note ' + (block.kind || 'caveat'));
+      node.append(element('span', NOTE_LABELS[block.kind] || 'Note', 'nv2-note-label'), appendRuns(element('span'), block.text));
+      break;
+    case 'formula':
+      node = renderFormulaBlock(block);
+      break;
+    case 'bullets':
+    case 'numbered': {
+      node = element('div', null, 'nv2-list-block');
+      if (Array.isArray(block.title) && block.title.length) node.append(appendRuns(element('p', null, 'nv2-list-title'), block.title));
+      const list = element(block.type === 'bullets' ? 'ul' : 'ol', null, block.style === 'letters' ? 'letters' : '');
+      (block.items || []).forEach(item => list.append(runsWithBoldLabel(element('li'), item)));
+      node.append(list);
+      break;
+    }
+    case 'subheading': {
+      node = element('h4', null, 'nv2-subheading');
+      if (block.label) node.append(element('span', block.label, 'nv2-sub-label'));
+      appendRuns(node, block.text);
+      break;
+    }
+    case 'table': {
+      const table = element('table', null, 'nv2-table');
+      const head = element('tr');
+      (block.headers || []).forEach(h => head.append(appendRuns(element('th'), h)));
+      const thead = element('thead');
+      thead.append(head);
+      const tbody = element('tbody');
+      (block.rows || []).forEach(row => {
+        const tr = element('tr');
+        row.forEach(cell => tr.append(appendRuns(element('td'), cell)));
+        tbody.append(tr);
+      });
+      table.append(thead, tbody);
+      node = element('div', null, 'nv2-table-wrap');
+      node.append(table);
+      break;
+    }
+    case 'cards': {
+      node = element('div', null, 'nv2-cards');
+      (block.cards || []).forEach(card => {
+        const box = element('div', null, 'nv2-coef');
+        box.append(element('h5', card.title));
+        if (card.math && card.math.expr) {
+          const holder = element('div', null, 'nv2-formula boxed');
+          const math = mEl('math');
+          math.setAttribute('display', 'block');
+          math.setAttribute('aria-label', card.math.spoken || card.math.text || 'Equation');
+          math.append(buildMathNode(card.math.expr, 0));
+          holder.append(math);
+          box.append(holder);
+        }
+        if (Array.isArray(card.text) && card.text.length) box.append(appendRuns(element('p'), card.text));
+        node.append(box);
+      });
+      break;
+    }
+    default:
+      return null;
+  }
+  const wrap = element('div', null, 'nv2-block' + (block.verified === false && block.type !== 'note' ? ' unverified' : ''));
+  wrap.append(node);
+  const verified = (block.sources || []).filter(s => s.verified);
+  if (verified.length) {
+    const row = element('div', null, 'exp-sources');
+    verified.slice(0, 2).forEach((src, sIdx) => {
+      const btnId = `notes-src-${sec.id}-${index}-${sIdx}`;
+      row.append(makeSourceButton(src, {
+        id: btnId,
+        labelPrefix: 'Source',
+        origin: { fromMode: 'notes', sectionId: sec.id, focusId: btnId, title: sec.title },
+      }));
+    });
+    wrap.append(row);
+  } else if (block.verified === false && block.type !== 'note' && block.type !== 'subheading') {
+    wrap.append(element('small', 'Unverified: no exact lecture quote backs this block.', 'warn-text'));
+  }
+  (block.issues || []).forEach(issue => wrap.append(element('small', issue, 'warn-text')));
+  return wrap;
+}
+
+function sectionHeading(number, title, range, timeNote) {
+  const head = element('div', null, 'nv2-section-head');
+  const h = element('h2');
+  h.tabIndex = -1;
+  h.append(element('span', `${number}.`, 'nv2-num'), document.createTextNode(` ${title}`));
+  head.append(h);
+  const when = [range && range.start != null ? rangeLabel(range) : '', timeNote || ''].filter(Boolean).join(' · ');
+  if (when) head.append(element('span', when, 'nv2-when'));
+  return head;
+}
+
+function renderMapV2(doc) {
+  const map = doc.map || {};
+  const levels = Array.isArray(map.levels) ? map.levels : [];
+  const wrap = element('div', null, 'nv2-map');
+  if (map.intro) wrap.append(element('p', map.intro, 'muted-small'));
+  levels.forEach((level, lIdx) => {
+    const row = element('div', null, 'nv2-level' + (level.cards.length > 1 ? ' branch' : ''));
+    level.cards.forEach(card => {
+      const box = element(card.topic_id ? 'button' : 'div', null, `nv2-card tone-${card.tone || 'plain'} size-${card.size || 'wide'}`);
+      if (card.topic_id) {
+        box.type = 'button';
+        box.onclick = () => openNotesSection(card.topic_id);
+        box.setAttribute('aria-label', `${card.title}: go to its topic`);
+      }
+      box.append(element('strong', card.title));
+      if (card.subtitle) box.append(element('span', card.subtitle, 'nv2-card-sub'));
+      if (card.math && card.math.expr) {
+        const math = mEl('math');
+        math.setAttribute('display', 'block');
+        math.setAttribute('aria-label', card.math.spoken || card.math.text || 'Equation');
+        math.append(buildMathNode(card.math.expr, 0));
+        box.append(math);
+      }
+      row.append(box);
+    });
+    wrap.append(row);
+    if (lIdx < levels.length - 1) wrap.append(element('div', '↓', 'nv2-arrow'));
+  });
+  const connections = Array.isArray(doc.connections) ? doc.connections : [];
+  if (connections.length) {
+    wrap.append(element('h3', 'How the concepts connect', 'nv2-subtitle'));
+    const ol = element('ol', null, 'nv2-connect');
+    connections.forEach(text => ol.append(element('li', text)));
+    wrap.append(ol);
+  }
+  return wrap;
+}
+
+function renderTimelineV2(doc) {
+  const wrap = element('div');
+  const list = element('ol', null, 'nv2-timeline');
+  (doc.timeline || []).forEach(row => {
+    const li = element('li');
+    li.append(element('span', rangeLabel(row.range), 'nv2-time'), element('strong', row.title));
+    if ((row.points || []).length) {
+      const ul = element('ul');
+      row.points.forEach(p => ul.append(appendRuns(element('li'), p)));
+      li.append(ul);
+    }
+    list.append(li);
+  });
+  wrap.append(list);
+  const gaps = Array.isArray(doc.timeline_gaps) ? doc.timeline_gaps : [];
+  if (gaps.length) {
+    wrap.append(element('p', `Not covered by the timeline: ${gaps.map(g => rangeLabel(g)).join(', ')}`, 'muted-small'));
+  }
+  return wrap;
+}
+
+function renderTopicV2(sec, number) {
+  const el = element('section', null, 'nv2-topic' + (activeSectionId === sec.id ? ' active' : ''));
+  el.id = `notes-sec-${sec.id}`;
+  el.dataset.sectionId = sec.id;
+  const head = element('div', null, 'nv2-topic-head');
+  const h = element('h3');
+  h.tabIndex = -1;
+  h.append(element('span', `Topic ${number}`, 'nv2-topic-num'), document.createTextNode(` — ${sec.title}`));
+  head.append(h);
+  const when = [rangeLabel(sec.range), sec.time_note || ''].filter(Boolean).join(' · ');
+  if (sec.range || sec.time_note) head.append(element('span', when, 'nv2-when'));
+  el.append(head);
+  if (sec.emphasis) el.append(element('p', sec.emphasis, 'nv2-emphasis'));
+  (sec.issues || []).forEach(issue => el.append(element('small', issue, 'warn-text')));
+  (sec.blocks || []).forEach((block, idx) => {
+    const node = renderBlockV2(block, sec, idx);
+    if (node) el.append(node);
+  });
+  if ((sec.revise || []).length) {
+    const box = element('div', null, 'nv2-revise');
+    box.append(element('h4', 'Concepts to revise'));
+    const ul = element('ul');
+    sec.revise.forEach(item => ul.append(appendRuns(element('li'), item)));
+    box.append(ul);
+    el.append(box);
+  }
+  appendReconstructions(el, sec);
+  return el;
+}
+
+function renderHighlightV2(sec, number) {
+  const el = element('section', null, 'nv2-highlight' + (activeSectionId === sec.id ? ' active' : ''));
+  el.id = `notes-sec-${sec.id}`;
+  el.dataset.sectionId = sec.id;
+  el.append(sectionHeading(number, sec.title, sec.range, sec.time_note));
+  (sec.issues || []).forEach(issue => el.append(element('small', issue, 'warn-text')));
+  (sec.blocks || []).forEach((block, idx) => {
+    const node = renderBlockV2(block, sec, idx);
+    if (node) el.append(node);
+  });
+  appendReconstructions(el, sec);
+  return el;
+}
+
+function renderDocumentV2(doc) {
+  const out = [];
+  const head = element('header', null, 'nv2-head');
+  head.append(element('h1', doc.title));
+  const chips = element('div', null, 'nv2-chips');
+  chips.append(element('span', 'Lecture mapped', 'nv2-chip ok'));
+  if (doc.day) chips.append(element('span', day(doc.day), 'nv2-chip'));
+  if (doc.course) chips.append(element('span', doc.course, 'nv2-chip'));
+  head.append(chips);
+  if (doc.main_topic) {
+    const main = element('p', null, 'nv2-main-topic');
+    main.append(element('strong', 'Main topic: '), document.createTextNode(doc.main_topic));
+    head.append(main);
+  }
+  if ((doc.progression || []).length) {
+    const ol = element('ol', null, 'nv2-progression');
+    doc.progression.forEach(step => ol.append(appendRuns(element('li'), step)));
+    head.append(ol);
+  }
+  if (doc.closing_note) head.append(element('p', doc.closing_note, 'nv2-closing'));
+  if (doc.overview) head.append(element('p', doc.overview, 'nv2-overview'));
+  head.append(element('p', doc.source_note, 'nv2-source-note'));
+  out.push(head);
+
+  let number = 0;
+  if ((doc.timeline || []).length) {
+    const sec = element('section', null, 'nv2-section');
+    sec.id = 'notes-timeline';
+    sec.append(sectionHeading(++number, 'Timeline of the lecture'), renderTimelineV2(doc));
+    out.push(sec);
+  }
+  if (((doc.map || {}).levels || []).length) {
+    const sec = element('section', null, 'nv2-section');
+    sec.id = 'notes-map';
+    sec.append(sectionHeading(++number, 'Concept map'), renderMapV2(doc));
+    out.push(sec);
+  }
+  if ((doc.topics || []).length) {
+    const sec = element('section', null, 'nv2-section');
+    sec.append(sectionHeading(++number, 'Topics in detail'));
+    doc.topics.forEach((topic, idx) => sec.append(renderTopicV2(topic, idx + 1)));
+    out.push(sec);
+  }
+  (doc.highlights || []).forEach(h => out.push(renderHighlightV2(h, ++number)));
+  const rev = buildRevisionCards(doc);
+  if (rev) out.push(rev);
+  const withheld = Array.isArray(doc.withheld) ? doc.withheld : [];
+  if (withheld.length) {
+    const details = element('details', null, 'nv2-withheld');
+    details.append(element('summary', `${withheld.length} item${withheld.length === 1 ? '' : 's'} withheld by the checks`));
+    const ul = element('ul');
+    withheld.forEach(w => ul.append(element('li', `${w.what}: ${w.reason}${w.text ? ` (${w.text})` : ''}`)));
+    details.append(ul);
+    out.push(details);
+  }
+  return out;
+}
+
 function renderStudyNotes() {
   const container = $('#study-notes');
   if (!currentNotes || !currentNotes.document) {
@@ -1260,6 +1423,11 @@ function renderStudyNotes() {
   banner.append(left, right);
 
   const items = [banner];
+  if (doc.version === 2) {
+    items.push(...renderDocumentV2(doc));
+    container.replaceChildren(...items);
+    return;
+  }
 
   const relations = Array.isArray(doc.concept_relations) ? doc.concept_relations : [];
   if (relations.length) {
@@ -1333,144 +1501,31 @@ function renderStudyNotes() {
       secEl.append(box);
     });
 
-    const recs = Array.isArray(sec.reconstructions) ? sec.reconstructions : [];
-    recs.forEach(rec => {
-      if (!rec.allowed || !Array.isArray(rec.steps) || !rec.steps.length) {
-        const withheldBox = element('div', null, 'notes-rec-withheld');
-        withheldBox.append(element('span', 'Gap preserved · AI reconstruction withheld', 'notes-rec-scope'));
-        secEl.append(withheldBox);
-        return;
-      }
-      const key = `${chapter ? chapter.id : 0}:${rec.id}`;
-      const isHidden = hiddenReconstructions.has(key);
-      const card = element('aside', null, 'notes-reconstruction' + (isHidden ? ' collapsed' : ''));
-      card.setAttribute('aria-label', rec.label || 'AI reconstruction · not spoken');
-      card.dataset.recId = rec.id;
-
-      const rHead = element('div', null, 'notes-rec-head');
-      const badges = element('div', null, 'notes-rec-badges');
-      badges.append(element('span', rec.label || 'AI reconstruction · not spoken', 'notes-rec-badge'));
-      badges.append(element('span', 'Structural check only · math not verified', 'notes-rec-scope'));
-      const toggle = element('button', isHidden ? 'Show reconstruction' : 'Hide reconstruction', 'notes-rec-toggle');
-      toggle.type = 'button';
-      toggle.setAttribute('aria-expanded', String(!isHidden));
-      toggle.onclick = () => {
-        if (hiddenReconstructions.has(key)) hiddenReconstructions.delete(key);
-        else hiddenReconstructions.add(key);
-        renderStudyNotes();
-      };
-      rHead.append(badges, toggle);
-      card.append(rHead);
-
-      const ki = rec.known_inputs || {};
-      if (ki.start?.expression || ki.end?.expression) {
-        const inputsBox = element('div', null, 'notes-rec-inputs');
-        inputsBox.append(element('strong', 'Known source inputs'));
-        if (ki.start?.expression) {
-          inputsBox.append(element('div', `From: ${ki.start.expression}`, 'notes-rec-input-line'));
-        }
-        if (ki.end?.expression) {
-          inputsBox.append(element('div', `To: ${ki.end.expression}`, 'notes-rec-input-line'));
-        }
-        card.append(inputsBox);
-      }
-
-      if (!isHidden) {
-        const stepList = element('ol', null, 'notes-rec-steps');
-        rec.steps.forEach(st => {
-          const li = element('li', st.expression);
-          li.dataset.stepId = st.step_id || '';
-          stepList.append(li);
-        });
-        card.append(stepList);
-      }
-      secEl.append(card);
-    });
+    appendReconstructions(secEl, sec);
 
     items.push(secEl);
   });
 
-  const formulas = Array.isArray(doc.formula_sheet) ? doc.formula_sheet : [];
-  const checklist = Array.isArray(doc.learning_checklist) ? doc.learning_checklist : [];
-  if (formulas.length || checklist.length) {
-    const revGrid = element('div', null, 'notes-revision');
-    if (formulas.length) {
-      const fCard = element('section', null, 'notes-rev-card');
-      fCard.id = 'notes-formula-sheet';
-      fCard.append(element('h3', 'Formula sheet'));
-      formulas.forEach(f => {
-        const row = element('div', null, 'notes-formula-item');
-        row.append(element('strong', f.label));
-        if (f.math && f.math.expr) row.append(renderMathBlock(f.math));
-        if (f.conditions) row.append(element('small', `Conditions: ${f.conditions}`));
-        const linkRow = element('div', null, 'exp-sources');
-        if (f.section_id) {
-          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
-          jumpSec.type = 'button';
-          jumpSec.onclick = () => openNotesSection(f.section_id);
-          linkRow.append(jumpSec);
-        }
-        (f.sources || []).slice(0, 1).forEach(src => {
-          const btnId = `notes-fsrc-${f.id}`;
-          linkRow.append(makeSourceButton(src, {
-            id: btnId,
-            labelPrefix: 'Source',
-            origin: { fromMode: 'notes', sectionId: f.section_id, focusId: btnId, title: f.label },
-          }));
-        });
-        row.append(linkRow);
-        fCard.append(row);
-      });
-      revGrid.append(fCard);
-    }
-    if (checklist.length) {
-      const cCard = element('section', null, 'notes-rev-card');
-      cCard.id = 'notes-checklist';
-      cCard.append(element('h3', 'Learning checklist'));
-      const tickState = currentNotes.checklist_state || {};
-      checklist.forEach(ch => {
-        const row = element('label', null, 'notes-check-item');
-        const box = element('input');
-        box.type = 'checkbox';
-        box.checked = Boolean(tickState[ch.id]);
-        box.onchange = () => send({ action: 'toggle_checklist', lecture: chapter.id, item_id: ch.id, checked: box.checked });
-        const body = element('div', null, 'notes-check-body');
-        body.append(element('span', ch.text));
-        const linkRow = element('div', null, 'exp-sources');
-        if (ch.section_id) {
-          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
-          jumpSec.type = 'button';
-          jumpSec.onclick = e => {
-            e.preventDefault();
-            openNotesSection(ch.section_id);
-          };
-          linkRow.append(jumpSec);
-        }
-        (ch.sources || []).slice(0, 1).forEach(src => {
-          const btnId = `notes-csrc-${ch.id}`;
-          linkRow.append(makeSourceButton(src, {
-            id: btnId,
-            labelPrefix: 'Source',
-            origin: { fromMode: 'notes', sectionId: ch.section_id, focusId: btnId, title: 'Learning checklist' },
-          }));
-        });
-        body.append(linkRow);
-        row.append(box, body);
-        cCard.append(row);
-      });
-      revGrid.append(cCard);
-    }
-    items.push(revGrid);
-  }
+  const revGrid = buildRevisionCards(doc);
+  if (revGrid) items.push(revGrid);
 
   container.replaceChildren(...items);
+}
+
+function legacyMapButton() {
+  const btn = element('button', 'Plain map or Prompt Pack…');
+  btn.type = 'button';
+  btn.id = 'open-legacy-map';
+  btn.onclick = openLegacyMapDialog;
+  return btn;
 }
 
 function renderExplanation() {
   const container = $('#explanation');
   if (!currentMap || !currentMap.nodes?.length) {
     container.replaceChildren(
-      element('p', 'No explanation saved for this lecture yet. Use Map and check Include explanations to generate lecture-only steps from the reviewed text.', 'empty-note')
+      element('p', 'No explanation saved for this lecture yet. The Map button writes the full study document; for a plain map with lecture-only steps use the button below.', 'empty-note'),
+      legacyMapButton()
     );
     return;
   }
@@ -1478,8 +1533,8 @@ function renderExplanation() {
   const isOffline = currentMap.provider === 'offline';
   const summaryText = hasSteps
     ? `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged · Lecture-only steps (jumps flagged)`
-    : `${currentMap.provider} · ${currentMap.model} · Older map without worked steps. Re-run Map with Include explanations enabled to add lecture-only steps.`;
-  const items = [element('div', summaryText, 'exp-summary')];
+    : `${currentMap.provider} · ${currentMap.model} · Older map without worked steps. Re-run the plain map below to add lecture-only steps.`;
+  const items = [element('div', summaryText, 'exp-summary'), legacyMapButton()];
 
   currentMap.nodes.forEach((node, cIdx) => {
     const sec = element('section', null, 'exp-section' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : '') + (activeConceptIndex === cIdx ? ' active' : ''));
@@ -1809,27 +1864,7 @@ $('#view-transcript').onclick = () => {
 };
 $('#back-to-notes').onclick = returnToSourceOrigin;
 
-function parseManualAudioExclusions(raw) {
-  const text = (raw || '').trim();
-  if (!text) return [];
-  const out = [];
-  for (const part of text.split(/[,;\n]/)) {
-    const token = part.trim();
-    if (!token) continue;
-    const match = token.match(/^(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)$/);
-    if (match) {
-      out.push({ start: Number(match[1]), end: Number(match[2]), reason: `Manual exclusion (${token}s)` });
-    } else {
-      out.push({ start: null, end: null, reason: `Malformed manual exclusion: ${token}` });
-    }
-  }
-  return out;
-}
-
-function selectedNotesMode() {
-  const picked = document.querySelector('input[name="notes-mode"]:checked');
-  return picked ? picked.value : 'notes';
-}
+const NOTES_PROVIDERS = ['chatgpt_plan', 'claude_api'];
 
 function notesRedactionOptions() {
   return {
@@ -1842,99 +1877,48 @@ function notesRedactionOptions() {
   };
 }
 
-function stopClipPreview() {
-  if (clipStopTimer) {
-    clearTimeout(clipStopTimer);
-    clipStopTimer = null;
-  }
-}
-
-function playClipPreview(start, end) {
-  stopClipPreview();
-  if (!chapter?.seconds) return;
-  audio.currentTime = start;
-  meter(start);
-  audio.play().catch(() => {});
-  const ms = Math.max(200, Math.round((end - start) * 1000));
-  clipStopTimer = setTimeout(() => {
-    audio.pause();
-    clipStopTimer = null;
-  }, ms);
+function notesCapValue() {
+  const raw = $('#notes-cap').value.trim();
+  return raw === '' ? '3' : raw;
 }
 
 function updateNotesApproveButton() {
-  const mode = selectedNotesMode();
   const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && activeNotesRequest == null);
-  const ambigBlocked = mode === 'notes' && notesPreview && (notesPreview.ambiguous_cuts || []).length > 0;
-  const gemmaClipsBlocked = mode === 'notes' && notesPreview && notesPreview.audio_clips && notesPreview.audio_clips.length === 0;
-  const gemmaNotReady = mode === 'notes' && (!gemmaStatus.ready || Boolean(gemmaStatus.checking));
-  const voiceOk = mode !== 'notes' || $('#confirm-voice').checked;
-  const shareNeeded = mode === 'notes_text_only' && needsSharingConfirm(notesBinding?.acct);
-  const shareOk = !shareNeeded || $('#confirm-notes-sharing').checked;
-  $('#approve-notes').disabled = !ready || !voiceOk || !shareOk || Boolean(ambigBlocked) || Boolean(gemmaClipsBlocked) || gemmaNotReady;
+  $('#approve-notes').disabled = !ready || !$('#confirm-notes-sharing').checked;
 }
 
 function requestNotesPreview() {
   if (!chapter) return;
-  const mode = selectedNotesMode();
   const acct = selectedAccount();
+  const usable = Boolean(acct && NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && acct.status !== 'disconnected');
   notesPreview = null;
-  $('#confirm-voice').checked = false;
   $('#confirm-notes-sharing').checked = false;
   $('#notes-preview-stats').textContent = '';
   $('#notes-preview-digest').textContent = '';
-  $('#notes-consent-preview').textContent = 'Loading preview…';
-  $('#notes-audio-review').hidden = mode !== 'notes';
-  $('#voice-permission-gate').hidden = mode !== 'notes';
-  const showShare = mode === 'notes_text_only' && needsSharingConfirm(acct);
-  $('#notes-sharing-gate').hidden = !showShare;
-  const allowRecUi = mode !== 'notes_offline';
-  $('#reconstruction-gate').hidden = !allowRecUi;
-  if (!allowRecUi) $('#include-reconstruction').checked = false;
-  const includeReconstruction = allowRecUi && $('#include-reconstruction').checked;
-
-  let provider = acct?.provider || '';
-  let accountId = acct?.id || '';
-  let model = acct?.model || '';
-  let endpoint = acct?.endpoint || '';
-  if (mode === 'notes_offline') {
-    provider = 'offline';
-    accountId = 'offline';
-    model = 'deterministic-rules';
-    endpoint = '';
-  } else if (mode === 'notes') {
-    provider = 'local_gemma';
-    accountId = 'local_gemma';
-    model = gemmaStatus.model_label || 'Gemma 4 E4B (local offline)';
-    endpoint = '';
+  $('#notes-cost-retention').textContent = '';
+  $('#notes-open-accounts').hidden = usable;
+  $('#notes-cap-row').hidden = !(usable && acct.provider === 'claude_api');
+  $('#reconstruction-gate').hidden = !usable;
+  dialogFeedback('#notes-feedback', '');
+  if (!usable) {
+    notesBinding = null;
+    $('#notes-dest').textContent = 'Choose ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
+    $('#notes-consent-preview').textContent = 'No provider selected yet.';
+    updateNotesApproveButton();
+    return;
   }
-
+  $('#notes-consent-preview').textContent = 'Loading preview…';
+  const includeReconstruction = $('#include-reconstruction').checked;
   const reqId = ++notesPreviewRequest;
   notesBinding = {
     lecture: chapter.id,
-    mode,
-    account_id: accountId,
-    provider,
-    endpoint,
-    model,
+    account_id: acct.id,
+    provider: acct.provider,
+    model: acct.model || '',
     acct,
     include_reconstruction: includeReconstruction,
   };
-  const activeGemmaLabel = gemmaStatus.model_label || 'Gemma 4 E4B (local offline)';
-  const voiceGate = $('#voice-permission-gate');
-  if (voiceGate) {
-    const voiceCheck = $('#confirm-voice');
-    voiceGate.replaceChildren(
-      voiceCheck,
-      ` I allow ${activeGemmaLabel} to process these audio clips and their matching transcript on this device.`
-    );
-  }
-  $('#notes-dest').textContent = mode === 'notes'
-    ? `Destination: ${activeGemmaLabel} (llama-server bound to 127.0.0.1, --offline, --log-disable)`
-    : mode === 'notes_offline'
-      ? 'Destination: Built-in offline grouping (source excerpts only, not AI study notes)'
-      : `Destination: ${acct ? `${acct.label} · Transcript only` : 'No account selected for Transcript only'}`;
-
+  $('#notes-dest').textContent = `Destination: ${acct.label}${acct.model ? ` · ${acct.model}` : ''} · transcript text only, no audio. Nothing is sent until you approve.`;
   const replaceWarn = $('#notes-replace-warning');
   if (currentNotes) {
     replaceWarn.textContent = 'This lecture already has saved study notes. Replacement happens only after validation succeeds; previous notes are kept on failure or cancel.';
@@ -1942,26 +1926,22 @@ function requestNotesPreview() {
   } else {
     replaceWarn.hidden = true;
   }
-  dialogFeedback('#notes-feedback', '');
   updateNotesApproveButton();
   send({
     action: 'preview_notes_consent',
     lecture: chapter.id,
-    mode,
     options: notesRedactionOptions(),
-    manual_exclusions: parseManualAudioExclusions($('#nred-manual-audio').value),
     request_id: reqId,
-    account_id: accountId,
-    provider,
-    endpoint,
-    model,
+    account_id: acct.id,
+    provider: acct.provider,
+    model: acct.model || '',
     include_reconstruction: includeReconstruction,
+    max_cost_usd: notesCapValue(),
   });
 }
 
 function openNotesConsentDialog() {
   if (!chapter || isClassChangeBusy()) return;
-  $('#confirm-voice').checked = false;
   $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
   $('#notes-progress-bar').hidden = true;
@@ -1973,12 +1953,19 @@ for (const sel of ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#n
   $(sel).onchange = requestNotesPreview;
 }
 $('#nred-custom').oninput = requestNotesPreview;
-$('#nred-manual-audio').oninput = requestNotesPreview;
-document.querySelectorAll('input[name="notes-mode"]').forEach(r => { r.onchange = requestNotesPreview; });
-$('#confirm-voice').onchange = updateNotesApproveButton;
+$('#notes-cap').oninput = requestNotesPreview;
 $('#confirm-notes-sharing').onchange = updateNotesApproveButton;
+$('#notes-open-accounts').onclick = () => {
+  notesPreviewRequest++;
+  notesPreview = null;
+  notesBinding = null;
+  notesConsentDialog.close();
+  dialogFeedback('#account-feedback', '');
+  clearPendingSigninDom();
+  accountsDialog.showModal();
+  send({ action: 'accounts_state' });
+};
 $('#cancel-notes-consent').onclick = () => {
-  stopClipPreview();
   notesPreviewRequest++;
   notesPreview = null;
   notesBinding = null;
@@ -1991,24 +1978,20 @@ $('#approve-notes').onclick = () => {
   activeNotesRequest = { id: reqId, lecture: notesBinding.lecture, nav: navEpoch };
   const bound = notesBinding;
   const preview = notesPreview;
-  stopClipPreview();
   $('#notes-progress-bar').hidden = false;
   $('#notes-progress-text').textContent = 'Starting study notes generation…';
   updateNotesApproveButton();
   send({
     action: 'run_study_notes',
     lecture: bound.lecture,
-    mode: bound.mode,
     account_id: bound.account_id,
     expected_provider: bound.provider,
-    expected_endpoint: bound.endpoint,
     expected_model: bound.model,
     options: notesRedactionOptions(),
-    manual_exclusions: parseManualAudioExclusions($('#nred-manual-audio').value),
     approved_sha256: preview.sha256,
-    voice_permission_confirmed: $('#confirm-voice').checked,
     sharing_confirmed: $('#confirm-notes-sharing').checked,
     include_reconstruction: Boolean(bound.include_reconstruction),
+    max_cost_usd: notesCapValue(),
     request_id: reqId,
   });
 };
@@ -2025,7 +2008,7 @@ function redactionOptions() {
 }
 
 function needsSharingConfirm(acct) {
-  return acct && (acct.provider === 'chatgpt_plan' || acct.provider === 'prompt_pack');
+  return acct && (acct.provider === 'chatgpt_plan' || acct.provider === 'claude_api' || acct.provider === 'prompt_pack');
 }
 
 function updateApproveButton() {
@@ -2483,7 +2466,6 @@ $('#open-accounts').onclick = () => {
   clearPendingSigninDom();
   accountsDialog.showModal();
   send({ action: 'accounts_state' });
-  send({ action: 'gemma_status' });
 };
 $('#close-accounts').onclick = () => {
   clearPendingSigninDom();
@@ -2500,12 +2482,14 @@ $('#pending-signin-copy').onclick = () => {
   send({ action: 'copy_chatgpt_signin', attempt_id: pendingSigninAttemptId });
 };
 
-$('#open-mapper').onclick = () => {
+$('#open-mapper').onclick = openNotesConsentDialog;
+function openLegacyMapDialog() {
   if (!chapter || isClassChangeBusy()) return;
   $('#confirm-sharing').checked = false;
+  $('#include-explanations').checked = true;
   requestPreview();
   consentDialog.showModal();
-};
+}
 $('#cancel-consent').onclick = () => {
   previewRequest++;
   consentPreview = null;
@@ -2692,112 +2676,17 @@ window.receive = message => {
     importBusy = false;
     $('#choose').disabled = false;
     notice(message.value, true);
-  } else if (message.event === 'gemma_download_progress') {
-    const prevGot = gemmaDownloadLive?.downloaded_bytes ?? gemmaStatus.download?.downloaded_bytes ?? 0;
-    const incoming = message.value || {};
-    gemmaDownloadLive = {
-      ...incoming,
-      downloaded_bytes: incoming.downloaded_bytes != null ? incoming.downloaded_bytes : prevGot,
-    };
-    if (accountsDialog.open) {
-      if (document.getElementById('gemma-progress-fill')) {
-        updateGemmaProgressInPlace(gemmaDownloadLive);
-      } else {
-        renderProviderGrid();
-      }
-    }
-  } else if (message.event === 'gemma_status') {
-    const prevModelLabel = gemmaStatus.model_label;
-    const prevReady = gemmaStatus.ready;
-    const prevFingerprint = gemmaStatus.fingerprint;
-    gemmaStatus = message.value || gemmaStatus;
-    if (gemmaStatus.download && gemmaStatus.download.state !== 'downloading' && gemmaStatus.download.state !== 'verifying') {
-      gemmaDownloadLive = null;
-    }
-    if (accountsDialog.open) renderProviderGrid();
-    if (notesConsentDialog.open) {
-      if (
-        selectedNotesMode() === 'notes'
-        && (prevModelLabel !== gemmaStatus.model_label || prevReady !== gemmaStatus.ready || prevFingerprint !== gemmaStatus.fingerprint)
-      ) {
-        requestNotesPreview();
-      } else {
-        updateNotesApproveButton();
-      }
-    }
+  } else if (message.event === 'gemma_files') {
+    gemmaFiles = message.value || gemmaFiles;
+    if (accountsDialog.open) renderGemmaCleanup();
   } else if (message.event === 'notes_consent_preview') {
     if (message.value.request_id !== notesPreviewRequest || message.value.lecture_id !== chapter?.id) return;
-    if (message.value.gemma_status) {
-      const fresh = message.value.gemma_status;
-      gemmaStatus = fresh;
-      if (
-        selectedNotesMode() === 'notes'
-        && notesBinding
-        && (fresh.model_label || 'Gemma 4 E4B (local offline)') !== notesBinding.model
-      ) {
-        requestNotesPreview();
-        return;
-      }
-    }
     notesPreview = message.value;
-    const gs = $('#notes-gemma-status');
-    if (selectedNotesMode() === 'notes') {
-      const bar = element('div', null, 'notes-gemma-bar');
-      if (gemmaStatus.ready) {
-        bar.append(element('span', `${gemmaStatus.model_label || 'Gemma 4 E4B'} ready (${formatBytes(gemmaStatus.total_bytes)} on disk, verified offline).`));
-      } else {
-        const msgText = gemmaStatus.files_present
-          ? `${gemmaStatus.model_label || 'Gemma 4 E4B'} is not verified yet. ${gemmaStatus.verification_message || 'Run Test offline in AI Accounts.'}`
-          : `Local Gemma 4 E4B not ready · Missing: ${(gemmaStatus.missing || []).join(', ')}. Download or configure it in AI Accounts, or choose Transcript only / Offline excerpts.`;
-        bar.append(element('span', msgText));
-        const openBtn = element('button', 'Open AI Accounts');
-        openBtn.id = 'open-accounts-from-notes';
-        openBtn.type = 'button';
-        openBtn.onclick = () => {
-          stopClipPreview();
-          notesPreviewRequest++;
-          notesPreview = null;
-          notesBinding = null;
-          notesConsentDialog.close();
-          dialogFeedback('#account-feedback', '');
-          clearPendingSigninDom();
-          accountsDialog.showModal();
-          send({ action: 'accounts_state' });
-          send({ action: 'gemma_status' });
-        };
-        bar.append(openBtn);
-      }
-      gs.replaceChildren(bar);
-      gs.hidden = false;
-    } else {
-      gs.hidden = true;
-    }
     const totalRedacted = Object.values(notesPreview.redacted_counts || {}).reduce((a, b) => a + b, 0);
     $('#notes-preview-stats').textContent = `${notesPreview.passage_count} passages · ${notesPreview.char_count} chars · ${totalRedacted} redacted`;
     $('#notes-preview-digest').textContent = `sha256: ${notesPreview.sha256.slice(0, 16)}…`;
     $('#notes-consent-preview').textContent = notesPreview.outgoing_text;
-    const clips = notesPreview.audio_clips || [];
-    const excls = notesPreview.excluded_ranges || [];
-    const ambig = notesPreview.ambiguous_cuts || [];
-    $('#notes-clip-stats').textContent = `${clips.length} clip${clips.length === 1 ? '' : 's'} · ${Math.round(notesPreview.audio_seconds || 0)}s audio · ${((notesPreview.audio_bytes || 0) / (1024 * 1024)).toFixed(2)} MiB`;
-    $('#notes-cost-retention').textContent = `${notesPreview.estimated_cost || '$0 offline'} · ${notesPreview.retention_note || 'Local only'}`;
-    const exclBox = $('#notes-excluded-list');
-    const exclNodes = [];
-    ambig.forEach(a => exclNodes.push(element('small', `Blocked cut: ${a.reason}`, 'warn-text')));
-    excls.forEach(r => exclNodes.push(element('small', `Excluded audio ${time(r.start)}–${time(r.end)}: ${r.reason}`, 'muted-small')));
-    exclBox.replaceChildren(...exclNodes);
-    const clipList = $('#notes-clip-list');
-    clipList.replaceChildren(...clips.map(c => {
-      const row = element('div', null, 'notes-clip-row');
-      row.append(element('span', `${c.clip_id}: ${time(c.start)}–${time(c.end)} (${c.duration.toFixed(1)}s · ${(c.size_bytes / 1024).toFixed(0)} KiB)`));
-      if (chapter?.seconds) {
-        const playBtn = element('button', 'Play clip');
-        playBtn.type = 'button';
-        playBtn.onclick = () => playClipPreview(c.start, c.end);
-        row.append(playBtn);
-      }
-      return row;
-    }));
+    $('#notes-cost-retention').textContent = [notesPreview.estimated_cost, notesPreview.retention_note].filter(Boolean).join(' ');
     updateNotesApproveButton();
   } else if (message.event === 'notes_consent_error') {
     if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
@@ -2819,7 +2708,7 @@ window.receive = message => {
       renderConceptMap();
       renderExplanation();
       setReaderMode('notes');
-      notice('Study notes saved locally.');
+      notice('Study notes saved locally. Open them any time, offline.');
     } else if (chapters.some(c => c.id === message.lecture)) {
       notice('Study notes saved for another lecture.');
     }
@@ -2837,7 +2726,12 @@ window.receive = message => {
     }
   } else if (message.event === 'accounts') {
     accountState = message.value;
+    if (accountState.gemma_files) gemmaFiles = accountState.gemma_files;
     renderAccounts();
+    if (notesConsentDialog.open) {
+      const current = selectedAccount();
+      if (!current || !notesBinding || current.id !== notesBinding.account_id || current.model !== notesBinding.model) requestNotesPreview();
+    }
     if (consentDialog.open) {
       const current = selectedAccount();
       if (!consentBinding && current) {

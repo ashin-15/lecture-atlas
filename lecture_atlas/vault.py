@@ -9,7 +9,7 @@ import re
 import stat
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock, local
 from typing import Protocol
@@ -197,7 +197,7 @@ class AccountMeta:
     """Non-secret account metadata saved in accounts.json and shown in the picker."""
 
     id: str
-    provider: str  # chatgpt_plan | local_model | prompt_pack | offline
+    provider: str  # chatgpt_plan | claude_api | prompt_pack; retired local_gemma/local_model/offline records stay listed but unusable
     label: str
     status: str  # connected | disconnected | error
     billing_note: str
@@ -455,7 +455,7 @@ class AccountVault:
             accounts = self._parse_accounts(state["accounts"])
             existing = next((a for a in accounts if a.id == meta.id), None)
             if not meta.connected_at:
-                meta = replace(meta, connected_at=datetime.now(timezone.utc).isoformat())
+                meta = replace(meta, connected_at=datetime.now(UTC).isoformat())
 
             written_store: CredentialStore | None = None
             previous_secret: str | None = None

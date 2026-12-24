@@ -3,10 +3,7 @@
 import json
 import tempfile
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
-from unittest.mock import patch
 
 from lecture_atlas.library import Library
 from lecture_atlas.mapper import (
@@ -19,7 +16,6 @@ from lecture_atlas.mapper import (
 from lecture_atlas.providers import ProviderError
 from lecture_atlas.redaction import EXPLANATION_INSTRUCTIONS, MAPPER_INSTRUCTIONS
 from lecture_atlas.vault import AccountMeta, AccountVault
-
 
 FOURIER_INTEGRAL_AST = {
     "expr": {
@@ -290,14 +286,14 @@ class ExplanationTests(unittest.TestCase):
         # Intent: LEA-22 any change to the preview (including Include explanations) invalidates approval.
         vault = AccountVault(self.root / "vault")
         vault.upsert_account(
-            AccountMeta(id="offline", provider="offline", label="Offline", status="connected", billing_note="Zero cost"),
+            AccountMeta(id="prompt_pack", provider="prompt_pack", label="Prompt Pack", status="connected", billing_note="Zero cost"),
             select=True,
         )
         map_only = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="offline", provider="offline", include_explanations=False
+            self.library, self.hist["id"], {}, account_id="prompt_pack", provider="prompt_pack", include_explanations=False
         )
         with_exp = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="offline", provider="offline", include_explanations=True
+            self.library, self.hist["id"], {}, account_id="prompt_pack", provider="prompt_pack", include_explanations=True
         )
         self.assertIn(MAPPER_INSTRUCTIONS, map_only.outgoing_text)
         self.assertIn(EXPLANATION_INSTRUCTIONS, with_exp.outgoing_text)
@@ -310,60 +306,42 @@ class ExplanationTests(unittest.TestCase):
                 self.library,
                 vault,
                 self.hist["id"],
-                account_id="offline",
+                account_id="prompt_pack",
                 redaction_options={},
                 approved_sha256=map_only.sha256,
-                expected_provider="offline",
+                expected_provider="prompt_pack",
                 include_explanations=True,
             )
 
-    def test_offline_grouping_and_older_map_compatibility(self):
-        # Intent: LEA-22 offline grouping shows ordered source excerpts; older maps without steps stay readable.
-        vault = AccountVault(self.root / "vault2")
-        vault.upsert_account(
-            AccountMeta(id="offline", provider="offline", label="Offline", status="connected", billing_note="Zero cost"),
-            select=True,
-        )
-        map_only_preview = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="offline", provider="offline", include_explanations=False
-        )
-        old_map = run_mapping(
-            self.library,
-            vault,
-            self.hist["id"],
-            account_id="offline",
-            redaction_options={},
-            approved_sha256=map_only_preview.sha256,
-            expected_provider="offline",
-            include_explanations=False,
-        )
+    def test_older_map_without_steps_stays_readable(self):
+        # Intent: LEA-22 maps saved without steps stay readable, and a bad reply never replaces the last good map.
+        passage = self.hist_passages[1]
+        plain = json.dumps({"concepts": [{"title": "Freight costs", "spans": [{"passage_id": passage["id"], "quote": "freight costs"}]}]})
+        old_map = import_prompt_pack(self.library, self.hist["id"], plain)
         self.assertFalse(old_map["has_explanations"])
         self.assertNotIn("steps", old_map["nodes"][0])
 
-        exp_preview = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="offline", provider="offline", include_explanations=True
+        with_steps = json.dumps(
+            {
+                "concepts": [
+                    {
+                        "title": "Freight costs",
+                        "spans": [{"passage_id": passage["id"], "quote": "freight costs"}],
+                        "steps": [{"kind": "result", "text": "Freight costs matter.", "sources": [{"passage_id": passage["id"], "quote": "freight costs"}]}],
+                    }
+                ]
+            }
         )
-        saved = run_mapping(
-            self.library,
-            vault,
-            self.hist["id"],
-            account_id="offline",
-            redaction_options={},
-            approved_sha256=exp_preview.sha256,
-            expected_provider="offline",
-            include_explanations=True,
-        )
+        saved = import_prompt_pack(self.library, self.hist["id"], with_steps)
         self.assertTrue(saved["has_explanations"])
-        self.assertEqual(saved["nodes"][1]["steps"][0]["attribution"], "excerpt")
-        self.assertEqual(saved["nodes"][2]["steps"][0]["kind"], "gap")
+        self.assertEqual(saved["nodes"][0]["steps"][0]["kind"], "result")
 
-        # Invalid Prompt Pack reply with fabricated step link must preserve last good saved map.
         bad_reply = json.dumps(
             {
                 "concepts": [
                     {
                         "title": "Bad step",
-                        "spans": [{"passage_id": self.hist_passages[1]["id"], "quote": "freight costs"}],
+                        "spans": [{"passage_id": passage["id"], "quote": "freight costs"}],
                         "steps": [{"kind": "result", "text": "Fabricated", "sources": [{"passage_id": 999, "quote": "nope"}]}],
                     }
                 ]
@@ -373,8 +351,8 @@ class ExplanationTests(unittest.TestCase):
             import_prompt_pack(self.library, self.hist["id"], bad_reply)
         self.assertEqual(self.library.concept_map(self.hist["id"]), saved)
 
-    def test_local_loopback_provider_returns_validated_explanation_steps(self):
-        # Intent: LEA-22 loopback provider flow generates steps in the same reviewed request with zero external calls.
+    def test_prompt_pack_reply_returns_validated_explanation_steps(self):
+        # Intent: LEA-22 a reply with explanation steps is validated against exact quotes and keeps boxed math.
         p0, p2, p3 = self.math_passages[0], self.math_passages[2], self.math_passages[3]
         reply_payload = {
             "concepts": [
@@ -406,69 +384,7 @@ class ExplanationTests(unittest.TestCase):
                 }
             ]
         }
-        seen_prompts = []
-
-        class MockLocal(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                seen_prompts.append(body["messages"][0]["content"])
-                resp = json.dumps({"choices": [{"message": {"content": json.dumps(reply_payload)}}]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp)))
-                self.end_headers()
-                self.wfile.write(resp)
-
-        server = HTTPServer(("127.0.0.1", 0), MockLocal)
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-            vault = AccountVault(self.root / "vault3")
-            vault.upsert_account(
-                AccountMeta(
-                    id="local_model",
-                    provider="local_model",
-                    label="Local stand-in",
-                    status="connected",
-                    billing_note="Loopback stand-in",
-                    endpoint=endpoint,
-                    model="standin",
-                ),
-                select=True,
-            )
-            preview = prepare_consent_preview(
-                self.library,
-                self.math["id"],
-                {},
-                account_id="local_model",
-                provider="local_model",
-                endpoint=endpoint,
-                model="standin",
-                include_explanations=True,
-            )
-            saved = run_mapping(
-                self.library,
-                vault,
-                self.math["id"],
-                account_id="local_model",
-                redaction_options={},
-                approved_sha256=preview.sha256,
-                expected_provider="local_model",
-                expected_endpoint=endpoint,
-                expected_model="standin",
-                include_explanations=True,
-            )
-        finally:
-            server.shutdown()
-            server.server_close()
-
-        self.assertEqual(len(seen_prompts), 1)
-        self.assertEqual(seen_prompts[0], preview.outgoing_text)
+        saved = import_prompt_pack(self.library, self.math["id"], json.dumps(reply_payload))
         self.assertTrue(saved["has_explanations"])
         self.assertEqual(saved["verified_count"], 1)
         self.assertEqual(saved["flagged_count"], 0)

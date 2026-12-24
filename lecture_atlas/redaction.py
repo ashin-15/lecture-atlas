@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 from .reconstruction import RECONSTRUCTION_LABEL
 
+NOTES_MODE = "notes_cloud"
+
 MAPPER_INSTRUCTIONS = (
     "Return ONLY valid JSON matching the schema below. Stay strictly faithful to the lecture text. "
     "Do NOT invent claims, links, tutoring questions, or quizzes. Preserve lecturer caveats, "
@@ -41,49 +43,56 @@ EXPLANATION_INSTRUCTIONS = (
     "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
 )
 
-STUDY_NOTES_INSTRUCTIONS = (
-    "Return ONLY valid JSON matching the schema below. Transform the lecture into a structured, "
-    "revision-friendly study document in class order — NOT a verbatim transcript or a list of summaries. "
-    "Stay strictly faithful to the lecture. Do NOT invent claims, textbook verification, citations, "
-    "missing algebra steps, quizzes, practice questions, or exercises. "
-    "Mark skipped steps as kind \"gap\" (or \"unclear\" only with unclear-audio evidence); never silently fill them. "
-    "Mark mere ordering as relation \"sequence\", never causation. "
-    "Preserve lecturer caveats, later qualifications, and conflicts. "
-    "Every concept span, qualification, section item source, formula sheet entry, and checklist entry "
-    "MUST cite an existing passage_id and a non-empty verbatim quote substring from that passage. "
-    "Never cite redaction placeholders. Never include HTML; represent formulas only with the structured math AST. "
-    "Omit formula_sheet items for non-math lectures. Write learning_checklist items as study statements, NEVER questions.\n"
-    'Schema: {"concept_relations": [{"from": str, "to": str, "relation": "builds_on"|"qualifies"|"contrasts"|"sequence", "note": str}], '
-    '"concepts": [{"title": str, "summary": str, "kind": "claim"|"definition"|"example"|"caveat"|"gap", '
-    '"spans": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
-    '"qualifications": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str, "relation": str}], '
-    '"gaps": [{"passage_id": int, "note": str}]}], '
-    '"sections": [{"id": str, "title": str, "summary": str, "depends_on": [str], "next_reason": str, '
-    '"items": [{"kind": "definition"|"formula"|"derivation"|"example"|"explanation"|"caveat"|"gap"|"unclear"|"conflict", '
-    '"text": str, "sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}], '
-    '"math": {"expr": <AST>, "text": str, "spoken": str, "boxed": bool}|null, '
-    '"conflict": {"transcript_reading": str, "audio_reading": str, "note": str}|null}]}], '
-    '"conflicts": [{"passage_id": int, "transcript_reading": str, "audio_reading": str, "note": str}], '
-    '"formula_sheet": [{"label": str, "conditions": str, "section_id": str, '
-    '"math": {"expr": <AST>, "text": str, "spoken": str, "boxed": bool}, '
-    '"sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}]}], '
-    '"learning_checklist": [{"id": str, "text": str, "section_id": str, '
-    '"sources": [{"passage_id": int, "start": float|null, "end": float|null, "quote": str}]}]}\n'
-    "Math AST nodes: mrow{items}, mi{value}, mn{value}, mo{value}, mtext{value}, "
+_MATH_SCHEMA = (
+    'MATH = {"expr": <AST>, "text": str (plain-text fallback), "spoken": str, "boxed": bool}. '
+    "Math is structured JSON, never LaTeX or HTML. AST nodes: mrow{items}, mi{value}, mn{value}, mo{value}, mtext{value}, "
     "mfrac{num,den}, msub{base,sub}, msup{base,sup}, msubsup{base,sub,sup}, "
-    "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
+    "int{lower?,upper?,body}, sum{lower?,upper?,body}, prod{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}. "
+    "A summation from n=1 to infinity is sum{lower: n=1, upper: infinity, body}. "
+    "RUNS = a string, or a list whose items are strings or {\"math\": MATH} for inline symbols inside a sentence."
 )
 
-JOINT_AUDIO_CLIP_INSTRUCTIONS = (
-    "You are listening to one lecture audio clip paired with its aligned transcript passages. "
-    "Compare what is heard in the audio with the aligned words. "
-    "If speech disagrees with the transcript (for example a minus sign vs plus sign or an uncertain symbol), "
-    "do NOT silently rewrite the transcript or invent a quote; record it in \"conflicts\" and as an item with kind \"conflict\" "
-    "citing the exact passage_id and verbatim transcript quote. "
-    "Only mark audio unclear when the audio itself is unclear, muffled, or unintelligible. "
-    "A skipped board step is a \"gap\", not automatically inaudible. "
-    "Use ONLY the provided passage_ids and verbatim quotes; never guess timestamps.\n"
-    + STUDY_NOTES_INSTRUCTIONS
+CLOUD_NOTES_INSTRUCTIONS = (
+    "You are writing one complete study document for ONE lecture from its timestamped transcript. "
+    "You have NOT heard the recording and must never claim you did. Return ONLY valid JSON, no markdown fences. "
+    "Read the whole transcript first, then synthesise across the entire lecture: the topics, their order and how they connect "
+    "come from the lecture as a whole, never from stitching together summaries of separate passages. "
+    "Follow this lecture's own subject, sequence and emphasis; add no topic, claim, example, textbook fact or equation it does not contain. "
+    "Preserve the lecturer's caveats, uncertainty and unfinished threads (for example what the lecturer says will continue next class).\n"
+    "SOURCES: every block that states lecture content carries sources = [{\"passage_id\": int, \"quote\": str}] where quote is a short "
+    "verbatim substring of that passage (exact case and symbols). Never cite redaction placeholders. "
+    "TIMES: never write a clock time. Give start_passage_id and end_passage_id and the app computes the time range. "
+    "FORMULAS: write an equation only when the lecture's words support it. The transcript spells equations in words, so cite the spoken words as the source. "
+    "Never add a formula the speaker did not say, even a standard one. If a spoken symbol is uncertain, say so in a note block instead of guessing. "
+    "Your own confidence is never evidence. Mark skipped steps or missing board work with a note block of kind \"gap\", and uncertain wording with kind \"unclear\"; never fill them in silently. "
+    "Write learning_checklist entries as study statements, never questions, quizzes or exercises.\n"
+    "Use this structure; every part is optional except title, timeline and topics, and an absent part is simply left out: "
+    "if the lecture has no equations, write no formula blocks, formula_sheet or equation cards.\n"
+    + _MATH_SCHEMA + "\n"
+    "BLOCK = one of: "
+    '{"type":"paragraph","text":RUNS,"sources":[...]}; '
+    '{"type":"main_idea","text":RUNS,"sources":[...]}; '
+    '{"type":"note","kind":"caveat"|"gap"|"unclear","text":RUNS,"sources":[...]}; '
+    '{"type":"formula","math":MATH or "lines":[MATH,...] (one aligned multi-line display),"caption":RUNS|null,"sources":[...]} '
+    "(set boxed true on the key results); "
+    '{"type":"bullets","title":RUNS|null,"items":[RUNS],"sources":[...]}; '
+    '{"type":"numbered","title":RUNS|null,"style":"decimal"|"letters","items":[RUNS],"sources":[...]} (letters for lettered sub-steps A, B, C); '
+    '{"type":"subheading","label":str|null,"text":RUNS}; '
+    '{"type":"table","headers":[RUNS],"rows":[[RUNS]],"sources":[...]} (use for comparisons and condition/meaning lists); '
+    '{"type":"cards","cards":[{"title":str,"math":MATH|null,"text":RUNS|null}],"sources":[...]} (titled boxes, one per related result).\n'
+    'Schema: {"title": str, "main_topic": str, "progression": [RUNS] (the lecture\'s ordered steps), "closing_note": str|null, "overview": str, '
+    '"timeline": [{"title": str, "start_passage_id": int, "end_passage_id": int, "points": [RUNS]}] '
+    "(consecutive rows that together cover the whole lecture in order), "
+    '"map": {"intro": str|null, "levels": [{"cards": [{"title": str, "subtitle": str|null, "math": MATH|null, '
+    '"tone": "primary"|"accent"|"outline"|"plain", "size": "wide"|"small", "topic_id": str|null, '
+    '"sources": [...]}]}]} (levels run top to bottom; one wide card per level, or two to four small cards side by side where the lecture branches), '
+    '"connections": [str] (numbered "how the concepts connect" steps), '
+    '"topics": [{"id": str, "title": str, "emphasis": str|null, "start_passage_id": int, "end_passage_id": int, "time_note": str|null, '
+    '"blocks": [BLOCK], "revise": [RUNS] (prerequisite ideas to revise)}], '
+    '"highlights": [{"id": str, "title": str, "start_passage_id": int|null, "end_passage_id": int|null, "time_note": str|null, "blocks": [BLOCK]}] '
+    "(for example the single most important idea the derivations depend on, or the formula needed for problems), "
+    '"formula_sheet": [{"label": str, "conditions": str, "section_id": str (a topic or highlight id), "math": MATH, "sources": [...]}], '
+    '"learning_checklist": [{"id": str, "text": str, "section_id": str, "sources": [...]}]}'
 )
 
 RECONSTRUCTION_INSTRUCTIONS = (
@@ -219,14 +228,8 @@ class RedactedPreview:
     redacted_counts: dict[str, int]
     include_explanations: bool = False
     mode: str = "map"
-    audio_clips: tuple[dict, ...] = ()
-    excluded_ranges: tuple[dict, ...] = ()
-    ambiguous_cuts: tuple[dict, ...] = ()
-    coverage: dict | None = None
-    audio_bytes: int = 0
-    audio_seconds: float = 0.0
-    estimated_cost: str = "$0 · offline"
-    retention_note: str = "Local only · zero retention · request logging disabled"
+    estimated_cost: str = ""
+    retention_note: str = ""
     include_reconstruction: bool = False
 
     def to_dict(self) -> dict:
@@ -242,16 +245,9 @@ class RedactedPreview:
             "include_reconstruction": self.include_reconstruction,
             "mode": self.mode,
         }
-        if self.mode in ("notes", "notes_text_only", "notes_offline"):
+        if self.mode == NOTES_MODE:
             data.update(
                 {
-                    "audio_clips": list(self.audio_clips),
-                    "clip_count": len(self.audio_clips),
-                    "excluded_ranges": list(self.excluded_ranges),
-                    "ambiguous_cuts": list(self.ambiguous_cuts),
-                    "coverage": self.coverage,
-                    "audio_bytes": self.audio_bytes,
-                    "audio_seconds": round(self.audio_seconds, 4),
                     "estimated_cost": self.estimated_cost,
                     "retention_note": self.retention_note,
                 }
@@ -307,16 +303,12 @@ def build_preview(
     include_explanations: bool = False,
     include_reconstruction: bool = False,
     mode: str = "",
-    audio_clips: list[dict] | None = None,
-    excluded_ranges: list[dict] | None = None,
-    ambiguous_cuts: list[dict] | None = None,
-    coverage: dict | None = None,
-    estimated_cost: str = "$0 · offline",
-    retention_note: str = "Local only · zero retention · request logging disabled",
+    estimated_cost: str = "",
+    retention_note: str = "",
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     effective_mode = mode or ("explain" if include_explanations else "map")
-    effective_reconstruction = bool(include_reconstruction) and effective_mode in ("notes", "notes_text_only")
+    effective_reconstruction = bool(include_reconstruction) and effective_mode == NOTES_MODE
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
     redacted_rows: list[RedactedPassage] = []
     formatted_lines: list[str] = []
@@ -342,24 +334,14 @@ def build_preview(
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
-    if effective_mode == "notes":
-        instructions = JOINT_AUDIO_CLIP_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
-    elif effective_mode == "notes_text_only":
-        instructions = STUDY_NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
-    elif effective_mode == "notes_offline":
-        instructions = STUDY_NOTES_INSTRUCTIONS
+    if effective_mode == NOTES_MODE:
+        instructions = CLOUD_NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
     elif effective_mode == "explain":
         instructions = EXPLANATION_INSTRUCTIONS
     else:
         instructions = MAPPER_INSTRUCTIONS
 
     outgoing = f"{instructions}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
-    clips_tuple = tuple(audio_clips or ())
-    excl_tuple = tuple(excluded_ranges or ())
-    ambig_tuple = tuple(ambiguous_cuts or ())
-    audio_bytes = sum(int(c.get("size_bytes", 0)) for c in clips_tuple)
-    audio_seconds = sum(float(c.get("duration", 0.0)) for c in clips_tuple)
-
     digest = compute_consent_digest(
         int(lecture["id"]),
         outgoing,
@@ -370,8 +352,6 @@ def build_preview(
         include_explanations=include_explanations,
         include_reconstruction=effective_reconstruction,
         mode=effective_mode,
-        audio_clips=clips_tuple,
-        excluded_ranges=excl_tuple,
     )
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
@@ -383,27 +363,9 @@ def build_preview(
         include_explanations=include_explanations,
         include_reconstruction=effective_reconstruction,
         mode=effective_mode,
-        audio_clips=clips_tuple,
-        excluded_ranges=excl_tuple,
-        ambiguous_cuts=ambig_tuple,
-        coverage=coverage,
-        audio_bytes=audio_bytes,
-        audio_seconds=audio_seconds,
         estimated_cost=estimated_cost,
         retention_note=retention_note,
     )
-
-
-def _audio_binding_bytes(audio_clips: tuple[dict, ...], excluded_ranges: tuple[dict, ...]) -> str:
-    clip_sig = "|".join(
-        f"{c.get('clip_id','')}:{c.get('start','')}:{c.get('end','')}:{c.get('sha256','')}"
-        for c in audio_clips
-    )
-    excl_sig = "|".join(
-        f"{r.get('start','')}:{r.get('end','')}:{r.get('reason','')}"
-        for r in excluded_ranges
-    )
-    return f"{clip_sig}\0{excl_sig}"
 
 
 def compute_consent_digest(
@@ -417,21 +379,18 @@ def compute_consent_digest(
     include_explanations: bool = False,
     include_reconstruction: bool = False,
     mode: str = "",
-    audio_clips: tuple[dict, ...] = (),
-    excluded_ranges: tuple[dict, ...] = (),
 ) -> str:
     effective_mode = mode or ("explain" if include_explanations else "map")
     if effective_mode == "map":
-        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode("utf-8")
+        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode()
     elif effective_mode == "explain":
-        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}".encode("utf-8")
+        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}".encode()
     else:
-        audio_sig = _audio_binding_bytes(audio_clips, excluded_ranges)
         rec_flag = "rec:1" if include_reconstruction else "rec:0"
         payload = (
             f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0"
-            f"{effective_mode}\0{rec_flag}\0{audio_sig}\0{outgoing_text}"
-        ).encode("utf-8")
+            f"{effective_mode}\0{rec_flag}\0{outgoing_text}"
+        ).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -447,8 +406,6 @@ def verify_consent_digest(
     include_explanations: bool = False,
     include_reconstruction: bool = False,
     mode: str = "",
-    audio_clips: tuple[dict, ...] = (),
-    excluded_ranges: tuple[dict, ...] = (),
 ) -> None:
     expected = compute_consent_digest(
         lecture_id,
@@ -460,8 +417,6 @@ def verify_consent_digest(
         include_explanations=include_explanations,
         include_reconstruction=include_reconstruction,
         mode=mode,
-        audio_clips=audio_clips,
-        excluded_ranges=excluded_ranges,
     )
     if not approved_sha256:
         raise ValueError("Approve the exact outgoing text before sending or exporting.")

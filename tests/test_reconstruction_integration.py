@@ -1,8 +1,8 @@
-"""Integration tests for LEA-26 bounded algebra reconstruction inside LEA-25 Notes.
+"""Bounded algebra reconstruction inside the cloud study document (LEA-24 bridge option, LEA-26, LEA-53).
 
-Intent: Verify LEA-24's approved bridge option reuses LEA-27's standalone
-validator inside study notes, binds opt-in to consent review, keeps Explanation
-and revision surfaces clean, and persists attribution for offline reopening.
+Intent: the approved bridge reuses the standalone reconstruction validator inside
+the document, binds its opt-in to consent review, keeps the concept map and
+revision surfaces clean, and stays out of the formula sheet and checklist.
 """
 
 from __future__ import annotations
@@ -13,19 +13,11 @@ import struct
 import tempfile
 import unittest
 import wave
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
 
-from lecture_atlas.audio_notes import merge_clip_results
+from lecture_atlas.cloud_notes import prepare_cloud_notes_preview, validate_cloud_notes
 from lecture_atlas.library import Library
-from lecture_atlas.mapper import (
-    prepare_notes_consent_preview,
-    run_study_notes,
-    validate_study_notes,
-)
 from lecture_atlas.reconstruction import RECONSTRUCTION_LABEL
-from lecture_atlas.redaction import RECONSTRUCTION_INSTRUCTIONS
 
 
 def _write_tone_wav(path: Path, duration_seconds: float = 4.0, rate: int = 16000) -> None:
@@ -69,43 +61,36 @@ class ReconstructionIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _base_raw(self, reconstructions=None, *, conflicts=None, extra_formulas=None, extra_checklist=None) -> dict:
+    LECTURE = {"seconds": 4.0, "course": "MATH 310", "day": "2026-12-20"}
+
+    def _base_raw(self, reconstructions=None, *, extra_formulas=None, extra_checklist=None) -> dict:
+        def src(p):
+            return {"passage_id": p["id"], "quote": p["text"]}
+
         raw = {
-            "concepts": [
-                {
-                    "title": "Basel problem",
-                    "summary": "Parseval identity leads to S = pi^2/6.",
-                    "kind": "example",
-                    "spans": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}],
-                    "qualifications": [],
-                    "gaps": [{"passage_id": self.p1["id"], "note": "Algebra skipped on board."}],
-                    "steps": [
-                        {"kind": "step", "text": "Start from Parseval identity.", "sources": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}]},
-                        {"kind": "gap", "text": "Algebra skipped.", "sources": [{"passage_id": self.p1["id"], "quote": self.p1["text"]}]},
-                        {"kind": "result", "text": "Final sum S = pi^2/6.", "sources": [{"passage_id": self.p2["id"], "quote": self.p2["text"]}]},
-                    ],
-                }
-            ],
-            "sections": [
+            "title": "Fourier series and the Basel sum",
+            "topics": [
                 {
                     "id": "sec-basel",
                     "title": "Basel worked example",
-                    "summary": "",
-                    "depends_on": [],
-                    "items": [
-                        {"kind": "formula", "text": "pi^2 = pi^2/3 + 4S", "sources": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}]},
-                        {"kind": "gap", "text": "Algebra skipped on board.", "sources": [{"passage_id": self.p1["id"], "quote": self.p1["text"]}]},
-                        {"kind": "derivation", "text": "S = pi^2/6", "sources": [{"passage_id": self.p2["id"], "quote": self.p2["text"]}]},
+                    "start_passage_id": self.p0["id"],
+                    "end_passage_id": self.p2["id"],
+                    "blocks": [
+                        {"type": "paragraph", "text": ["Parseval gives an equation for S."], "sources": [src(self.p0)]},
+                        {"type": "note", "kind": "gap", "text": ["Algebra skipped on board."], "sources": [src(self.p1)]},
+                        {"type": "paragraph", "text": ["The result is S = pi^2/6."], "sources": [src(self.p2)]},
                     ],
                 }
             ],
-            "conflicts": conflicts or [],
             "formula_sheet": list(extra_formulas or []),
             "learning_checklist": list(extra_checklist or []),
         }
         if reconstructions is not None:
             raw["reconstructions"] = reconstructions
         return raw
+
+    def _validate(self, raw, *, include=True):
+        return validate_cloud_notes(raw, self.passages, self.LECTURE, include_reconstruction=include)
 
     def _valid_basel_rec(self, **overrides) -> dict:
         rec = {
@@ -138,15 +123,9 @@ class ReconstructionIntegrationTests(unittest.TestCase):
 
     def test_valid_basel_bridge_attaches_to_notes_only_and_preserves_gap(self):
         # Intent: Approved bridge appears only in Notes with exact label, separate inputs, and preserved gap.
-        doc, map_data = validate_study_notes(
-            self._base_raw([self._valid_basel_rec()]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc, map_data = self._validate(self._base_raw([self._valid_basel_rec()]), include=True)
         self.assertTrue(doc["reconstructions_enabled"])
-        recs = doc["sections"][0]["reconstructions"]
+        recs = doc["topics"][0]["reconstructions"]
         self.assertEqual(len(recs), 1)
         rec = recs[0]
         self.assertTrue(rec["allowed"])
@@ -160,7 +139,7 @@ class ReconstructionIntegrationTests(unittest.TestCase):
             self.assertEqual(set(st.keys()), {"step_id", "expression", "label"})
             self.assertEqual(st["label"], RECONSTRUCTION_LABEL)
         # Original gap item remains untouched in section items.
-        self.assertTrue(any(it["kind"] == "gap" for it in doc["sections"][0]["items"]))
+        self.assertTrue(any(b["type"] == "note" and b["kind"] == "gap" for b in doc["topics"][0]["blocks"]))
         # Explanation / concept map never receives reconstructed steps.
         map_text = json.dumps(map_data)
         self.assertNotIn("Subtract π²/3", map_text)
@@ -168,13 +147,7 @@ class ReconstructionIntegrationTests(unittest.TestCase):
 
     def test_reconstructions_withheld_when_opt_in_is_false(self):
         # Intent: Default opt-in off must never display or expose reconstructed steps.
-        doc, _ = validate_study_notes(
-            self._base_raw([self._valid_basel_rec()]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=False,
-        )
+        doc, _ = self._validate(self._base_raw([self._valid_basel_rec()]), include=False)
         self.assertFalse(doc["reconstructions_enabled"])
         rec = doc["reconstructions"][0]
         self.assertFalse(rec["allowed"])
@@ -184,51 +157,19 @@ class ReconstructionIntegrationTests(unittest.TestCase):
     def test_final_only_basel_preserves_gap_without_steps(self):
         # Intent: Without a clear start anchor, preserve the gap and withhold steps.
         rec = self._valid_basel_rec(start_anchor=None)
-        doc, _ = validate_study_notes(
-            self._base_raw([rec]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc, _ = self._validate(self._base_raw([rec]), include=True)
         out = doc["reconstructions"][0]
         self.assertFalse(out["allowed"])
         self.assertEqual(out["steps"], [])
         self.assertTrue(out["preserve_gap"])
         self.assertIn("missing_start_anchor", {i["code"] for i in out["issues"]})
 
-    def test_conflicting_audio_transcript_passage_and_unclear_sign_rejected(self):
-        # Intent: Conflicts recorded against a passage block reconstruction anchored to it.
-        conflict = [
-            {
-                "passage_id": self.p0["id"],
-                "transcript_reading": "plus 4S",
-                "audio_reading": "minus 4S",
-                "note": "Sign disagreement.",
-            }
-        ]
-        doc, _ = validate_study_notes(
-            self._base_raw([self._valid_basel_rec()], conflicts=conflict),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
-        out = doc["reconstructions"][0]
-        self.assertFalse(out["allowed"])
-        self.assertEqual(out["steps"], [])
-        self.assertIn("conflicting_anchor", {i["code"] for i in out["issues"]})
-
+    def test_ambiguous_step_expression_is_rejected(self):
+        # Intent: A step whose sign is unclear never becomes reconstruction text.
         ambig_step = self._valid_basel_rec(
             steps=[{"step_id": "s-1", "expression": "4S = +/- 2π²/3"}]
         )
-        doc2, _ = validate_study_notes(
-            self._base_raw([ambig_step]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc2, _ = self._validate(self._base_raw([ambig_step]), include=True)
         self.assertFalse(doc2["reconstructions"][0]["allowed"])
         self.assertIn("ambiguous_step_expression", {i["code"] for i in doc2["reconstructions"][0]["issues"]})
 
@@ -243,13 +184,7 @@ class ReconstructionIntegrationTests(unittest.TestCase):
                 "quote": self.p0["text"],
             }
         )
-        doc1, _ = validate_study_notes(
-            self._base_raw([mismatch]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc1, _ = self._validate(self._base_raw([mismatch]), include=True)
         self.assertFalse(doc1["reconstructions"][0]["allowed"])
         self.assertIn("mismatched_example", {i["code"] for i in doc1["reconstructions"][0]["issues"]})
 
@@ -264,13 +199,7 @@ class ReconstructionIntegrationTests(unittest.TestCase):
                 }
             ]
         )
-        doc2, _ = validate_study_notes(
-            self._base_raw([attr_leak]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc2, _ = self._validate(self._base_raw([attr_leak]), include=True)
         codes = {i["code"] for i in doc2["reconstructions"][0]["issues"]}
         self.assertIn("invented_attribution", codes)
         self.assertIn("invented_quote", codes)
@@ -286,13 +215,7 @@ class ReconstructionIntegrationTests(unittest.TestCase):
                 }
             ]
         )
-        doc3, _ = validate_study_notes(
-            self._base_raw([bad_premise]),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+        doc3, _ = self._validate(self._base_raw([bad_premise]), include=True)
         self.assertFalse(doc3["reconstructions"][0]["allowed"])
         self.assertIn("unsupported_premise", {i["code"] for i in doc3["reconstructions"][0]["issues"]})
 
@@ -329,163 +252,25 @@ class ReconstructionIntegrationTests(unittest.TestCase):
                 "sources": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}],
             },
         ]
-        doc, _ = validate_study_notes(
-            self._base_raw(
+        doc, _ = self._validate(self._base_raw(
                 [self._valid_basel_rec()],
                 extra_formulas=extra_formulas,
                 extra_checklist=extra_checklist,
-            ),
-            self.passages,
-            4.0,
-            mode="notes",
-            include_reconstruction=True,
-        )
+            ), include=True)
         self.assertEqual(doc["formula_sheet"], [])
         self.assertEqual([c["id"] for c in doc["learning_checklist"]], ["chk-real"])
 
-    def test_consent_digest_binds_reconstruction_opt_in_and_offline_disables_it(self):
+
+    def test_consent_digest_binds_reconstruction_opt_in(self):
         # Intent: LEA-24 requires invalidating approval whenever reconstruction opt-in changes.
-        p_off = prepare_notes_consent_preview(
-            self.library,
-            self.lid,
-            mode="notes",
-            account_id="local_gemma",
-            provider="local_gemma",
-            model="Gemma 4 E4B (local offline)",
-            include_reconstruction=False,
-        )
-        p_on = prepare_notes_consent_preview(
-            self.library,
-            self.lid,
-            mode="notes",
-            account_id="local_gemma",
-            provider="local_gemma",
-            model="Gemma 4 E4B (local offline)",
-            include_reconstruction=True,
-        )
+        kwargs = dict(account_id="claude_api", provider="claude_api", model="claude-opus-5-6")
+        p_off = prepare_cloud_notes_preview(self.library, self.lid, include_reconstruction=False, **kwargs)
+        p_on = prepare_cloud_notes_preview(self.library, self.lid, include_reconstruction=True, **kwargs)
         self.assertFalse(p_off.include_reconstruction)
         self.assertTrue(p_on.include_reconstruction)
         self.assertNotEqual(p_off.sha256, p_on.sha256)
         self.assertNotIn("Optional bounded reconstruction", p_off.outgoing_text)
         self.assertIn(RECONSTRUCTION_LABEL, p_on.outgoing_text)
-
-        # Running with p_off digest while requesting include_reconstruction=True must fail.
-        with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
-            run_study_notes(
-                self.library,
-                None,  # type: ignore[arg-type]
-                self.lid,
-                mode="notes",
-                account_id="local_gemma",
-                expected_provider="local_gemma",
-                expected_model="Gemma 4 E4B (local offline)",
-                approved_sha256=p_off.sha256,
-                voice_permission_confirmed=True,
-                include_reconstruction=True,
-            )
-
-        # Offline excerpts always keep include_reconstruction False.
-        p_offline = prepare_notes_consent_preview(
-            self.library,
-            self.lid,
-            mode="notes_offline",
-            account_id="offline",
-            provider="offline",
-            model="deterministic-rules",
-            include_reconstruction=True,
-        )
-        self.assertFalse(p_offline.include_reconstruction)
-
-    def test_merge_clip_results_deduplicates_reconstructions(self):
-        # Intent: Reconstructions across overlapping clips are merged without duplicates.
-        rec = self._valid_basel_rec()
-        merged = merge_clip_results(
-            [
-                {"reconstructions": [rec]},
-                {"reconstructions": [rec]},
-            ],
-            {"complete": True},
-        )
-        self.assertEqual(len(merged["reconstructions"]), 1)
-
-    def test_run_study_notes_persists_reconstruction_for_offline_reopen(self):
-        # Intent: End-to-end joint request sends reconstruction instructions only on opt-in and persists offline.
-        captured_prompts: list[str] = []
-        raw_reply = self._base_raw([self._valid_basel_rec()])
-
-        class MockGemma(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/props":
-                    body = json.dumps({"modalities": {"audio": True}}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_error(404)
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                captured_prompts.append(payload["messages"][0]["content"][0]["text"])
-                resp = json.dumps({"choices": [{"message": {"content": json.dumps(raw_reply)}}]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp)))
-                self.end_headers()
-                self.wfile.write(resp)
-
-        server = HTTPServer(("127.0.0.1", 0), MockGemma)
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            from lecture_atlas.audio_notes import LocalGemmaAudioClient
-
-            preview = prepare_notes_consent_preview(
-                self.library,
-                self.lid,
-                mode="notes",
-                account_id="local_gemma",
-                provider="local_gemma",
-                model="Gemma 4 E4B (local offline)",
-                include_reconstruction=True,
-            )
-            saved = run_study_notes(
-                self.library,
-                None,  # type: ignore[arg-type]
-                self.lid,
-                mode="notes",
-                account_id="local_gemma",
-                expected_provider="local_gemma",
-                expected_model="Gemma 4 E4B (local offline)",
-                approved_sha256=preview.sha256,
-                voice_permission_confirmed=True,
-                include_reconstruction=True,
-                audio_client_factory=lambda: LocalGemmaAudioClient(
-                    f"http://127.0.0.1:{server.server_port}"
-                ),
-            )
-        finally:
-            server.shutdown()
-            server.server_close()
-
-        self.assertTrue(captured_prompts)
-        self.assertIn(RECONSTRUCTION_INSTRUCTIONS.strip()[:60], captured_prompts[0])
-        self.assertTrue(saved["document"]["reconstructions"][0]["allowed"])
-
-        # Simulate offline reopen from SQLite directly.
-        reopened = self.library.study_notes(self.lid)
-        self.assertIsNotNone(reopened)
-        rec = reopened["document"]["sections"][0]["reconstructions"][0]
-        self.assertEqual(rec["label"], RECONSTRUCTION_LABEL)
-        self.assertTrue(rec["structural_only"])
-        self.assertEqual(rec["mathematical_correctness"], "not_verified")
-        self.assertEqual(len(rec["steps"]), 2)
-        self.assertTrue(any(it["kind"] == "gap" for it in reopened["document"]["sections"][0]["items"]))
 
 
 if __name__ == "__main__":

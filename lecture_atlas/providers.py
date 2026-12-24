@@ -1,5 +1,6 @@
-"""Supported text-only mapping providers: ChatGPT plan OAuth, loopback local model,
-manual Claude Prompt Pack, and offline deterministic grouping.
+"""Supported text-only cloud providers: ChatGPT plan OAuth, Claude API key and the manual Claude Prompt Pack.
+
+No provider here generates locally or hears audio; the caller picks exactly one and nothing switches providers.
 """
 
 from __future__ import annotations
@@ -33,52 +34,40 @@ DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CALLBACK_PATH = "/callback"
 
+DEFAULT_ANTHROPIC_API_BASE = "https://api.anthropic.com"
+ANTHROPIC_VERSION = "2023-06-01"
+DEFAULT_CLAUDE_MODEL = "claude-opus-5-6"
+CLAUDE_MAX_OUTPUT_TOKENS = 32000
+CLAUDE_USAGE_URL = "https://console.anthropic.com/settings/usage"
+
 PROVIDER_CATALOG = (
-    {
-        "id": "local_gemma",
-        "name": "Local Gemma 4 E4B (audio + text)",
-        "auth_kind": "App-managed offline llama.cpp (no key)",
-        "cost": "$0 · 100% offline",
-        "billing_note": "Runs locally in <= 30s paired audio + transcript passes via llama-server (--offline --log-disable).",
-        "privacy_note": "Classroom voices stay on this device. No automatic model downloads or request logging.",
-        "requires_credentials": False,
-        "supports_audio": True,
-    },
     {
         "id": "chatgpt_plan",
         "name": "ChatGPT plan",
         "auth_kind": "Sign in with ChatGPT (PKCE)",
         "cost": "$0 extra on eligible plan",
-        "billing_note": "Shares ChatGPT plan allowance and may draw enabled credits. Text only (store=false).",
+        "billing_note": "Shares ChatGPT plan allowance and may draw enabled credits. Transcript text only (store=false); no audio is sent.",
         "privacy_note": "Approved prompt text goes to OpenAI Responses API with store=false. Confirm sharing permission and no prohibited children's data before sending.",
         "usage_url": DEFAULT_CHATGPT_USAGE_URL,
         "requires_credentials": True,
     },
     {
-        "id": "local_model",
-        "name": "Local model",
-        "auth_kind": "Loopback URL only (no key)",
-        "cost": "$0 · stays on device unless forwarded",
-        "billing_note": "Calls your loopback server (127.0.0.1 / localhost / ::1). Zero app fees.",
-        "privacy_note": "Loopback stays on this computer unless your local server itself forwards requests elsewhere.",
-        "requires_credentials": False,
+        "id": "claude_api",
+        "name": "Claude (API key)",
+        "auth_kind": "Anthropic API key stored in this computer's keyring",
+        "cost": "Separate Claude Console bill, estimated before each send",
+        "billing_note": "Billed per token to your Claude Console account. Atlas shows a worst-case estimate and stops above your per-lecture cap. Transcript text only; no audio is sent.",
+        "privacy_note": "Approved prompt text goes to Anthropic's Messages API. Claude subscription sign-in is not allowed in other apps, so a Console API key is used.",
+        "usage_url": CLAUDE_USAGE_URL,
+        "requires_credentials": True,
     },
     {
         "id": "prompt_pack",
         "name": "Claude Prompt Pack",
         "auth_kind": "Manual copy-paste / JSON import",
         "cost": "$0 extra · zero stored tokens",
-        "billing_note": "Uses your own Claude.ai or other chat outside this app. Stores no Claude login.",
+        "billing_note": "Uses your own Claude.ai or other chat outside this app for a plain concept map or explanations. Stores no Claude login.",
         "privacy_note": "Approved prompt is placed on your clipboard only when you click Copy. Confirm sharing permission and no prohibited children's data first.",
-        "requires_credentials": False,
-    },
-    {
-        "id": "offline",
-        "name": "Offline grouping",
-        "auth_kind": "Built-in rules (no network)",
-        "cost": "$0 · 100% offline",
-        "billing_note": "Local rule-based grouping with zero AI calls or accounts.",
-        "privacy_note": "Nothing leaves this computer.",
         "requires_credentials": False,
     },
 )
@@ -701,6 +690,8 @@ class ChatGPTPlanClient:
         preview: RedactedPreview,
         *,
         model: str,
+        require_concepts: bool = True,
+        timeout: float = 60,
     ) -> dict:
         """Call Responses API with input array, store=false, stream=true, requiring response.completed."""
         if not model or not model.strip():
@@ -728,7 +719,7 @@ class ChatGPTPlanClient:
             },
         )
         try:
-            with self.opener.open(req, timeout=60) as resp:
+            with self.opener.open(req, timeout=timeout) as resp:
                 text = parse_responses_sse_stream(resp, secrets_to_scrub=(access_token,))
         except urllib.error.HTTPError as err:
             code = err.code
@@ -750,7 +741,7 @@ class ChatGPTPlanClient:
                 secrets_to_scrub=(access_token,),
             ) from None
 
-        return _parse_json_object(text, "ChatGPT response")
+        return _parse_json_object(text, "ChatGPT response", require_concepts=require_concepts)
 
     def _get_json(self, url: str, *, bearer_token: str | None = None) -> dict:
         headers = {"Accept": "application/json"}
@@ -872,56 +863,155 @@ def parse_responses_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()
     return final
 
 
-class LocalModelClient:
-    """OpenAI-compatible loopback-only local model client (no redirects, no API key)."""
+def _claude_base_url(base_url: str | None) -> str:
+    """Only the real Anthropic host over HTTPS, or a loopback address for disposable stand-ins, may receive a key."""
+    if not base_url or base_url.rstrip("/") == DEFAULT_ANTHROPIC_API_BASE:
+        return DEFAULT_ANTHROPIC_API_BASE
+    return validate_loopback_url(base_url).rstrip("/")
 
-    def __init__(self):
+
+class ClaudeAPIClient:
+    """Anthropic Messages API over streaming SSE, text only, with no retries and no provider fallback."""
+
+    def __init__(self, base_url: str | None = None):
+        self.base_url = _claude_base_url(base_url)
         self.opener = _no_proxy_no_redirect_opener()
 
-    def map_text(self, base_url: str, model: str, preview: RedactedPreview) -> dict:
-        safe_base = validate_loopback_url(base_url)
-        url = (
-            safe_base
-            if safe_base.endswith("/chat/completions")
-            else f"{safe_base}/chat/completions"
-            if safe_base.endswith("/v1")
-            else f"{safe_base}/v1/chat/completions"
-        )
-        body = {
-            "model": model.strip() or "local-model",
-            "temperature": 0,
-            "messages": [
-                {"role": "user", "content": preview.outgoing_text},
-            ],
+    def _headers(self, api_key: str, *, accept: str) -> dict:
+        return {
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+            "Accept": accept,
         }
+
+    @staticmethod
+    def _http_message(code: int) -> str:
+        if code in (401, 403):
+            return f"Claude API key was refused (HTTP {code}). Check the key in AI Accounts."
+        if code == 429:
+            return "Claude API rate limit or spend limit reached (HTTP 429). Stopped with no automatic switching."
+        if code == 529:
+            return "Claude API is overloaded (HTTP 529). Stopped with no automatic switching; try again later."
+        return f"Claude API request stopped (HTTP {code}). No fallback ran."
+
+    def list_models(self, api_key: str) -> tuple[str, ...]:
+        """Validate a key without sending any lecture text and return the model ids it can use."""
         req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            f"{self.base_url}/v1/models?limit=100",
+            method="GET",
+            headers=self._headers(api_key, accept="application/json"),
         )
         try:
-            with self.opener.open(req, timeout=60) as resp:
+            with self.opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             code = err.code
             err.close()
-            raise ProviderError(
-                f"Local model returned HTTP {code}. No fallback provider ran.",
-                status=code,
-            ) from None
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError):
-            raise ProviderError(
-                f"Cannot reach local model at {safe_base}. Start your loopback server and retry."
-            ) from None
+            raise ProviderError(self._http_message(code), status=code, secrets_to_scrub=(api_key,)) from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError) as err:
+            raise ProviderError(f"Claude API connection failed: {err}", secrets_to_scrub=(api_key,)) from None
+        items = data.get("data") if isinstance(data, dict) else None
+        ids = tuple(
+            str(m["id"]).strip()
+            for m in (items if isinstance(items, list) else [])
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
+        )
+        if not ids:
+            raise ProviderError("Claude API returned no usable models for this key.")
+        return ids
 
+    def write_document(
+        self,
+        api_key: str,
+        preview: RedactedPreview,
+        *,
+        model: str,
+        max_tokens: int = CLAUDE_MAX_OUTPUT_TOKENS,
+        require_concepts: bool = False,
+        timeout: float = 120,
+    ) -> tuple[dict, dict]:
+        """Send exactly the approved text as one user message and return (parsed JSON, token usage)."""
+        if not model or not model.strip():
+            raise ProviderError("Select a Claude model before writing notes.")
+        body = {
+            "model": model.strip(),
+            "max_tokens": int(max_tokens),
+            "stream": True,
+            "messages": [{"role": "user", "content": preview.outgoing_text}],
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/messages",
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers=self._headers(api_key, accept="text/event-stream"),
+        )
         try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ProviderError("Local model reply did not include choices[0].message.content.") from exc
-        if not isinstance(content, str):
-            raise ProviderError("Local model reply content must be text.")
-        return _parse_json_object(content, "Local model response")
+            with self.opener.open(req, timeout=timeout) as resp:
+                text, usage = parse_claude_sse_stream(resp, secrets_to_scrub=(api_key,))
+        except urllib.error.HTTPError as err:
+            code = err.code
+            err.close()
+            raise ProviderError(self._http_message(code), status=code, secrets_to_scrub=(api_key,)) from None
+        except ProviderError as err:
+            raise ProviderError(str(err), status=err.status, secrets_to_scrub=(api_key,)) from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError) as err:
+            raise ProviderError(f"Claude API connection failed: {err}", secrets_to_scrub=(api_key,)) from None
+        return _parse_json_object(text, "Claude response", require_concepts=require_concepts), usage
+
+
+def parse_claude_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -> tuple[str, dict]:
+    """Accept Claude output only after message_stop with a natural end, never a truncated reply."""
+    chunks: list[str] = []
+    stop_reason = ""
+    stopped = False
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    for raw_line in stream:
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line.startswith("data:"):
+            continue
+        raw = line.partition(":")[2].strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise ProviderError("Malformed JSON in Claude stream. Stopped cleanly.") from exc
+        if not isinstance(data, dict):
+            raise ProviderError("Malformed event payload in Claude stream. Stopped cleanly.")
+        kind = data.get("type")
+        if kind == "error":
+            err = data.get("error")
+            detail = err.get("message") if isinstance(err, dict) else "stream error"
+            raise ProviderError(f"Claude stream stopped: {detail}", secrets_to_scrub=secrets_to_scrub)
+        if kind == "message_start":
+            msg_usage = (data.get("message") or {}).get("usage") if isinstance(data.get("message"), dict) else None
+            if isinstance(msg_usage, dict):
+                usage["input_tokens"] = int(msg_usage.get("input_tokens") or 0)
+        elif kind == "content_block_delta":
+            delta = data.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                chunks.append(delta["text"])
+        elif kind == "message_delta":
+            delta = data.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+                stop_reason = delta["stop_reason"]
+            delta_usage = data.get("usage")
+            if isinstance(delta_usage, dict):
+                usage["output_tokens"] = int(delta_usage.get("output_tokens") or 0)
+        elif kind == "message_stop":
+            stopped = True
+            break
+    if not stopped:
+        raise ProviderError("Claude stream ended before message_stop. Existing notes were kept.")
+    if stop_reason == "max_tokens":
+        raise ProviderError("Claude's reply hit the output limit and was cut off. Existing notes were kept.")
+    if stop_reason == "refusal":
+        raise ProviderError("Claude declined to write notes for this text. Existing notes were kept.")
+    text = "".join(chunks)
+    if not text.strip():
+        raise ProviderError("Claude completed without text output.")
+    return text, usage
 
 
 def export_prompt_pack(preview: RedactedPreview) -> dict:
@@ -938,7 +1028,7 @@ def parse_prompt_pack_reply(raw_json: str) -> dict:
     return _parse_json_object(raw_json, "Prompt Pack reply")
 
 
-def _parse_json_object(text: str, label: str) -> dict:
+def _parse_json_object(text: str, label: str, *, require_concepts: bool = True) -> dict:
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
@@ -951,6 +1041,8 @@ def _parse_json_object(text: str, label: str) -> dict:
         data = json.loads(stripped)
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ProviderError(f"{label} is not valid JSON.") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("concepts"), list):
+    if not isinstance(data, dict):
+        raise ProviderError(f"{label} must be a JSON object.")
+    if require_concepts and not isinstance(data.get("concepts"), list):
         raise ProviderError(f"{label} must be a JSON object with a 'concepts' list.")
     return data
