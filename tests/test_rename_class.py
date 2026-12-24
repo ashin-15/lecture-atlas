@@ -76,7 +76,7 @@ class RenameClassTests(unittest.TestCase):
         map_before = self.library.concept_map(hist["id"])
         search_before = self.library.search("freight")
         prompt_before = prepare_consent_preview(
-            self.library, hist["id"], None, provider="prompt_pack", account_id="prompt_pack"
+            self.library, hist["id"], None, provider="claude_code", account_id="claude_code"
         )
         notes_preview_before = prepare_cloud_notes_preview(
             self.library, hist["id"], None, provider="chatgpt_plan", account_id="chatgpt_plan", model="gpt-5"
@@ -119,7 +119,7 @@ class RenameClassTests(unittest.TestCase):
 
         # Outgoing consent previews and digests must not change.
         prompt_after = prepare_consent_preview(
-            reopened, hist["id"], None, provider="prompt_pack", account_id="prompt_pack"
+            reopened, hist["id"], None, provider="claude_code", account_id="claude_code"
         )
         notes_preview_after = prepare_cloud_notes_preview(
             reopened, hist["id"], None, provider="chatgpt_plan", account_id="chatgpt_plan", model="gpt-5"
@@ -244,7 +244,6 @@ class RenameClassTests(unittest.TestCase):
         desktop.delete_busy = False
         desktop.rename_busy = False
         desktop._notes_cancel = Event()
-        desktop.approved_packs = {1: {"pack_id": "p1", "prompt_text": "hello"}}
         desktop.notify = lambda event, value=None, **details: events.append((event, value, details))
 
         hist = next(c for c in self.library.catalog() if c["sample"])
@@ -265,7 +264,6 @@ class RenameClassTests(unittest.TestCase):
                 setattr(desktop, flag, None if flag == "job" else False)
                 self.assertEqual(events[0][0], "rename_error")
                 self.assertEqual(events[0][2]["status"], "busy")
-                self.assertIn(1, desktop.approved_packs)
 
         # Delete is also blocked when rename_busy is True.
         events.clear()

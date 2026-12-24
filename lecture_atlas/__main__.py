@@ -21,8 +21,7 @@ from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 from .asr import FasterWhisper
 from .cloud_notes import (
-    CLAUDE_RATES,
-    estimate_cost,
+    NOTES_PROVIDERS,
     prepare_cloud_notes_preview,
     prepare_sample_test,
     run_cloud_notes,
@@ -31,23 +30,23 @@ from .cloud_notes import (
 from .gemma_cleanup import delete_gemma_files, gemma_files_status
 from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
-from .mapper import (
-    import_prompt_pack,
-    prepare_consent_preview,
-    run_mapping,
-)
+from .local_cli import ClaudeCodeClient, CodexClient
+from .mapper import prepare_consent_preview, refresh_account_models, run_mapping
 from .providers import (
+    CLAUDE_PLAN_MODELS,
+    CLAUDE_RATES,
     DEFAULT_CLAUDE_MODEL,
     PROVIDER_CATALOG,
     ChatGPTPlanClient,
     ClaudeAPIClient,
     ProviderError,
     _start_loopback_callback,
+    estimate_cost,
     make_pkce_pair,
     provider_info,
 )
 from .server import serve
-from .vault import AccountMeta, AccountVault, scrub_secrets
+from .vault import AccountMeta, AccountVault, kept_model, scrub_secrets
 
 PROVIDER_IDS = frozenset(p["id"] for p in PROVIDER_CATALOG)
 
@@ -175,6 +174,7 @@ class Desktop:
         self.delete_busy = False
         self.rename_busy = False
         self._notes_cancel = Event()
+        self._map_cancel = Event()
         self.login_busy = False
         self.disconnect_busy = False
         self._closing = False
@@ -184,7 +184,6 @@ class Desktop:
         self._clipboard_owner = _NonPersistentClipboardOwner()
         self.selection_epoch = 0
         self._disconnect_epochs: dict[str, int] = {}
-        self.approved_packs: dict[int, dict] = {}
         self._account_executor = ThreadPoolExecutor(max_workers=1)
         self._critical_threads: set[Thread] = set()
         self._critical_lock = Lock()
@@ -341,8 +340,12 @@ class Desktop:
             self._submit_account_op(
                 self._handle_connect_claude, message.get("api_key", ""), message.get("model", "")
             )
-        elif action == "connect_prompt_pack":
-            self._submit_account_op(self._handle_connect_prompt_pack)
+        elif action == "connect_claude_code":
+            self._submit_account_op(self._handle_connect_claude_code)
+        elif action == "connect_codex":
+            self._submit_account_op(self._handle_connect_codex)
+        elif action == "refresh_models":
+            self._submit_account_op(self._handle_refresh_models, str(message.get("id", "")))
         elif action == "connect_chatgpt":
             with self._signin_lock:
                 if self.login_busy:
@@ -374,7 +377,7 @@ class Desktop:
                 self._handle_disconnect_account, str(message.get("id", ""))
             )
         elif action == "open_usage":
-            which = "claude_api" if message.get("provider") == "claude_api" else "chatgpt_plan"
+            which = message.get("provider") if message.get("provider") in PROVIDER_IDS else "chatgpt_plan"
             usage_url = provider_info(which).get("usage_url", "")
             if usage_url and not webbrowser.open(usage_url):
                 self.notify("account_error", f"Could not open browser. Visit {usage_url} to view usage.")
@@ -402,32 +405,10 @@ class Desktop:
                 )
                 return
             self.map_busy = True
+            self._map_cancel = Event()
             self._start_critical_thread(self._handle_run_map, message)
-        elif action == "import_prompt_pack":
-            if self.map_busy or self.notes_busy or self.delete_busy or self.rename_busy:
-                self.notify(
-                    "pack_error",
-                    "A mapping, notes, rename or deletion operation is already running.",
-                    lecture=message.get("lecture"),
-                    request_id=message.get("request_id"),
-                )
-                return
-            self.map_busy = True
-            Thread(target=self._handle_import_prompt_pack, args=(message,), daemon=True).start()
-        elif action == "copy_pack":
-            self._handle_copy_pack(message.get("lecture"), message.get("pack_id", ""))
-        elif action == "clear_pack":
-            try:
-                lid = int(message.get("lecture"))
-            except (TypeError, ValueError):
-                return
-            pack_id = str(message.get("pack_id", ""))
-            if not pack_id:
-                return
-            existing = self.approved_packs.get(lid)
-            if existing and existing.get("pack_id") == pack_id:
-                self.approved_packs.pop(lid, None)
-
+        elif action == "cancel_map":
+            self._map_cancel.set()
     def _submit_account_op(self, fn, *args):
         self._account_executor.submit(fn, *args)
 
@@ -467,7 +448,7 @@ class Desktop:
         if self.job:
             return "Wait for the current import and transcription to finish before deleting a class."
         if self.map_busy:
-            return "Wait for mapping or Prompt Pack validation to finish before deleting a class."
+            return "Wait for mapping to finish before deleting a class."
         if self.notes_busy:
             return "Wait for study notes generation or cancellation to finish before deleting a class."
         return None
@@ -480,7 +461,7 @@ class Desktop:
         if self.job:
             return "Wait for the current import and transcription to finish before renaming a class."
         if self.map_busy:
-            return "Wait for mapping or Prompt Pack validation to finish before renaming a class."
+            return "Wait for mapping to finish before renaming a class."
         if self.notes_busy:
             return "Wait for study notes generation or cancellation to finish before renaming a class."
         return None
@@ -488,10 +469,6 @@ class Desktop:
     def _idle_finish_rename(self, event, value=None, **details):
         def _deliver():
             self.rename_busy = False
-            if event == "lecture_renamed":
-                lid = details.get("lecture")
-                if lid is not None:
-                    self.approved_packs.pop(lid, None)
             self.notify(event, value, **details)
             return False
 
@@ -635,10 +612,6 @@ class Desktop:
     def _idle_finish_delete(self, event, value=None, **details):
         def _deliver():
             self.delete_busy = False
-            if event == "lecture_deleted":
-                lid = details.get("lecture")
-                if lid is not None:
-                    self.approved_packs.pop(lid, None)
             self.notify(event, value, **details)
             return False
 
@@ -758,7 +731,7 @@ class Desktop:
             else:
                 chosen = self.vault.get_account(str(account_id))
                 if chosen and chosen.provider not in PROVIDER_IDS:
-                    raise ValueError("This account type was retired. Choose ChatGPT plan or Claude instead.")
+                    raise ValueError("This account type was retired. Choose one listed in AI Accounts instead.")
                 self.vault.select(str(account_id))
             self._idle_notify_accounts()
         except (ValueError, OSError) as error:
@@ -795,6 +768,8 @@ class Desktop:
                     usage_note="Billed by Anthropic to your API key",
                     available_models=tuple(models),
                     model=chosen,
+                    model_names={model: model for model in models},
+                    models_fetched_at=time.time(),
                 ),
                 {"api_key": key},
                 select=True,
@@ -805,6 +780,67 @@ class Desktop:
         except (ProviderError, ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error), (key,) if key else ()))
 
+    def _save_program_account(self, provider: str, names: dict[str, str], usage_note: str, default: str):
+        """Claude Code and Codex keep their own sign-in, so only the account's details are saved."""
+        info = provider_info(provider)
+        current = self.vault.get_account(provider)
+        chosen = kept_model(current.model if current else "", names, default)
+        self.selection_epoch += 1
+        self.vault.upsert_account(
+            AccountMeta(
+                id=provider,
+                provider=provider,
+                label=info["name"],
+                status="connected",
+                billing_note=info["billing_note"],
+                usage_note=usage_note,
+                available_models=tuple(names),
+                model=chosen,
+                model_names=names,
+                models_fetched_at=time.time(),
+            ),
+            select=True,
+        )
+        self._idle_notify_accounts()
+
+    def _handle_connect_claude_code(self):
+        try:
+            plan = ClaudeCodeClient().plan()
+            self._save_program_account(
+                "claude_code", dict(CLAUDE_PLAN_MODELS), f"Claude {plan} plan", DEFAULT_CLAUDE_MODEL
+            )
+            self._idle_notify("account_notice", "Claude Code is signed in with your Claude plan. Nothing was sent from a lecture.")
+        except (ProviderError, ValueError, OSError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+
+    def _handle_connect_codex(self):
+        try:
+            plan, names = CodexClient().account_and_models()
+            self._save_program_account("codex", names, f"ChatGPT {plan} plan", next(iter(names)))
+            self._idle_notify("account_notice", "Codex is signed in with ChatGPT. Nothing was sent from a lecture.")
+        except (ProviderError, ValueError, OSError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+
+    def _handle_refresh_models(self, account_id: str):
+        try:
+            account = self.vault.get_account(account_id)
+            if not account:
+                raise ValueError("That account is no longer connected.")
+            refreshed = refresh_account_models(
+                self.vault, account, chatgpt_config=self.chatgpt_config, claude_base_url=self.claude_base_url
+            )
+            gone = bool(account.model) and refreshed.model != account.model
+            self._idle_notify(
+                "account_notice",
+                f"Model list refreshed. {account.model} is no longer listed, so choose another model."
+                if gone
+                else "Model list refreshed.",
+            )
+        except (ProviderError, ValueError, OSError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+        finally:
+            self._idle_notify_accounts()
+
     def _handle_delete_gemma_files(self):
         try:
             if self.notes_busy:
@@ -814,25 +850,6 @@ class Desktop:
             self.notify("account_notice", f"Deleted downloaded Gemma files ({freed / 1e9:.2f} GB freed).")
         except (ValueError, OSError) as error:
             self.notify("account_error", scrub_secrets(str(error)))
-
-    def _handle_connect_prompt_pack(self):
-        try:
-            info = provider_info("prompt_pack")
-            self.selection_epoch += 1
-            self.vault.upsert_account(
-                AccountMeta(
-                    id="prompt_pack",
-                    provider="prompt_pack",
-                    label=info["name"],
-                    status="connected",
-                    billing_note=info["billing_note"],
-                    usage_note=info["auth_kind"],
-                ),
-                select=True,
-            )
-            self._idle_notify_accounts()
-        except (ValueError, OSError) as error:
-            self._idle_notify("account_error", scrub_secrets(str(error)))
 
     def _next_signin_seq(self) -> int:
         with self._signin_lock:
@@ -1169,11 +1186,7 @@ class Desktop:
                     current = self.vault.get_account(account_id)
                     if existing_id and not current:
                         return "discarded"
-                    chosen_model = (
-                        current.model
-                        if current and current.model in models
-                        else models[0]
-                    )
+                    chosen_model = kept_model(current.model if current else "", models, next(iter(models)))
                     label_id = identity["email"] or identity["name"] or identity["sub"][:12]
                     tag = _distinct_client_tag(issued_client_id)
                     should_select = self.selection_epoch == start_epoch
@@ -1188,8 +1201,10 @@ class Desktop:
                             identity=label_id,
                             client_id=issued_client_id,
                             scopes=identity["scopes"],
-                            available_models=models,
+                            available_models=tuple(models),
                             model=chosen_model,
+                            model_names=models,
+                            models_fetched_at=time.time(),
                             expires_at=identity["expires_at"],
                         ),
                         secret_payload=secret_record,
@@ -1253,8 +1268,8 @@ class Desktop:
     def _handle_preview_sample_test(self, message: dict):
         try:
             account = self.vault.get_account(str(message.get("account_id", "")))
-            if not account or account.provider not in ("chatgpt_plan", "claude_api"):
-                raise ValueError("Connect ChatGPT plan or Claude first.")
+            if not account or account.provider not in NOTES_PROVIDERS:
+                raise ValueError("Connect an account in AI Accounts first.")
             preview = prepare_sample_test(account)
             estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
             short = f"worst case ${estimate['worst_case_usd']:.2f}" if estimate["billable"] else "no separate bill"
@@ -1402,24 +1417,12 @@ class Desktop:
                 expected_model=str(message.get("expected_model", "")),
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
                 include_explanations=bool(message.get("include_explanations", False)),
+                max_cost_usd=message.get("max_cost_usd"),
+                chatgpt_config=self.chatgpt_config,
+                claude_base_url=self.claude_base_url,
+                cancel_event=self._map_cancel,
             )
-            if isinstance(result, dict) and result.get("kind") == "prompt_pack":
-                pack = dict(result["pack"])
-                pack["pack_id"] = secrets.token_hex(8)
-                self.approved_packs[lecture_id] = pack
-                self._idle_notify(
-                    "prompt_pack_ready",
-                    pack,
-                    lecture=lecture_id,
-                    request_id=req_id,
-                )
-            else:
-                self._idle_notify(
-                    "mapped",
-                    result,
-                    lecture=lecture_id,
-                    request_id=req_id,
-                )
+            self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id)
         except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
             self._idle_notify(
                 "map_error",
@@ -1428,61 +1431,6 @@ class Desktop:
                 request_id=req_id,
             )
             self._idle_notify_accounts()
-        finally:
-            self.map_busy = False
-
-    def _handle_copy_pack(self, lecture_id, pack_id: str):
-        if self.delete_busy or self.rename_busy:
-            self.notify("pack_error", "Wait for the current class change to finish before copying.")
-            return
-        try:
-            lid = int(lecture_id)
-        except (TypeError, ValueError):
-            self.notify("pack_error", "Open an approved Prompt Pack for this lecture before copying.")
-            return
-        if not pack_id:
-            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.", lecture=lid)
-            return
-        pack = self.approved_packs.get(lid)
-        if not pack or not pack.get("prompt_text") or pack.get("pack_id") != pack_id:
-            self.notify("pack_error", "No approved Prompt Pack exists for this lecture. Review and approve first.", lecture=lid, pack_id=pack_id)
-            return
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(str(pack["prompt_text"]), -1)
-        clipboard.store()
-        self.notify("copied", lecture=lid, pack_id=pack["pack_id"])
-
-    def _handle_import_prompt_pack(self, message: dict):
-        lecture_id = None
-        req_id = message.get("request_id")
-        pack_id = str(message.get("pack_id", ""))
-        try:
-            lecture_id = int(message["lecture"])
-            server_sha = ""
-            pack = None
-            if pack_id:
-                candidate = self.approved_packs.get(lecture_id)
-                if not candidate or candidate.get("pack_id") != pack_id:
-                    raise ValueError("This Prompt Pack is no longer active for this lecture.")
-                pack = candidate
-                server_sha = str(candidate["consent_sha256"])
-            result = import_prompt_pack(
-                self.library,
-                lecture_id,
-                str(message.get("raw_json", "")),
-                server_consent_sha256=server_sha,
-            )
-            if pack:
-                self.approved_packs.pop(lecture_id, None)
-            self._idle_notify("mapped", result, lecture=lecture_id, request_id=req_id, source="pack_import")
-        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
-            self._idle_notify(
-                "pack_error",
-                scrub_secrets(str(error)),
-                lecture=lecture_id,
-                request_id=req_id,
-                pack_id=pack_id,
-            )
         finally:
             self.map_busy = False
 
@@ -1528,6 +1476,9 @@ class Desktop:
         notes_cancel = getattr(self, "_notes_cancel", None)
         if notes_cancel is not None:
             notes_cancel.set()
+        map_cancel = getattr(self, "_map_cancel", None)
+        if map_cancel is not None:
+            map_cancel.set()
         if self.import_thread and self.import_thread.is_alive():
             self.import_thread.join(timeout=5.0)
         self._account_executor.shutdown(wait=True, cancel_futures=False)

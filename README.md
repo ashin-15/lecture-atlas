@@ -1,6 +1,6 @@
 # Lecture Atlas
 
-Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library and audio transcription on the device. Optional cloud study notes and concept maps are written by one selected provider, a ChatGPT plan or a Claude API key, from approved transcript text only; a manual Claude Prompt Pack remains for plain maps.
+Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library and audio transcription on the device. Optional cloud study notes and concept maps are written by one selected provider (your Claude plan or a Claude API key, or a ChatGPT plan) from approved transcript text only.
 
 ## Install for one user (Linux x86-64)
 
@@ -14,7 +14,7 @@ Run from this folder using **system Python**, not the speech environment:
 python3 -m lecture_atlas
 ```
 
-Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader and manual Prompt Pack work without it. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
+Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader works without it. The Claude plan and Codex options need the Claude Code or Codex program, installed and signed in by you. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
 
 - Select a dated lecture under **Courses**. Toggle either side panel to give the reader more space.
 - Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** to listen, or drag the time slider. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
@@ -25,8 +25,14 @@ Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 
 
 Audio is transcribed on this computer with local Whisper, and audio is never sent anywhere. The app does no listening in the cloud. Open a lecture and choose **Create study notes** (or **Map**). One selected provider then writes the whole document, including the concept map, from the approved transcript text in a single request:
 
-- **ChatGPT plan:** Sign in with ChatGPT (PKCE, `store=false`, text only). It uses your plan allowance and has no separate bill.
-- **Claude:** Paste an Anthropic API key under **AI Accounts**. The key is checked against the model list (no lecture text), is stored only in the system keyring (if the keyring is unavailable the key is not saved and the app says so, it never falls back to a plain file), and is sent only to Anthropic. Claude is billed by Anthropic per token, and only models with a verified price can be used. The notes dialog shows a worst-case estimate (input counted at one token per byte, output at the full limit) and a per-lecture cap (default $3); a request whose worst case is above the cap is refused before anything leaves the computer. **Test with bundled sample** in **AI Accounts** sends only a bundled sample chapter to the selected provider, after showing its cost, and saves nothing.
+- **Claude plan (Claude Code):** The app runs the `claude` program on this computer, so it uses your Claude plan's usage limits and has no separate bill (extra usage is billed only if you turned it on). Install Claude Code and sign in to it with your Claude account first. It is run with no tools, no settings files and no saved session, and with API keys and cloud settings removed from its environment, so it cannot quietly bill something else. Signed out, or signed in with an API key or a cloud provider, it is refused before any text is sent. Choose Opus 5.6, Sonnet 5.6 or Haiku 5.5.
+- **ChatGPT plan:** Sign in with ChatGPT (PKCE, `store=false`, text only). It uses your plan allowance and has no separate bill. OpenAI decides which accounts and plans may share their plan with another app; if yours may not, the app says so.
+- **ChatGPT plan (Codex):** The app runs the `codex` program on this computer, signed in with ChatGPT. It is run in an empty temporary folder with its tools turned off, and a reply that used any tool is thrown away. Codex still sends your global `~/.codex/AGENTS.md` instructions, if you have that file, together with the lecture text; the review dialog says so.
+- **Claude (API key):** Paste an Anthropic API key under **AI Accounts**. The key is checked against the model list (no lecture text), is stored only in the system keyring (if the keyring is unavailable the key is not saved and the app says so, it never falls back to a plain file), and is sent only to Anthropic. Claude is billed by Anthropic per token, and only models with a verified price can be used. The dialog shows a worst-case estimate (input counted at one token per byte, output at the full limit) and a per-lecture cap (default $3); a request whose worst case is above the cap is refused before anything leaves the computer.
+
+**Who receives the text:** Anthropic for the two Claude options, OpenAI for the two ChatGPT options. On a Claude plan, Anthropic keeps it 30 days, or 5 years if you allow model improvement in your Claude settings; Claude Code also adds short details of its own, such as the date, your operating system and possibly your account email. With an API key, your Console organization's retention terms apply. For ChatGPT, your data controls apply.
+
+**Models:** The model lists show what your account lists, with **Refresh models** in **AI Accounts**. If the model you chose is no longer listed, the app stops and asks you to choose again; it never switches for you. **Test with bundled sample** sends only a bundled sample chapter to the selected provider and saves nothing.
 
 There is no second stage, no automatic switching and no local generation. The app never falls back to another provider.
 
@@ -38,16 +44,13 @@ The provider returns a structured document that the app checks against the real 
 
 Local Gemma, offline excerpts and local-model generation are retired. Existing files are never removed automatically. If you downloaded Gemma earlier, **AI Accounts** shows a **Delete downloaded Gemma files** button that removes the model files and their settings only after you click it twice to confirm.
 
-## Plain concept map and Prompt Pack
+## Plain concept map
 
-The older plain concept map and Explanation view remain, reached from **Plain map or Prompt Pack…**. **AI Accounts** has:
+The older plain concept map and Explanation view remain, reached from **Plain map…**, and use the same four options. A running request can be stopped with **Cancel mapping**.
 
-- **ChatGPT plan** as above.
-- **Claude Prompt Pack:** Manual export and JSON reply import. Stores zero credentials and makes no network calls. **Copy prompt** places only the approved prompt text on your clipboard.
+OpenAI Platform and Gemini keys, keys found in environment variables or in other programs' files, and automatic provider switching are not supported. Lecture Atlas never opens another program's sign-in files. The manual Claude Prompt Pack has been removed; maps you saved with it still open, and its account entry stays listed as retired.
 
-Claude by API key is used only for study notes. OpenAI Platform and Gemini keys, Claude subscription login, inherited credentials from other apps or environment variables, and automatic provider switching are not supported. Accounts of retired types stay listed but cannot be selected.
-
-Before any send or Prompt Pack export, the review dialog shows the destination, model, billing note, redaction toggles, the exact final prompt text and a SHA-256 digest, and requires confirming you have permission to share the text and that it excludes prohibited children's information.
+Before any send, the review dialog shows the destination, model, billing note, redaction toggles, the exact final prompt text and a SHA-256 digest, and requires confirming you have permission to share the text and that it excludes prohibited children's information.
 
 Every mapped concept, span, qualification and gap is checked against real lecture passages. Quotes must match verbatim (case- and symbol-sensitive), timestamps must fall inside real passage and recording bounds, qualifications must not precede their source passage, and gaps must cite supported gap evidence. Flagged links stay visibly marked and disabled for seeking; malformed JSON never overwrites a saved map.
 
@@ -67,7 +70,7 @@ Speech recognition can be wrong. Check uncertain wording against the audio. The 
 
 ## Local data
 
-The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. Claude API keys are kept only in the OS keyring. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
+The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. Claude API keys are kept only in the OS keyring. The Claude Code and Codex options store no sign-in here; those programs keep their own. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
 
 ## Checks
 
@@ -75,7 +78,7 @@ The library lives in `lecture-atlas` under the XDG data directory (normally `~/.
 python3 -m unittest discover -s tests -v
 ```
 
-Running the full suite requires the Python `cryptography` package (used by `tests/test_mapper.py` to test RS256/ES256 ID-token verification). Tests use disposable libraries, mock RSA/EC-signed OAuth/JWKS and Responses SSE servers over loopback, loopback ChatGPT and Claude stand-in servers, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.
+Running the full suite requires the Python `cryptography` package (used by `tests/test_mapper.py` to test RS256/ES256 ID-token verification). Tests use disposable libraries, mock RSA/EC-signed OAuth/JWKS and Responses SSE servers over loopback, loopback ChatGPT and Claude stand-in servers, stand-in `claude` and `codex` programs, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.
 
 ## Checks and releases
 

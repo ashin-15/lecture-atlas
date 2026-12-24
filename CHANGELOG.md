@@ -10,6 +10,28 @@ approved.
 
 ## [Unreleased]
 
+### Breaking
+
+- The manual Claude Prompt Pack is removed, along with its export and reply import. Maps saved with it
+  still open. Choose another option in AI Accounts for new maps.
+
+### Added
+
+- Claude on your own Claude plan, through the installed Claude Code, writes the study document and the
+  plain map. Text goes to Anthropic, which keeps it 30 days, or 5 years if you allow model
+  improvement in your Claude settings.
+- A ChatGPT plan can also be used through the installed Codex, signed in with ChatGPT. Text goes to
+  OpenAI, together with your global Codex instructions file if you have one.
+- The Claude API key option also writes the plain map, under the same spending cap.
+- Model lists show what your account really lists, with names and a Refresh models button. A chosen
+  model that is withdrawn is reported and never swapped for another.
+- A plain map or a sample test can be cancelled while it runs.
+
+### Changed
+
+- A refused ChatGPT plan request says why where OpenAI gives a reason, and keeps only the error code.
+  Free and other plans are not ruled out in advance; OpenAI decides which accounts may share their plan.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

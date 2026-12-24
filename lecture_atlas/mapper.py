@@ -1,4 +1,4 @@
-"""Strict source-link validation, concept-map checks and legacy plain-map orchestration."""
+"""Strict source-link validation, concept-map checks, the one send per approval and plain-map orchestration."""
 
 from __future__ import annotations
 
@@ -6,14 +6,18 @@ import math
 import re
 import time
 
+from .local_cli import ClaudeCodeClient, CodexClient
 from .models import Passage, annotate
 from .providers import (
+    CLAUDE_PLAN_MODELS,
+    CLAUDE_RATES,
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
     ChatGPTPlanClient,
+    ClaudeAPIClient,
     ProviderError,
-    export_prompt_pack,
-    parse_prompt_pack_reply,
+    check_cap,
+    parse_model_json,
 )
 from .reconstruction import (
     RECONSTRUCTION_LABEL,
@@ -368,7 +372,6 @@ def validate_concept_map(
     seconds: float | None,
     *,
     reject_empty: bool = False,
-    reject_unverified: bool = False,
     default_attribution: str = "paraphrase",
 ) -> dict:
     """Validate every concept node, source span, qualification order, and gap support."""
@@ -535,10 +538,6 @@ def validate_concept_map(
             node_record["steps"] = cleaned_steps
         nodes.append(node_record)
 
-    if reject_unverified and flagged_nodes > 0:
-        first_issue = next((n["issues"][0] for n in nodes if n["issues"]), "Unverified source link.")
-        raise ValueError(f"Rejected Prompt Pack reply: {first_issue} Existing map was kept.")
-
     return {
         "nodes": nodes,
         "verified_count": verified_nodes,
@@ -618,6 +617,96 @@ def _ensure_chatgpt_token(
         return str(secret["access_token"])
 
 
+MODELS_TTL_SECONDS = 3600
+
+
+def list_account_models(vault: AccountVault, account, *, chatgpt_config=None, claude_base_url=None) -> dict[str, str]:
+    """Ask the account what it can use now, as {model: display name}. No lecture text leaves."""
+    if account.provider == "claude_code":
+        ClaudeCodeClient().plan()
+        return dict(CLAUDE_PLAN_MODELS)
+    if account.provider == "codex":
+        return CodexClient().account_and_models()[1]
+    if account.provider == "chatgpt_plan":
+        client = ChatGPTPlanClient(chatgpt_config)
+        return client.fetch_models(_ensure_chatgpt_token(vault, account, client))
+    if account.provider == "claude_api":
+        api_key = str((vault.get_secret(account.id) or {}).get("api_key", ""))
+        if not api_key:
+            raise ProviderError("The Claude API key is missing. Add it again in AI Accounts.")
+        names = {model: model for model in ClaudeAPIClient(claude_base_url).list_models(api_key) if model in CLAUDE_RATES}
+        if not names:
+            raise ProviderError("This key lists no Claude model with a verified price.")
+        return names
+    raise ValueError("This account has no model list.")
+
+
+def refresh_account_models(vault: AccountVault, account, **endpoints):
+    """Save the account's current model list. A chosen model that is gone is cleared, never swapped for another."""
+    names = list_account_models(vault, account, **endpoints)
+    return vault.update_models(account.id, names, fetched_at=time.time())
+
+
+def require_listed_model(vault: AccountVault, account, **endpoints):
+    """Before a send, re-read a stale plan model list so a withdrawn model is reported before any text leaves."""
+    if account.provider in ("chatgpt_plan", "codex") and time.time() - account.models_fetched_at > MODELS_TTL_SECONDS:
+        refreshed = refresh_account_models(vault, account, **endpoints)
+        if refreshed.model != account.model:
+            raise ProviderError(
+                f"The model you chose ({account.model}) is no longer listed for this account. "
+                "Choose a model in AI Accounts, then review again. Nothing was sent."
+            )
+        return refreshed
+    if not account.model:
+        raise ValueError("Choose a model for this account in AI Accounts first.")
+    return account
+
+
+def send_approved_text(
+    vault: AccountVault,
+    account,
+    preview: RedactedPreview,
+    *,
+    require_concepts: bool,
+    chatgpt_config: ChatGPTAuthConfig | None = None,
+    claude_base_url: str | None = None,
+    cancel_event=None,
+) -> tuple[dict, dict | None, str]:
+    """The one request to the one selected account. Returns (parsed JSON, billed token usage, model that replied)."""
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ValueError("Cancelled before sending. Existing notes were kept.")
+
+    try:
+        account = require_listed_model(vault, account, chatgpt_config=chatgpt_config, claude_base_url=claude_base_url)
+        check_cancel()
+        if account.provider == "claude_code":
+            text, replied = ClaudeCodeClient().write(preview, model=account.model, cancel_event=cancel_event)
+            return parse_model_json(text, "Claude reply", require_concepts=require_concepts), None, replied
+        if account.provider == "codex":
+            text, replied = CodexClient().write(preview, model=account.model, cancel_event=cancel_event)
+            return parse_model_json(text, "Codex reply", require_concepts=require_concepts), None, replied
+        if account.provider == "chatgpt_plan":
+            client = ChatGPTPlanClient(chatgpt_config)
+            token = _ensure_chatgpt_token(vault, account, client)
+            check_cancel()
+            raw = client.map_text_sse(token, preview, model=account.model, require_concepts=require_concepts, timeout=180)
+            return raw, None, account.model
+        if account.provider == "claude_api":
+            api_key = str((vault.get_secret(account.id) or {}).get("api_key", ""))
+            if not api_key:
+                raise ProviderError("The Claude API key is missing. Add it again in AI Accounts.")
+            check_cancel()
+            raw, usage = ClaudeAPIClient(claude_base_url).write_document(
+                api_key, preview, model=account.model, require_concepts=require_concepts
+            )
+            return raw, usage, account.model
+    except ProviderError as err:
+        vault.record_error(account.id, str(err))
+        raise
+    raise ValueError("This account cannot send text. Choose another option in AI Accounts.")
+
+
 def run_mapping(
     library,
     vault: AccountVault,
@@ -630,7 +719,10 @@ def run_mapping(
     expected_endpoint: str = "",
     expected_model: str = "",
     sharing_confirmed: bool = False,
+    max_cost_usd: object = None,
     chatgpt_config: ChatGPTAuthConfig | None = None,
+    claude_base_url: str | None = None,
+    cancel_event=None,
     include_explanations: bool = False,
 ) -> dict:
     """Execute one explicit mapping action bound to the previewed destination and payload."""
@@ -660,70 +752,39 @@ def run_mapping(
     )
 
     if not account_id:
-        raise ValueError("Select ChatGPT plan, Claude or a Prompt Pack first.")
+        raise ValueError("Connect and select an account in AI Accounts first.")
 
     account = vault.get_account(account_id)
     if not account:
         raise ValueError("Selected account is no longer connected. Choose another option.")
     if account.provider != expected_provider:
         raise ValueError("Selected provider changed after preview. Review and approve again.")
-    if account.provider == "chatgpt_plan" and (not expected_model or account.model != expected_model):
+    if not expected_model or account.model != expected_model:
         raise ValueError("Selected model changed after preview. Review and approve again.")
-
-    if account.provider in ("chatgpt_plan", "prompt_pack") and not sharing_confirmed:
+    if not sharing_confirmed:
         raise ValueError(
             "Confirm you have permission to share this text and that it excludes prohibited children's data."
         )
+    check_cap(account.provider, account.model, preview.outgoing_text, max_cost_usd)
 
-    if account.provider == "prompt_pack":
-        return {"kind": "prompt_pack", "pack": export_prompt_pack(preview)}
-
-    if account.provider == "chatgpt_plan":
-        client = ChatGPTPlanClient(chatgpt_config)
-        try:
-            access_token = _ensure_chatgpt_token(vault, account, client)
-            raw = client.map_text_sse(access_token, preview, model=account.model)
-        except ProviderError as err:
-            vault.record_error(account.id, str(err))
-            raise
-        validated = validate_concept_map(raw, passages, lecture.get("seconds"), reject_empty=True)
-        vault.clear_error(account.id)
-        return library.save_concept_map(
-            lecture_id,
-            provider="chatgpt_plan",
-            model=account.model,
-            consent_sha256=preview.sha256,
-            data=validated,
-        )
-
-    raise ValueError("This account writes the full study notes. Use Map in the header to run it, or choose ChatGPT plan or Prompt Pack for a plain map.")
-
-
-def import_prompt_pack(
-    library,
-    lecture_id: int,
-    raw_json: str,
-    *,
-    server_consent_sha256: str = "",
-) -> dict:
-    """Validate and save a manually pasted Prompt Pack reply; reject fabricated links before save."""
-    lecture = library.get_lecture(lecture_id)
-    if not lecture:
-        raise ValueError("Lecture not found.")
-    passages = library.passages(lecture_id)
-    raw = parse_prompt_pack_reply(raw_json)
-    validated = validate_concept_map(
-        raw,
-        passages,
-        lecture.get("seconds"),
-        reject_empty=True,
-        reject_unverified=True,
+    raw, _, replied = send_approved_text(
+        vault,
+        account,
+        preview,
+        require_concepts=True,
+        chatgpt_config=chatgpt_config,
+        claude_base_url=claude_base_url,
+        cancel_event=cancel_event,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        raise ValueError("Cancelled after the request was sent. The existing map was kept.")
+    validated = validate_concept_map(raw, passages, lecture.get("seconds"), reject_empty=True)
+    vault.clear_error(account.id)
     return library.save_concept_map(
         lecture_id,
-        provider="prompt_pack",
-        model="manual-import",
-        consent_sha256=server_consent_sha256,
+        provider=account.provider,
+        model=replied,
+        consent_sha256=preview.sha256,
         data=validated,
     )
 

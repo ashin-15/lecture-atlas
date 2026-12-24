@@ -6,7 +6,6 @@ const seek = $('#seek');
 const importDialog = $('#import-dialog');
 const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
-const packDialog = $('#pack-dialog');
 const notesConsentDialog = $('#notes-consent-dialog');
 const renameDialog = $('#rename-dialog');
 const renameForm = $('#rename-form');
@@ -23,8 +22,7 @@ let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, ret
 const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
 let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
-let mapRequest = 0, activeModelRequest = null, activePackImportRequest = null;
-let activePackLecture = null, activePackId = '', packDialogGen = 0;
+let mapRequest = 0, activeModelRequest = null;
 let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0, deleteReturnFocusId = '';
 let renameBusy = false, renameTarget = null, activeRenameRequest = null, renameRequestSeq = 0, renameReturnFocusId = '';
 let importBusy = false, loginBusy = false, navEpoch = 0;
@@ -80,7 +78,8 @@ function notice(message, error = false, busy = false) {
   $('#notice').hidden = !message;
   $('#notice').classList.toggle('error', error);
   $('#notice span').textContent = message;
-  $('#notice button').hidden = busy;
+  $('#notice-dismiss').hidden = busy;
+  $('#notice-cancel').hidden = !(message && busy && activeModelRequest != null);
 }
 
 function dialogFeedback(selector, message, error = false) {
@@ -148,12 +147,16 @@ function updateAccountChip() {
     chip.textContent = 'No account';
     return;
   }
-  const short = acct.retired ? 'Retired account' : {
-    chatgpt_plan: acct.model ? `ChatGPT · ${acct.model}` : 'ChatGPT',
-    claude_api: acct.model ? `Claude · ${acct.model}` : 'Claude',
-    prompt_pack: 'Prompt Pack',
-  }[acct.provider] || acct.label;
-  chip.textContent = short;
+  const name = { claude_code: 'Claude plan', chatgpt_plan: 'ChatGPT', codex: 'Codex', claude_api: 'Claude' }[acct.provider];
+  if (acct.retired || !name) {
+    chip.textContent = acct.retired ? 'Retired account' : acct.label;
+    return;
+  }
+  chip.textContent = acct.model ? `${name} · ${modelName(acct)}` : name;
+}
+
+function modelName(acct, slug = acct.model) {
+  return acct.model_names?.[slug] || slug;
 }
 
 function formatBytes(bytes) {
@@ -238,10 +241,15 @@ function renderProviderGrid() {
         send({ action: 'connect_claude', api_key: key, model: '' });
       };
       card.append(keyLabel, btn);
-    } else if (entry.id === 'prompt_pack') {
-      const btn = element('button', 'Use manual Prompt Pack');
+    } else if (entry.id === 'claude_code' || entry.id === 'codex') {
+      const program = entry.id === 'codex' ? 'Codex' : 'Claude Code';
+      const btn = element('button', `Use my signed-in ${program}`);
       btn.type = 'button';
-      btn.onclick = () => send({ action: 'connect_prompt_pack' });
+      btn.id = `connect-${entry.id}`;
+      btn.onclick = () => {
+        dialogFeedback('#account-feedback', `Asking ${program} whether it is signed in. No lecture text is sent.`, false);
+        send({ action: `connect_${entry.id}` });
+      };
       card.append(btn);
     }
     return card;
@@ -249,9 +257,20 @@ function renderProviderGrid() {
 }
 
 let sampleTest = null;
+let sampleRunning = false;
 
 // Two clicks: the first shows what the bundled sample test would cost, the second sends it. No lecture of yours is read or changed.
 function sampleTestButton(acct) {
+  if (sampleRunning) {
+    const cancel = element('button', 'Cancel test');
+    cancel.type = 'button';
+    cancel.id = 'cancel-sample-test';
+    cancel.onclick = () => {
+      cancel.disabled = true;
+      send({ action: 'cancel_notes' });
+    };
+    return cancel;
+  }
   const armed = sampleTest && sampleTest.account_id === acct.id && sampleTest.sha256;
   const btn = element('button', armed ? `Send bundled sample (${sampleTest.cost}) · click to confirm` : 'Test with bundled sample');
   btn.type = 'button';
@@ -265,9 +284,10 @@ function sampleTestButton(acct) {
     }
     const approved = sampleTest;
     sampleTest = null;
-    btn.disabled = true;
+    sampleRunning = true;
     dialogFeedback('#account-feedback', 'Sending the bundled sample to your selected provider…', false);
     send({ action: 'run_sample_test', account_id: approved.account_id, approved_sha256: approved.sha256, max_cost_usd: '' });
+    renderAccounts();
   };
   return btn;
 }
@@ -280,7 +300,7 @@ function renderAccounts() {
 
   const list = $('#account-list');
   if (!accountState.accounts.length) {
-    list.replaceChildren(element('p', 'No account connected or selected. Pick ChatGPT plan or Claude below to write study notes.', 'empty-note'));
+    list.replaceChildren(element('p', 'No account connected or selected. Pick a ChatGPT plan or Claude below to write study notes.', 'empty-note'));
     return;
   }
   list.replaceChildren(...accountState.accounts.map(acct => {
@@ -294,15 +314,15 @@ function renderAccounts() {
     if (acct.available_models && acct.available_models.length) {
       const selWrap = element('label', 'Model: ', 'inline-select');
       const sel = element('select');
+      if (!acct.model) sel.append(new Option('Choose a model', '', true, true));
       acct.available_models.forEach(slug => {
-        const opt = new Option(slug, slug, false, slug === acct.model);
-        sel.append(opt);
+        sel.append(new Option(modelName(acct, slug), slug, false, slug === acct.model));
       });
-      sel.onchange = () => send({ action: 'select_model', id: acct.id, model: sel.value });
+      sel.onchange = () => { if (sel.value) send({ action: 'select_model', id: acct.id, model: sel.value }); };
       selWrap.append(sel);
       info.append(selWrap);
     }
-    if (acct.retired) info.append(element('small', 'Retired: this account type is no longer used. Choose ChatGPT plan or Claude.', 'warn-text'));
+    if (acct.retired) info.append(element('small', 'Retired: this account type is no longer used. Choose one of the options below.', 'warn-text'));
     if (acct.last_error) info.append(element('small', acct.last_error, 'warn-text'));
 
     const actions = element('div', null, 'account-actions');
@@ -321,11 +341,20 @@ function renderAccounts() {
       usageBtn.onclick = () => send({ action: 'open_usage', provider: 'chatgpt_plan' });
       actions.append(reconBtn, usageBtn);
     }
-    if (acct.provider === 'claude_api') {
+    if (['claude_code', 'codex', 'claude_api'].includes(acct.provider)) {
       const usageBtn = element('button', 'Usage');
       usageBtn.type = 'button';
-      usageBtn.onclick = () => send({ action: 'open_usage', provider: 'claude_api' });
+      usageBtn.onclick = () => send({ action: 'open_usage', provider: acct.provider });
       actions.append(usageBtn);
+    }
+    if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired) {
+      const refreshBtn = element('button', 'Refresh models');
+      refreshBtn.type = 'button';
+      refreshBtn.onclick = () => {
+        dialogFeedback('#account-feedback', 'Asking the account which models it can use. No lecture text is sent.', false);
+        send({ action: 'refresh_models', id: acct.id });
+      };
+      actions.append(refreshBtn);
     }
     if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && acct.id === accountState.selected_id) {
       actions.append(sampleTestButton(acct));
@@ -470,7 +499,7 @@ function patchChapterLabels(updated) {
 }
 
 function hasActiveHandoff() {
-  return packDialog.open || activePackImportRequest != null || consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open;
+  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open;
 }
 
 function busyReasonForDelete() {
@@ -478,9 +507,8 @@ function busyReasonForDelete() {
   if (renameBusy) return 'Wait for the class rename to finish before deleting a class.';
   if (importBusy) return 'Wait for the current import and transcription to finish before deleting a class.';
   if (activeModelRequest != null) return 'Wait for mapping to finish before deleting a class.';
-  if (activePackImportRequest != null) return 'Wait for Prompt Pack validation to finish before deleting a class.';
   if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before deleting a class.';
-  if (consentDialog.open || packDialog.open || notesConsentDialog.open || renameDialog.open) {
+  if (consentDialog.open || notesConsentDialog.open || renameDialog.open) {
     return 'Finish or close the open dialog before deleting a class.';
   }
   return '';
@@ -491,9 +519,8 @@ function busyReasonForRename() {
   if (deleteBusy) return 'Wait for class deletion to finish before renaming a class.';
   if (importBusy) return 'Wait for the current import and transcription to finish before renaming a class.';
   if (activeModelRequest != null) return 'Wait for mapping to finish before renaming a class.';
-  if (activePackImportRequest != null) return 'Wait for Prompt Pack validation to finish before renaming a class.';
   if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before renaming a class.';
-  if (consentDialog.open || packDialog.open || notesConsentDialog.open || deleteDialog.open) {
+  if (consentDialog.open || notesConsentDialog.open || deleteDialog.open) {
     return 'Finish or close the open dialog before renaming a class.';
   }
   return '';
@@ -613,17 +640,6 @@ async function loadLibrary(selected, auto = false) {
   send({ action: 'accounts_state' });
 }
 
-function clearPackState() {
-  packDialogGen++;
-  if (activePackLecture != null && activePackId) send({ action: 'clear_pack', lecture: activePackLecture, pack_id: activePackId });
-  activePackLecture = null;
-  activePackId = '';
-  $('#pack-prompt').value = '';
-  $('#pack-reply').value = '';
-  if (activePackImportRequest == null) $('#submit-pack').disabled = false;
-  dialogFeedback('#pack-feedback', '');
-}
-
 function invalidateConsentDialog() {
   previewRequest++;
   consentPreview = null;
@@ -653,9 +669,7 @@ async function openChapter(id, target, auto = false) {
     const nextChapter = chapters.find(c => c.id === id);
     if (!nextChapter) return;
     navEpoch++;
-    clearPackState();
     invalidateConsentDialog();
-    if (packDialog.open) packDialog.close();
     $('#empty-library').hidden = true;
     $('#reader .heading').hidden = false;
     chapter = nextChapter;
@@ -1548,7 +1562,7 @@ function renderStudyNotes() {
 }
 
 function legacyMapButton() {
-  const btn = element('button', 'Plain map or Prompt Pack…');
+  const btn = element('button', 'Plain map…');
   btn.type = 'button';
   btn.id = 'open-legacy-map';
   btn.onclick = openLegacyMapDialog;
@@ -1899,7 +1913,7 @@ $('#view-transcript').onclick = () => {
 };
 $('#back-to-notes').onclick = returnToSourceOrigin;
 
-const NOTES_PROVIDERS = ['chatgpt_plan', 'claude_api'];
+const NOTES_PROVIDERS = ['claude_code', 'chatgpt_plan', 'codex', 'claude_api'];
 
 function notesRedactionOptions() {
   return {
@@ -1913,10 +1927,10 @@ function notesRedactionOptions() {
 }
 
 // Only a visible Claude cap is sent. An invalid or empty entry becomes 0, which the app rejects, so it never silently resets to the default.
-function notesCapValue() {
+function capValue(selector) {
   const acct = selectedAccount();
   if (!acct || acct.provider !== 'claude_api') return '';
-  const input = $('#notes-cap');
+  const input = $(selector);
   const n = input.valueAsNumber;
   return input.validity.valid && Number.isFinite(n) && n > 0 ? String(n) : '0';
 }
@@ -1941,7 +1955,7 @@ function requestNotesPreview() {
   dialogFeedback('#notes-feedback', '');
   if (!usable) {
     notesBinding = null;
-    $('#notes-dest').textContent = 'Choose ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
+    $('#notes-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
     $('#notes-consent-preview').textContent = 'No provider selected yet.';
     updateNotesApproveButton();
     return;
@@ -1957,7 +1971,7 @@ function requestNotesPreview() {
     acct,
     include_reconstruction: includeReconstruction,
   };
-  $('#notes-dest').textContent = `Destination: ${acct.label}${acct.model ? ` · ${acct.model}` : ''} · transcript text only, no audio. Nothing is sent until you approve.`;
+  $('#notes-dest').textContent = `Destination: ${acct.label}${acct.model ? ` · ${modelName(acct)}` : ''} · transcript text only, no audio. Nothing is sent until you approve.`;
   const replaceWarn = $('#notes-replace-warning');
   if (currentNotes) {
     replaceWarn.textContent = 'This lecture already has saved study notes. Replacement happens only after validation succeeds; previous notes are kept on failure or cancel.';
@@ -1975,7 +1989,7 @@ function requestNotesPreview() {
     provider: acct.provider,
     model: acct.model || '',
     include_reconstruction: includeReconstruction,
-    max_cost_usd: notesCapValue(),
+    max_cost_usd: capValue('#notes-cap'),
   });
 }
 
@@ -2030,7 +2044,7 @@ $('#approve-notes').onclick = () => {
     approved_sha256: preview.sha256,
     sharing_confirmed: $('#confirm-notes-sharing').checked,
     include_reconstruction: Boolean(bound.include_reconstruction),
-    max_cost_usd: notesCapValue(),
+    max_cost_usd: capValue('#notes-cap'),
     request_id: reqId,
   });
 };
@@ -2046,25 +2060,19 @@ function redactionOptions() {
   };
 }
 
-function needsSharingConfirm(acct) {
-  return acct && (acct.provider === 'chatgpt_plan' || acct.provider === 'claude_api' || acct.provider === 'prompt_pack');
-}
-
 function updateApproveButton() {
   const ready = Boolean(consentBinding && consentPreview && consentBinding.lecture === chapter?.id && activeModelRequest == null);
   $('#confirm-sharing').disabled = !ready;
-  const shareOk = !needsSharingConfirm(consentBinding?.acct) || $('#confirm-sharing').checked;
-  $('#approve-map').disabled = !ready || !shareOk;
+  $('#approve-map').disabled = !ready || !$('#confirm-sharing').checked;
 }
-
-const PLAIN_MAP_PROVIDERS = ['chatgpt_plan', 'prompt_pack'];
 
 function requestPreview() {
   if (!chapter) return;
   const acct = selectedAccount();
   consentPreview = null;
-  if (!acct || acct.retired || !PLAIN_MAP_PROVIDERS.includes(acct.provider)) {
-    // The plain map only runs on ChatGPT plan or a Prompt Pack; a Claude key writes the full notes from Create study notes.
+  const usable = Boolean(acct && !acct.retired && NOTES_PROVIDERS.includes(acct.provider));
+  $('#map-cap-row').hidden = !(usable && acct.provider === 'claude_api');
+  if (!usable) {
     consentBinding = null;
     previewRequest++;
     $('#confirm-sharing').checked = false;
@@ -2073,9 +2081,7 @@ function requestPreview() {
     $('#preview-stats').textContent = '';
     $('#preview-digest').textContent = '';
     $('#replace-warning').hidden = true;
-    $('#consent-dest').textContent = acct && !acct.retired
-      ? `${acct.label} writes the full study notes. The plain map needs ChatGPT plan or a Claude Prompt Pack.`
-      : 'The plain map needs ChatGPT plan or a Claude Prompt Pack. Choose one in AI Accounts.';
+    $('#consent-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts.';
     $('#consent-preview').textContent = 'Nothing to preview for this account.';
     dialogFeedback('#consent-feedback', '');
     updateApproveButton();
@@ -2097,13 +2103,10 @@ function requestPreview() {
   } : null;
   const destParts = acct ? [acct.label] : [];
   if (acct?.endpoint) destParts.push(acct.endpoint);
-  if (acct?.model) destParts.push(`model ${acct.model}`);
+  if (acct?.model) destParts.push(`model ${modelName(acct)}`);
   if (acct?.billing_note) destParts.push(acct.billing_note);
-  $('#consent-dest').textContent = acct ?
-    `Destination: ${destParts.join(' · ')}` :
-    'No account selected. Choose ChatGPT plan or a Prompt Pack first.';
-  const showGate = needsSharingConfirm(acct);
-  $('#sharing-gate').hidden = !showGate;
+  $('#consent-dest').textContent = `Destination: ${destParts.join(' · ')}`;
+  $('#sharing-gate').hidden = false;
   const includeExp = $('#include-explanations').checked;
   const replaceWarn = $('#replace-warning');
   if (currentMap && currentMap.has_explanations) {
@@ -2113,7 +2116,6 @@ function requestPreview() {
     replaceWarn.hidden = true;
     replaceWarn.textContent = '';
   }
-  $('#approve-map').textContent = acct?.provider === 'prompt_pack' ? 'Approve & export Prompt Pack' : 'Approve & map';
   dialogFeedback('#consent-feedback', '');
   updateApproveButton();
   send({
@@ -2139,7 +2141,11 @@ function send(message) {
   window.webkit.messageHandlers.library.postMessage(JSON.stringify(message));
 }
 
-$('#notice button').onclick = () => notice('');
+$('#notice-dismiss').onclick = () => notice('');
+$('#notice-cancel').onclick = () => {
+  $('#notice-cancel').hidden = true;
+  send({ action: 'cancel_map' });
+};
 $('#choose').onclick = () => {
   if (isClassChangeBusy()) return;
   send({ action: 'choose' });
@@ -2282,8 +2288,7 @@ function finishRenameSuccess(target, savedTitle) {
     chapter = { ...chapter, title: savedTitle };
     updated = updated || chapter;
   }
-  // Drop any stale in-window preview or transient pack for this class only after commit.
-  if (activePackLecture === target.id) clearPackState();
+  // Drop any stale in-window preview for this class only after commit.
   if (consentBinding?.lecture === target.id) invalidateConsentDialog();
   if (notesBinding?.lecture === target.id) {
     notesPreviewRequest++;
@@ -2461,11 +2466,8 @@ async function finishDeleteSuccess(deleted, message) {
   mapRequest++;
   activeNotesRequest = null;
   activeModelRequest = null;
-  activePackImportRequest = null;
-  clearPackState();
   invalidateConsentDialog();
   if (notesConsentDialog.open) notesConsentDialog.close();
-  if (packDialog.open) packDialog.close();
   if (deleteDialog.open) deleteDialog.close();
   deleteTarget = null;
   for (const key of Array.from(hiddenReconstructions)) {
@@ -2555,18 +2557,6 @@ $('#cancel-consent').onclick = () => {
   consentBinding = null;
   consentDialog.close();
 };
-$('#open-pack-import').onclick = () => {
-  if (!chapter) return;
-  navEpoch++;
-  consentDialog.close();
-  clearPackState();
-  activePackLecture = chapter.id;
-  activePackId = '';
-  $('#copy-pack').disabled = true;
-  $('#pack-reply').value = '';
-  dialogFeedback('#pack-feedback', '');
-  packDialog.showModal();
-};
 $('#approve-map').onclick = () => {
   if (
     !consentBinding ||
@@ -2592,33 +2582,7 @@ $('#approve-map').onclick = () => {
     include_explanations: $('#include-explanations').checked,
     approved_sha256: preview.sha256,
     sharing_confirmed: $('#confirm-sharing').checked,
-    request_id: reqId,
-  });
-};
-
-$('#copy-pack').onclick = () => {
-  if (activePackLecture == null || !activePackId || activePackLecture !== chapter?.id) {
-    dialogFeedback('#pack-feedback', 'No approved Prompt Pack is open for this lecture.', true);
-    return;
-  }
-  send({ action: 'copy_pack', lecture: activePackLecture, pack_id: activePackId });
-};
-$('#close-pack').onclick = () => {
-  clearPackState();
-  packDialog.close();
-};
-packDialog.addEventListener('cancel', () => clearPackState());
-packDialog.addEventListener('close', () => clearPackState());
-$('#submit-pack').onclick = () => {
-  if (!chapter || activePackLecture !== chapter.id || activePackImportRequest != null) return;
-  const reqId = ++mapRequest;
-  activePackImportRequest = { id: reqId, lecture: activePackLecture, pack_id: activePackId, gen: packDialogGen };
-  $('#submit-pack').disabled = true;
-  send({
-    action: 'import_prompt_pack',
-    lecture: activePackLecture,
-    pack_id: activePackId,
-    raw_json: $('#pack-reply').value,
+    max_cost_usd: capValue('#map-cap'),
     request_id: reqId,
   });
 };
@@ -2806,9 +2770,11 @@ window.receive = message => {
     sampleTest = { account_id: message.value.account_id, sha256: message.value.sha256, cost: message.value.estimated_cost_short };
     renderAccounts();
   } else if (message.event === 'account_notice') {
+    if (sampleRunning) { sampleRunning = false; renderAccounts(); }
     dialogFeedback('#account-feedback', message.value, false);
     notice(message.value, false);
   } else if (message.event === 'account_error') {
+    if (sampleRunning) { sampleRunning = false; renderAccounts(); }
     if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'chatgpt_signin_state') {
@@ -2862,49 +2828,10 @@ window.receive = message => {
   } else if (message.event === 'consent_error') {
     if (consentDialog.open) dialogFeedback('#consent-feedback', message.value, true);
     else notice(message.value, true);
-  } else if (message.event === 'prompt_pack_ready') {
-    if (
-      !activeModelRequest ||
-      message.request_id !== activeModelRequest.id ||
-      message.lecture !== chapter?.id ||
-      activeModelRequest.nav !== navEpoch
-    ) {
-      if (activeModelRequest && message.request_id === activeModelRequest.id) activeModelRequest = null;
-      if (message.value?.pack_id) {
-        send({ action: 'clear_pack', lecture: message.lecture, pack_id: message.value.pack_id });
-      }
-      if (consentDialog.open) updateApproveButton();
-      notice('');
-      return;
-    }
+  } else if (message.event === 'mapped') {
+    if (!activeModelRequest || message.request_id !== activeModelRequest.id) return;
     activeModelRequest = null;
     if (consentDialog.open) updateApproveButton();
-    notice('');
-    activePackLecture = message.lecture;
-    activePackId = message.value.pack_id || '';
-    $('#copy-pack').disabled = !activePackId;
-    $('#pack-prompt').value = message.value.prompt_text;
-    $('#pack-reply').value = '';
-    dialogFeedback('#pack-feedback', '');
-    packDialog.showModal();
-  } else if (message.event === 'mapped') {
-    const isPackImport = message.source === 'pack_import';
-    const matchesModel = activeModelRequest && message.request_id === activeModelRequest.id;
-    const matchesPack = activePackImportRequest && message.request_id === activePackImportRequest.id;
-    if (matchesModel) {
-      activeModelRequest = null;
-      if (consentDialog.open) updateApproveButton();
-    }
-    if (matchesPack) {
-      const sameDialog = packDialogGen === activePackImportRequest.gen;
-      activePackImportRequest = null;
-      $('#submit-pack').disabled = false;
-      if (isPackImport && sameDialog && packDialog.open) {
-        clearPackState();
-        packDialog.close();
-      }
-    }
-    if (!matchesModel && !matchesPack) return;
     if (message.lecture !== chapter?.id) {
       if (chapters.some(c => c.id === message.lecture)) {
         notice(`Concept map saved for another lecture (${message.value.verified_count} verified, ${message.value.flagged_count} flagged).`);
@@ -2917,25 +2844,6 @@ window.receive = message => {
     renderConceptMap();
     renderExplanation();
     setContextTab('map');
-  } else if (message.event === 'copied') {
-    if (message.lecture === activePackLecture && message.pack_id && message.pack_id === activePackId) {
-      dialogFeedback('#pack-feedback', 'Approved Prompt Pack copied to clipboard.', false);
-    }
-    notice('Approved Prompt Pack copied to clipboard.');
-  } else if (message.event === 'pack_error') {
-    const matchesImport = activePackImportRequest && message.request_id === activePackImportRequest.id;
-    let sameDialog = false;
-    if (matchesImport) {
-      sameDialog = packDialogGen === activePackImportRequest.gen;
-      activePackImportRequest = null;
-      $('#submit-pack').disabled = false;
-    } else if (!message.pack_id || message.pack_id !== activePackId || message.lecture !== activePackLecture) {
-      return;
-    } else {
-      sameDialog = true;
-    }
-    if (sameDialog && packDialog.open) dialogFeedback('#pack-feedback', message.value, true);
-    else notice(message.value, true);
   } else if (message.event === 'map_error') {
     if (activeModelRequest && message.request_id === activeModelRequest.id) {
       activeModelRequest = null;

@@ -1,4 +1,6 @@
-"""Supported text-only cloud providers: ChatGPT plan OAuth, Claude API key and the manual Claude Prompt Pack.
+"""Supported text-only cloud providers: their catalog and prices, ChatGPT plan OAuth and the Claude API.
+
+Claude Code and Codex, which run as installed programs, are in local_cli.
 
 No provider here generates locally or hears audio; the caller picks exactly one and nothing switches providers.
 """
@@ -10,6 +12,8 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
+import re
 import secrets
 import socket
 import time
@@ -39,17 +43,50 @@ ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-6"
 CLAUDE_MAX_OUTPUT_TOKENS = 32000
 CLAUDE_USAGE_URL = "https://console.anthropic.com/settings/usage"
+CLAUDE_PLAN_USAGE_URL = "https://claude.ai/settings/usage"
+CLAUDE_PLAN_MODELS = {
+    "claude-opus-5-6": "Opus 5.6",
+    "claude-sonnet-5-6": "Sonnet 5.6",
+    "claude-haiku-5-5": "Haiku 5.5",
+}
+# USD per million tokens, input then output. Only models listed here can be sent to with a key: a model with no
+# verified price cannot be held to the spending cap, so it is refused instead of guessed.
+CLAUDE_RATES = {"claude-opus-5-6": (4.0, 20.0), "claude-sonnet-5-6": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50)}
+# Above this many prompt tokens the whole request is billed at the second pair.
+CLAUDE_LONG_PROMPT_RATES = {"claude-haiku-5-5": (100_000, (0.50, 2.50))}
+TYPICAL_OUTPUT_TOKENS = 12_000
+DEFAULT_CAP_USD = 3.0
 
 PROVIDER_CATALOG = (
+    {
+        "id": "claude_code",
+        "name": "Claude plan (Claude Code)",
+        "auth_kind": "The Claude Code program on this computer, signed in to your Claude plan",
+        "cost": "No separate bill: uses your plan's usage limits",
+        "billing_note": "Lecture Atlas runs Claude Code, which you install and sign in to yourself. Extra usage is billed only if you turned it on. Transcript text only; no audio is sent.",
+        "privacy_note": "Approved text goes to Anthropic through Claude Code. Anthropic keeps it 30 days, or 5 years if you allow model improvement in your Claude settings. Claude Code adds its own short details, such as the date, your operating system and possibly your account email.",
+        "usage_url": CLAUDE_PLAN_USAGE_URL,
+        "requires_credentials": False,
+    },
     {
         "id": "chatgpt_plan",
         "name": "ChatGPT plan",
         "auth_kind": "Sign in with ChatGPT (PKCE)",
-        "cost": "$0 extra on eligible plan",
-        "billing_note": "Shares ChatGPT plan allowance and may draw enabled credits. Transcript text only (store=false); no audio is sent.",
+        "cost": "No separate bill if your account can share its plan",
+        "billing_note": "Shares ChatGPT plan allowance and may draw enabled credits. OpenAI decides which accounts and plans may do this. Transcript text only (store=false); no audio is sent.",
         "privacy_note": "Approved prompt text goes to OpenAI Responses API with store=false. Confirm sharing permission and no prohibited children's data before sending.",
         "usage_url": DEFAULT_CHATGPT_USAGE_URL,
         "requires_credentials": True,
+    },
+    {
+        "id": "codex",
+        "name": "ChatGPT plan (Codex)",
+        "auth_kind": "The Codex program on this computer, signed in with ChatGPT",
+        "cost": "No separate bill: uses your plan's Codex limits",
+        "billing_note": "Lecture Atlas runs Codex, which you install and sign in to yourself. OpenAI decides which plans and models work. Transcript text only; no audio is sent.",
+        "privacy_note": "Approved text goes to OpenAI through Codex, and OpenAI keeps it as your ChatGPT data controls say. Codex adds its own instructions, and your global Codex instructions file (AGENTS.md) if you have one.",
+        "usage_url": DEFAULT_CHATGPT_USAGE_URL,
+        "requires_credentials": False,
     },
     {
         "id": "claude_api",
@@ -57,18 +94,9 @@ PROVIDER_CATALOG = (
         "auth_kind": "Anthropic API key stored in this computer's keyring",
         "cost": "Separate Claude Console bill, estimated before each send",
         "billing_note": "Billed per token to your Claude Console account. Atlas shows a worst-case estimate and stops above your per-lecture cap. Transcript text only; no audio is sent.",
-        "privacy_note": "Approved prompt text goes to Anthropic's Messages API. Claude subscription sign-in is not allowed in other apps, so a Console API key is used.",
+        "privacy_note": "Approved prompt text goes to Anthropic's Messages API with your Console key, under your Console organization's retention terms.",
         "usage_url": CLAUDE_USAGE_URL,
         "requires_credentials": True,
-    },
-    {
-        "id": "prompt_pack",
-        "name": "Claude Prompt Pack",
-        "auth_kind": "Manual copy-paste / JSON import",
-        "cost": "$0 extra · zero stored tokens",
-        "billing_note": "Uses your own Claude.ai or other chat outside this app for a plain concept map or explanations. Stores no Claude login.",
-        "privacy_note": "Approved prompt is placed on your clipboard only when you click Copy. Confirm sharing permission and no prohibited children's data first.",
-        "requires_credentials": False,
     },
 )
 
@@ -94,6 +122,122 @@ class ProviderError(RuntimeError):
         super().__init__(scrub_secrets(message, secrets_to_scrub))
         self.status = status
         self.error_code = error_code
+
+
+def parse_cap(raw: object) -> float:
+    if raw in (None, ""):
+        return DEFAULT_CAP_USD
+    try:
+        cap = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("Enter a per-lecture spending cap in dollars greater than zero.") from None
+    if not math.isfinite(cap) or cap <= 0:
+        raise ValueError("Enter a per-lecture spending cap in dollars greater than zero.")
+    return cap
+
+
+def claude_rates(model: str, prompt_tokens: int) -> tuple[float, float]:
+    if model not in CLAUDE_RATES:
+        raise ValueError(f"No verified price for {model or 'this model'}, so the spending cap cannot be enforced. Choose a priced Claude model.")
+    if model in CLAUDE_LONG_PROMPT_RATES:
+        threshold, long_rates = CLAUDE_LONG_PROMPT_RATES[model]
+        if prompt_tokens > threshold:
+            return long_rates
+    return CLAUDE_RATES[model]
+
+
+def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
+    """Worst-case and typical spend for one request; only the API key route is billed per send."""
+    # A token is at least one byte, so the UTF-8 byte count bounds the input tokens whatever the text is.
+    input_tokens = len(outgoing_text.encode("utf-8"))
+    if provider != "claude_api":
+        plan = {
+            "claude_code": "Claude plan's usage limits",
+            "codex": "ChatGPT plan's Codex limits",
+        }.get(provider, "ChatGPT plan allowance")
+        return {
+            "billable": False,
+            "input_tokens": input_tokens,
+            "typical_usd": 0.0,
+            "worst_case_usd": 0.0,
+            "summary": f"No separate bill: uses your {plan}.",
+        }
+    rate_in, rate_out = claude_rates(model, input_tokens)
+    base = input_tokens * rate_in / 1e6
+    typical = base + TYPICAL_OUTPUT_TOKENS * rate_out / 1e6
+    worst = base + CLAUDE_MAX_OUTPUT_TOKENS * rate_out / 1e6
+    return {
+        "billable": True,
+        "input_tokens": input_tokens,
+        "typical_usd": typical,
+        "worst_case_usd": worst,
+        "summary": (
+            f"About ${typical:.2f} typical, at most ${worst:.2f} if the reply reaches the "
+            f"{CLAUDE_MAX_OUTPUT_TOKENS:,}-token limit (estimated from published rates, billed by Anthropic)."
+        ),
+    }
+
+
+def check_cap(provider: str, model: str, outgoing_text: str, max_cost_usd: object) -> None:
+    estimate = estimate_cost(provider, model, outgoing_text)
+    if not estimate["billable"]:
+        return
+    cap = parse_cap(max_cost_usd)
+    if estimate["worst_case_usd"] > cap:
+        raise ValueError(
+            f"The worst-case cost ${estimate['worst_case_usd']:.2f} is above your ${cap:.2f} cap for this lecture. "
+            "Raise the cap or redact text, then approve again. Nothing was sent."
+        )
+
+
+_ERROR_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
+_MAX_API_ERROR_BYTES = 4096
+
+
+def _safe_error_code(raw: object) -> str:
+    """Keep only something shaped like a code, so no server text reaches the screen or the account record."""
+    return raw if isinstance(raw, str) and _ERROR_CODE_RE.fullmatch(raw) else ""
+
+
+def _read_api_error_code(err: urllib.error.HTTPError) -> str:
+    try:
+        raw = err.read(_MAX_API_ERROR_BYTES + 1)
+        if len(raw) > _MAX_API_ERROR_BYTES:
+            return ""
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError, http.client.HTTPException):
+        return ""
+    finally:
+        err.close()
+    if not isinstance(data, dict):
+        return ""
+    error = data.get("error")
+    if isinstance(error, dict):
+        return _safe_error_code(error.get("code")) or _safe_error_code(error.get("type"))
+    return _safe_error_code(error) or _safe_error_code(data.get("code"))
+
+
+def chatgpt_refusal(status: int | None, code: str) -> str:
+    """Plain words for a refused ChatGPT plan request. Says "may" where the reply does not prove the cause."""
+    suffix = ", ".join(part for part in (f"HTTP {status}" if status else "", code) if part)
+    if code == "subscription_sharing_user_not_eligible":
+        return f"OpenAI did not let this account share its ChatGPT plan with another app; the account or its plan may not be eligible ({suffix})."
+    if code in ("subscription_sharing_usage_limit_exceeded", "usage_limit_reached", "insufficient_quota"):
+        return f"ChatGPT plan usage limit reached ({suffix}). Stopped with no automatic switching."
+    if code == "subscription_sharing_usage_unavailable":
+        return f"ChatGPT could not check this plan's usage allowance ({suffix}). Try again later."
+    if code in ("model_not_found", "model_not_supported", "unsupported_model"):
+        return f"This model is not available to this account ({suffix}). Refresh the model list and choose another."
+    if code == "invalid_grant":
+        return f"The ChatGPT sign-in is no longer valid ({suffix}). Reconnect your ChatGPT account."
+    if code == "access_denied":
+        return f"ChatGPT refused access ({suffix}). This account may not be allowed to share its plan with other apps."
+    if status == 429:
+        return f"ChatGPT plan rate limit or allowance reached ({suffix}). Stopped with no automatic switching."
+    if status in (401, 403):
+        return f"ChatGPT plan access refused ({suffix}). Reconnect; if it repeats, this account may not be eligible."
+    detail = f" ({suffix})" if suffix else " without giving a reason"
+    return f"ChatGPT plan request stopped{detail}. No fallback ran."
 
 
 _MAX_OAUTH_ERROR_BYTES = 4096
@@ -399,7 +543,14 @@ def _start_loopback_callback(expected_state: str) -> tuple[HTTPServer, str, _Cal
             result.resource = qs.get("resource", [None])[0]
             raw_error = qs.get("error", [None])[0]
             if raw_error:
-                result.error = scrub_secrets(f"Sign-in was cancelled or refused: {raw_error}")
+                code = _safe_error_code(raw_error)
+                if code == "access_denied":
+                    result.error = (
+                        "Sign-in was refused (access_denied). You may have cancelled it, or this account may not be "
+                        "allowed to share its ChatGPT plan with other apps."
+                    )
+                else:
+                    result.error = f"Sign-in was cancelled or refused ({code or 'no code given'})."
             body = b"Lecture Atlas received the sign-in response. You can close this window."
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -665,24 +816,24 @@ class ChatGPTPlanClient:
         except (ProviderError, urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError):
             return False, "Removed locally only; remote revocation could not be reached."
 
-    def fetch_models(self, access_token: str) -> tuple[str, ...]:
-        """Fetch list-visible model slugs in server order from the ChatGPT plan catalog."""
+    def fetch_models(self, access_token: str) -> dict[str, str]:
+        """Fetch the list-visible models, {slug: display name} in server order, from the ChatGPT plan catalog."""
         url = self.config.resource + "/models"
         data = self._get_json(url, bearer_token=access_token)
         items = data.get("models")
         if not isinstance(items, list):
             raise ProviderError("Model catalog response was missing a 'models' array.")
-        slugs = tuple(
-            str(m["slug"]).strip()
+        models = {
+            m["slug"].strip(): str(m.get("display_name") or m["slug"]).strip()
             for m in items
             if isinstance(m, dict)
             and m.get("visibility") == "list"
             and isinstance(m.get("slug"), str)
-            and str(m["slug"]).strip()
-        )
-        if not slugs:
+            and m["slug"].strip()
+        }
+        if not models:
             raise ProviderError("No eligible list-visible models are available for this ChatGPT account.")
-        return slugs
+        return models
 
     def map_text_sse(
         self,
@@ -722,15 +873,11 @@ class ChatGPTPlanClient:
             with self.opener.open(req, timeout=timeout) as resp:
                 text = parse_responses_sse_stream(resp, secrets_to_scrub=(access_token,))
         except urllib.error.HTTPError as err:
-            code = err.code
-            err.close()
-            if code == 429:
-                msg = "ChatGPT plan rate limit or allowance reached (HTTP 429). Stopped with no automatic switching."
-            elif code in (401, 403):
-                msg = f"ChatGPT plan access refused (HTTP {code}). Reconnect or pick another option."
-            else:
-                msg = f"ChatGPT plan request stopped (HTTP {code}). No fallback ran."
-            raise ProviderError(msg, status=code, secrets_to_scrub=(access_token,)) from None
+            status = err.code
+            code = _read_api_error_code(err)
+            raise ProviderError(
+                chatgpt_refusal(status, code), status=status, error_code=code or None, secrets_to_scrub=(access_token,)
+            ) from None
         except ProviderError as err:
             raise ProviderError(
                 str(err), status=err.status, secrets_to_scrub=(access_token,)
@@ -741,7 +888,7 @@ class ChatGPTPlanClient:
                 secrets_to_scrub=(access_token,),
             ) from None
 
-        return _parse_json_object(text, "ChatGPT response", require_concepts=require_concepts)
+        return parse_model_json(text, "ChatGPT response", require_concepts=require_concepts)
 
     def _get_json(self, url: str, *, bearer_token: str | None = None) -> dict:
         headers = {"Accept": "application/json"}
@@ -754,11 +901,10 @@ class ChatGPTPlanClient:
             with self.opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
-            code = err.code
-            err.close()
-            raise ProviderError(
-                f"Request failed (HTTP {code}).", status=code, secrets_to_scrub=scrub
-            ) from None
+            status = err.code
+            code = _read_api_error_code(err)
+            message = chatgpt_refusal(status, code) if bearer_token else f"Request failed (HTTP {status})."
+            raise ProviderError(message, status=status, error_code=code or None, secrets_to_scrub=scrub) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError, json.JSONDecodeError, RecursionError) as err:
             raise ProviderError(f"Connection failed: {err}", secrets_to_scrub=scrub) from None
         if not isinstance(data, dict):
@@ -826,17 +972,8 @@ def parse_responses_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()
         evt_type = event_name or str(data.get("type", ""))
         if evt_type in ("error", "response.failed") or data.get("type") in ("error", "response.failed"):
             err = data.get("error") or (data.get("response", {}).get("error") if isinstance(data.get("response"), dict) else None)
-            code = err.get("code") if isinstance(err, dict) else ""
-            if code in ("subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable"):
-                raise ProviderError(
-                    "ChatGPT plan usage limit reached or unavailable mid-stream. Stopped with no automatic switching.",
-                    secrets_to_scrub=secrets_to_scrub,
-                )
-            detail = err.get("message") if isinstance(err, dict) else str(err or "stream error")
-            raise ProviderError(
-                f"ChatGPT stream stopped: {detail}",
-                secrets_to_scrub=secrets_to_scrub,
-            )
+            code = _safe_error_code(err.get("code") if isinstance(err, dict) else data.get("code"))
+            raise ProviderError(chatgpt_refusal(None, code), error_code=code or None, secrets_to_scrub=secrets_to_scrub)
         if evt_type == "response.incomplete" or data.get("type") == "response.incomplete":
             raise ProviderError(
                 "ChatGPT stream stopped incomplete. Existing map was kept.",
@@ -957,7 +1094,7 @@ class ClaudeAPIClient:
             raise ProviderError(str(err), status=err.status, secrets_to_scrub=(api_key,)) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, UnicodeError) as err:
             raise ProviderError(f"Claude API connection failed: {err}", secrets_to_scrub=(api_key,)) from None
-        return _parse_json_object(text, "Claude response", require_concepts=require_concepts), usage
+        return parse_model_json(text, "Claude response", require_concepts=require_concepts), usage
 
 
 def parse_claude_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -> tuple[str, dict]:
@@ -1016,21 +1153,7 @@ def parse_claude_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -
     return text, usage
 
 
-def export_prompt_pack(preview: RedactedPreview) -> dict:
-    """Build a manual Claude Prompt Pack carrying only the exact approved text."""
-    return {
-        "format": "lecture-atlas-prompt-pack/v1",
-        "lecture_id": preview.lecture_id,
-        "consent_sha256": preview.sha256,
-        "prompt_text": preview.outgoing_text,
-    }
-
-
-def parse_prompt_pack_reply(raw_json: str) -> dict:
-    return _parse_json_object(raw_json, "Prompt Pack reply")
-
-
-def _parse_json_object(text: str, label: str, *, require_concepts: bool = True) -> dict:
+def parse_model_json(text: str, label: str, *, require_concepts: bool = True) -> dict:
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()

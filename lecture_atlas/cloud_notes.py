@@ -1,6 +1,6 @@
 """One transcript-only cloud request per lecture: consent preview, cost cap, document validation and saving.
 
-The selected provider (ChatGPT plan or Claude API key) writes the whole study document and concept map in a single
+The selected account writes the whole study document and concept map in a single
 pass. Nothing here hears audio, generates locally, runs a second stage or switches providers.
 """
 
@@ -13,21 +13,23 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .local_cli import codex_instructions_file
 from .mapper import (
     _QUESTION_START_RE,
-    _ensure_chatgpt_token,
     _passage_supports_gap,
     _validate_reconstructions,
     _validate_span,
+    send_approved_text,
     validate_concept_map,
     validate_math_ast,
 )
 from .providers import (
-    CLAUDE_MAX_OUTPUT_TOKENS,
     ChatGPTAuthConfig,
-    ChatGPTPlanClient,
-    ClaudeAPIClient,
     ProviderError,
+    check_cap,
+    claude_rates,
+    estimate_cost,
+    parse_cap,
 )
 from .reconstruction import RECONSTRUCTION_LABEL
 from .redaction import (
@@ -39,13 +41,8 @@ from .redaction import (
 )
 
 NOTES_LABEL = "Cloud notes · transcript only"
-NOTES_PROVIDERS = ("chatgpt_plan", "claude_api")
-DEFAULT_CAP_USD = 3.0
+NOTES_PROVIDERS = ("claude_code", "chatgpt_plan", "codex", "claude_api")
 MAX_OUTGOING_CHARS = 600_000
-TYPICAL_OUTPUT_TOKENS = 12_000
-# USD per million tokens, input then output. Only models listed here can be sent to: a model with no verified
-# price cannot be held to the spending cap, so it is refused instead of guessed.
-CLAUDE_RATES = {"claude-opus-5-6": (4.0, 20.0)}
 
 MAX_RUN_CHARS = 4000
 MAX_LIST_ITEMS = 60
@@ -60,51 +57,21 @@ _RELATION_OPS = {"=", "≠", "≈", "≡", "<", ">", "≤", "≥", "→", "⇒",
 _CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}(?:\s*[–-]\s*\d{1,2}:\d{2})?\b")
 
 
-def parse_cap(raw: object) -> float:
-    if raw in (None, ""):
-        return DEFAULT_CAP_USD
-    try:
-        cap = float(raw)
-    except (TypeError, ValueError):
-        raise ValueError("Enter a per-lecture spending cap in dollars greater than zero.") from None
-    if not math.isfinite(cap) or cap <= 0:
-        raise ValueError("Enter a per-lecture spending cap in dollars greater than zero.")
-    return cap
-
-
-def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
-    """Worst-case and typical spend for one request; ChatGPT plan sends carry no separate bill."""
-    # A token is at least one byte, so the UTF-8 byte count bounds the input tokens whatever the text is.
-    input_tokens = len(outgoing_text.encode("utf-8"))
-    if provider != "claude_api":
-        return {
-            "billable": False,
-            "input_tokens": input_tokens,
-            "typical_usd": 0.0,
-            "worst_case_usd": 0.0,
-            "summary": "No separate bill: uses your ChatGPT plan allowance.",
-        }
-    if model not in CLAUDE_RATES:
-        raise ValueError(f"No verified price for {model or 'this model'}, so the spending cap cannot be enforced. Choose a priced Claude model.")
-    rate_in, rate_out = CLAUDE_RATES[model]
-    base = input_tokens * rate_in / 1e6
-    typical = base + TYPICAL_OUTPUT_TOKENS * rate_out / 1e6
-    worst = base + CLAUDE_MAX_OUTPUT_TOKENS * rate_out / 1e6
-    return {
-        "billable": True,
-        "input_tokens": input_tokens,
-        "typical_usd": typical,
-        "worst_case_usd": worst,
-        "summary": (
-            f"About ${typical:.2f} typical, at most ${worst:.2f} if the reply reaches the "
-            f"{CLAUDE_MAX_OUTPUT_TOKENS:,}-token limit (estimated from published rates, billed by Anthropic)."
-        ),
-    }
-
-
 def _retention_note(provider: str) -> str:
     if provider == "claude_api":
-        return "Transcript text only, no audio. Sent to Anthropic's Messages API; retention follows your Anthropic account settings."
+        return "Transcript text only, no audio. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
+    if provider == "claude_code":
+        return (
+            "Transcript text only, no audio. Sent to Anthropic by Claude Code with a one-line instruction and its own short "
+            "details (date, operating system, possibly your account email). Anthropic keeps it 30 days, or 5 years if you "
+            "allow model improvement."
+        )
+    if provider == "codex":
+        note = "Transcript text only, no audio. Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
+        instructions = codex_instructions_file()
+        if instructions:
+            note += f" Codex also sends your global instructions file, {instructions}."
+        return note
     return "Transcript text only, no audio. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
 
 
@@ -706,41 +673,27 @@ def _dispatch(
     claude_base_url: str | None,
     cancel_event,
     progress_callback,
-) -> tuple[dict, dict]:
-    """Cap check, the one send, validation. Shared by real notes and the sample test; saves nothing."""
+) -> tuple[dict, dict, str]:
+    """Cap check, the one send, validation. Returns (document, map data, model that replied). Shared by real notes and the sample test; saves nothing."""
     if len(preview.outgoing_text) > MAX_OUTGOING_CHARS:
         raise ValueError(
             f"This lecture is too long to send in one request ({len(preview.outgoing_text):,} characters; "
             f"the limit is {MAX_OUTGOING_CHARS:,})."
         )
-    estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
-    cap = parse_cap(max_cost_usd) if estimate["billable"] else 0.0
-    if estimate["billable"] and estimate["worst_case_usd"] > cap:
-        raise ValueError(
-            f"The worst-case cost ${estimate['worst_case_usd']:.2f} is above your ${cap:.2f} cap for this lecture. "
-            "Raise the cap or redact text, then approve again. Nothing was sent."
-        )
+    check_cap(account.provider, account.model, preview.outgoing_text, max_cost_usd)
     _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
     if progress_callback:
         progress_callback({"status": "sending", "message": f"Waiting for {account.label} to write the notes…"})
 
-    usage: dict | None = None
-    try:
-        if account.provider == "chatgpt_plan":
-            client = ChatGPTPlanClient(chatgpt_config)
-            token = _ensure_chatgpt_token(vault, account, client)
-            _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
-            raw = client.map_text_sse(token, preview, model=account.model, require_concepts=False, timeout=180)
-        else:
-            secret = vault.get_secret(account.id) or {}
-            api_key = str(secret.get("api_key", ""))
-            if not api_key:
-                raise ProviderError("The Claude API key is missing. Add it again in AI Accounts.")
-            _check_cancel(cancel_event, "Cancelled before sending. Existing notes were kept.")
-            raw, usage = ClaudeAPIClient(claude_base_url).write_document(api_key, preview, model=account.model)
-    except ProviderError as err:
-        vault.record_error(account.id, str(err))
-        raise
+    raw, usage, replied = send_approved_text(
+        vault,
+        account,
+        preview,
+        require_concepts=False,
+        chatgpt_config=chatgpt_config,
+        claude_base_url=claude_base_url,
+        cancel_event=cancel_event,
+    )
     _check_cancel(cancel_event, "Cancelled after the request was sent. Existing notes were kept.")
     if progress_callback:
         progress_callback({"status": "checking", "message": "Checking every quote, time and formula against the transcript…"})
@@ -749,16 +702,16 @@ def _dispatch(
         passages,
         lecture,
         provider_label=account.label,
-        model=account.model,
+        model=replied,
         include_reconstruction=preview.include_reconstruction,
     )
     if usage:
-        rate_in, rate_out = CLAUDE_RATES[account.model]
+        rate_in, rate_out = claude_rates(account.model, usage["input_tokens"])
         document["usage"] = {
             **usage,
             "spend_usd": round(usage["input_tokens"] * rate_in / 1e6 + usage["output_tokens"] * rate_out / 1e6, 4),
         }
-    return document, map_data
+    return document, map_data, replied
 
 
 def _check_cancel(cancel_event, message: str) -> None:
@@ -810,12 +763,12 @@ def run_cloud_notes(
         include_reconstruction=preview.include_reconstruction,
     )
     if not account_id:
-        raise ValueError("Select ChatGPT plan or Claude in AI Accounts first.")
+        raise ValueError("Connect and select an account in AI Accounts first.")
     account = vault.get_account(account_id)
     if not account:
         raise ValueError("Selected account is no longer connected. Choose another option.")
     if account.provider not in NOTES_PROVIDERS:
-        raise ValueError("This account type can no longer write notes. Choose ChatGPT plan or Claude in AI Accounts.")
+        raise ValueError("This account type can no longer write notes. Choose another in AI Accounts.")
     if vault.selected_id() != account_id:
         raise ValueError("The selected AI account changed after your preview. Review and approve again.")
     if account.provider != expected_provider:
@@ -826,7 +779,7 @@ def run_cloud_notes(
         raise ValueError(
             "Confirm you have permission to share this text and that it excludes prohibited children's data."
         )
-    document, map_data = _dispatch(
+    document, map_data, replied = _dispatch(
         vault,
         account,
         preview,
@@ -852,7 +805,7 @@ def run_cloud_notes(
         lecture_id,
         mode=NOTES_MODE,
         provider=account.provider,
-        model=account.model,
+        model=replied,
         consent_sha256=preview.sha256,
         document=document,
         coverage=coverage,
@@ -894,7 +847,7 @@ def run_sample_test(
     """Prove a connected provider can write the document from the bundled sample; lecture notes are never touched."""
     account = vault.get_account(account_id or "")
     if not account or account.provider not in NOTES_PROVIDERS:
-        raise ValueError("Connect ChatGPT plan or Claude in AI Accounts first.")
+        raise ValueError("Connect and select an account in AI Accounts first.")
     if vault.selected_id() != account.id:
         raise ValueError("Select this account first, then test it.")
     with _sample_library() as (library, lecture_id):
@@ -911,7 +864,7 @@ def run_sample_test(
             mode=NOTES_MODE,
             include_reconstruction=False,
         )
-        document, _ = _dispatch(
+        document, _, _ = _dispatch(
             vault,
             account,
             preview,

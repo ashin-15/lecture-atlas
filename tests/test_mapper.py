@@ -1,14 +1,14 @@
 """Mock-only checks for AI concept mapping: vault isolation, redaction, OAuth PKCE/JWKS,
 Responses SSE (input array, store=false, response.completed),
-Prompt Pack, GLib import/map dispatch, and strict source-link validation."""
+GLib import/map dispatch, and strict source-link validation."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
-import socket
 import stat
+import sys
 import time
 import unittest
 import urllib.error
@@ -25,9 +25,12 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
+sys.path.insert(0, str(Path(__file__).parent))
+
+import test_cloud_notes as cloud
+
 from lecture_atlas.library import Library
 from lecture_atlas.mapper import (
-    import_prompt_pack,
     prepare_consent_preview,
     run_mapping,
     validate_concept_map,
@@ -218,7 +221,7 @@ class MapperTests(unittest.TestCase):
             self.assertNotIn("gemini-inherited-secret", serialized)
             self.assertEqual(
                 {p["id"] for p in PROVIDER_CATALOG},
-                {"chatgpt_plan", "claude_api", "prompt_pack"},
+                {"claude_code", "chatgpt_plan", "codex", "claude_api"},
             )
             self.assertEqual(DEFAULT_CHATGPT_USAGE_URL, "https://chatgpt.com/settings/usage")
             self.assertIn("enabled credits", provider_info("chatgpt_plan")["billing_note"])
@@ -374,6 +377,7 @@ class MapperTests(unittest.TestCase):
                 client_id="oaiapp_aaa111",
                 scopes=(REQUIRED_CHATGPT_SCOPE,),
                 available_models=("eligible-slug-1",),
+                models_fetched_at=time.time(),
                 model="eligible-slug-1",
                 expires_at=time.time() + 3600,
             ),
@@ -604,6 +608,7 @@ class MapperTests(unittest.TestCase):
                 client_id="oaiapp_exp1",
                 scopes=(REQUIRED_CHATGPT_SCOPE,),
                 available_models=("eligible-slug-1",),
+                models_fetched_at=time.time(),
                 model="eligible-slug-1",
                 expires_at=time.time() - 120,
             ),
@@ -723,6 +728,7 @@ class MapperTests(unittest.TestCase):
                 billing_note=provider_info("chatgpt_plan")["billing_note"],
                 scopes=(REQUIRED_CHATGPT_SCOPE,),
                 available_models=("eligible-slug-1",),
+                models_fetched_at=time.time(),
                 model="eligible-slug-1",
                 expires_at=time.time() + 3600,
             ),
@@ -798,7 +804,9 @@ class MapperTests(unittest.TestCase):
                 )
             self.assertNotIn(token, str(err.exception))
             self.assertNotIn(token, json.dumps(vault.public_state()))
-            self.assertIn("[redacted]", vault.selected_account().last_error)
+            # The refusal keeps only the server's error code, so none of its message reaches the account record.
+            self.assertNotIn("Bearer", vault.selected_account().last_error)
+            self.assertIn("stopped", vault.selected_account().last_error)
 
             mode["kind"] = "completed"
             run_mapping(
@@ -887,23 +895,23 @@ class MapperTests(unittest.TestCase):
 
     def test_consent_binds_destination_and_sharing_confirmation(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
-        preview_pack = prepare_consent_preview(
-            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
+        preview = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="claude_code", provider="claude_code"
         )
-        preview_other_text = prepare_consent_preview(
-            self.library, self.lecture_id, {"custom_terms": "railways"}, account_id="prompt_pack", provider="prompt_pack"
+        preview_other = prepare_consent_preview(
+            self.library, self.lecture_id, {"custom_terms": "railways"}, account_id="claude_code", provider="claude_code"
         )
-        self.assertNotEqual(preview_pack.sha256, preview_other_text.sha256)
+        self.assertNotEqual(preview.sha256, preview_other.sha256)
 
         with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
             run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="prompt_pack",
+                account_id="claude_code",
                 redaction_options={},
-                approved_sha256=preview_other_text.sha256,
-                expected_provider="prompt_pack",
+                approved_sha256=preview_other.sha256,
+                expected_provider="claude_code",
             )
 
         with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
@@ -911,34 +919,37 @@ class MapperTests(unittest.TestCase):
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="prompt_pack",
+                account_id="claude_code",
                 redaction_options={},
-                approved_sha256=preview_pack.sha256,
+                approved_sha256=preview.sha256,
                 expected_provider="chatgpt_plan",
             )
 
         vault.upsert_account(
             AccountMeta(
-                id="prompt_pack",
-                provider="prompt_pack",
-                label="Claude Prompt Pack",
+                id="claude_code",
+                provider="claude_code",
+                label="Claude plan",
                 status="connected",
-                billing_note=provider_info("prompt_pack")["billing_note"],
+                billing_note="-",
+                available_models=("claude-opus-5-6",),
+                model="claude-opus-5-6",
             ),
             select=True,
         )
-        preview_pack = prepare_consent_preview(
-            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
+        preview = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="claude_code", provider="claude_code", model="claude-opus-5-6"
         )
         with self.assertRaisesRegex(ValueError, "permission to share"):
             run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="prompt_pack",
+                account_id="claude_code",
                 redaction_options={},
-                approved_sha256=preview_pack.sha256,
-                expected_provider="prompt_pack",
+                approved_sha256=preview.sha256,
+                expected_provider="claude_code",
+                expected_model="claude-opus-5-6",
                 sharing_confirmed=False,
             )
 
@@ -1171,7 +1182,7 @@ class MapperTests(unittest.TestCase):
                     )
 
                 models = client.fetch_models(secret_rec["access_token"])
-                self.assertEqual(models, ("gpt-eligible-first", "gpt-eligible-second"))
+                self.assertEqual(models, {"gpt-eligible-first": "First", "gpt-eligible-second": "Second"})
                 self.assertEqual(seen["model_auth"], "Bearer mock_plan_token_111")
 
                 refreshed, new_exp, new_scopes = client.refresh_tokens(
@@ -1252,12 +1263,10 @@ class MapperTests(unittest.TestCase):
         self.assertTrue(any("Cannot import this file" in s for s in fake.view.scripts))
 
         fake._idle_notify("mapped", {"verified_count": 1}, lecture=1, request_id=7)
-        fake._idle_notify("prompt_pack_ready", {"prompt_text": "p", "pack_id": "abc"}, lecture=2, request_id=8)
         fake._idle_notify("map_error", "stopped", lecture=3, request_id=9)
         while ctx.pending():
             ctx.iteration(False)
         self.assertTrue(any('"event": "mapped"' in s and '"lecture": 1' in s and '"request_id": 7' in s for s in fake.view.scripts))
-        self.assertTrue(any('"event": "prompt_pack_ready"' in s and '"lecture": 2' in s and '"request_id": 8' in s for s in fake.view.scripts))
         self.assertTrue(any('"event": "map_error"' in s and '"lecture": 3' in s and '"request_id": 9' in s for s in fake.view.scripts))
 
     def test_concurrent_session_lock_and_picker_write_do_not_deadlock(self):
@@ -1340,53 +1349,34 @@ class MapperTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_loopback_url(bad)
 
-    def test_prompt_pack_preserves_map_and_uses_zero_sockets(self):
+    def test_a_reply_that_fails_the_source_checks_never_replaces_the_saved_map(self):
+        # Intent: the captain's task keeps the source checks as they are on every route that can write a map.
         vault = AccountVault(self.root / "vault", store=MemoryStore())
         vault.upsert_account(
-            AccountMeta(
-                id="prompt_pack",
-                provider="prompt_pack",
-                label="Claude Prompt Pack",
-                status="connected",
-                billing_note=provider_info("prompt_pack")["billing_note"],
-            ),
+            AccountMeta(id="claude_api", provider="claude_api", label="Claude", status="connected", billing_note="-",
+                        available_models=(cloud.CLAUDE_MODEL,), model=cloud.CLAUDE_MODEL),
+            {"api_key": cloud.CLAUDE_KEY},
             select=True,
         )
         preview = prepare_consent_preview(
-            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
+            self.library, self.lecture_id, {}, account_id="claude_api", provider="claude_api", model=cloud.CLAUDE_MODEL
         )
-        with patch.object(socket, "create_connection", side_effect=AssertionError("unexpected network call")):
-            exported = run_mapping(
-                self.library,
-                vault,
-                self.lecture_id,
-                account_id="prompt_pack",
-                redaction_options={},
-                approved_sha256=preview.sha256,
-                expected_provider="prompt_pack",
-                sharing_confirmed=True,
-            )
-            self.assertEqual(exported["pack"]["prompt_text"], preview.outgoing_text)
-            good = import_prompt_pack(
-                self.library,
-                self.lecture_id,
-                json.dumps(self._valid_concepts_payload()),
-                server_consent_sha256=preview.sha256,
-            )
-            self.assertEqual(good["verified_count"], 1)
 
-            before_pack = self.library.concept_map(self.lecture_id)
-            for bad in (
-                "not json",
-                "[" * 2000 + "]" * 2000,
-                json.dumps({"concepts": []}),
-                json.dumps({"concepts": [{"title": "Empty", "spans": []}]}),
-                json.dumps({"concepts": [{"title": "Unknown", "spans": [{"passage_id": 99999, "quote": "fake"}]}]}),
-                json.dumps({"concepts": [{"title": "Invented", "spans": [{"passage_id": self.passages[1]["id"], "quote": "never said"}]}]}),
-            ):
-                with self.subTest(bad=bad[:25]), self.assertRaises((ProviderError, ValueError)):
-                    import_prompt_pack(self.library, self.lecture_id, bad)
-            self.assertEqual(self.library.concept_map(self.lecture_id), before_pack)
+        def map_with(events):
+            with cloud.StandIn(claude_events=events) as stand_in:
+                return run_mapping(
+                    self.library, vault, self.lecture_id, account_id="claude_api", redaction_options={},
+                    approved_sha256=preview.sha256, expected_provider="claude_api", expected_model=cloud.CLAUDE_MODEL,
+                    sharing_confirmed=True, claude_base_url=stand_in.base,
+                )
+
+        good = map_with(cloud.StandIn.claude_stream(self._valid_concepts_payload()))
+        self.assertEqual(good["verified_count"], 1)
+        before = self.library.concept_map(self.lecture_id)
+        for label, reply in (("not an object", "not json"), ("no concepts", {"concepts": []})):
+            with self.subTest(label), self.assertRaises((ProviderError, ValueError)):
+                map_with(cloud.StandIn.claude_stream(reply))
+        self.assertEqual(self.library.concept_map(self.lecture_id), before)
 
     def test_source_link_validator_flags_income_gap_unanchored_qual_and_huge_ints(self):
         note_path = self.root / "income.txt"
@@ -1870,7 +1860,7 @@ class MapperTests(unittest.TestCase):
                 patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
                 patch("webbrowser.open", side_effect=fake_browser_open),
                 patch.object(ChatGPTPlanClient, "exchange_code", new=fake_exchange),
-                patch.object(ChatGPTPlanClient, "fetch_models", return_value=("m1",)),
+                patch.object(ChatGPTPlanClient, "fetch_models", return_value={"m1": "m1"}),
             ):
                 desktop.login_busy = True
                 worker = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, "attempt-1"), daemon=True)
@@ -1926,6 +1916,7 @@ class MapperTests(unittest.TestCase):
                 self.assertLess(order.index("clear_finished"), order.index("exchange"))
                 self.assertIsNone(desktop._pending_signin_payload())
                 self.assertFalse(desktop.login_busy)
+                self.assertEqual(vault.selected_account().model, "m1")
 
             real_sync_clear = Desktop._sync_notify_clear.__get__(desktop, Desktop)
             for mode in ("submit_error", "finish_error", "timeout"):
@@ -2046,7 +2037,7 @@ class MapperTests(unittest.TestCase):
                 patch("lecture_atlas.__main__._start_loopback_callback", side_effect=capturing_start),
                 patch("webbrowser.open", return_value=True),
                 patch.object(ChatGPTPlanClient, "exchange_code", new=good_exchange),
-                patch.object(ChatGPTPlanClient, "fetch_models", return_value=("m2",)),
+                patch.object(ChatGPTPlanClient, "fetch_models", return_value={"m2": "m2"}),
             ):
                 desktop.login_busy = True
                 w2 = Thread(target=desktop._handle_connect_chatgpt, args=(0, None, "attempt-ok"), daemon=True)

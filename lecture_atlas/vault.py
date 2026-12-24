@@ -8,7 +8,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock, local
@@ -192,12 +192,19 @@ def default_credential_store(directory: Path) -> CredentialStore:
         return FileStore(directory / "credentials.vault.json")
 
 
+def kept_model(chosen: str, listed, default: str) -> str:
+    """A withdrawn choice is left empty for the person to pick again, never swapped for another model."""
+    if not chosen:
+        return default
+    return chosen if chosen in listed else ""
+
+
 @dataclass(frozen=True)
 class AccountMeta:
     """Non-secret account metadata saved in accounts.json and shown in the picker."""
 
     id: str
-    provider: str  # chatgpt_plan | claude_api | prompt_pack; retired local_gemma/local_model/offline records stay listed but unusable
+    provider: str  # claude_code | chatgpt_plan | codex | claude_api; retired records stay listed but unusable
     label: str
     status: str  # connected | disconnected | error
     billing_note: str
@@ -212,6 +219,8 @@ class AccountMeta:
     credential_backend: str = ""
     connected_at: str = ""
     last_error: str = ""
+    model_names: dict[str, str] = field(default_factory=dict)  # display name per entry of available_models
+    models_fetched_at: float = 0.0  # seconds since the epoch
 
     def to_public_dict(self) -> dict:
         data = asdict(self)
@@ -350,6 +359,8 @@ class AccountVault:
                     credential_backend=item.get("credential_backend", ""),
                     connected_at=item.get("connected_at", ""),
                     last_error=item.get("last_error", ""),
+                    model_names=dict(item.get("model_names") or {}),
+                    models_fetched_at=float(item.get("models_fetched_at", 0.0)),
                 )
             )
         return result
@@ -519,6 +530,24 @@ class AccountVault:
             updated = [replace(a, model=model) if a.id == account_id else a for a in accounts]
             self._save(state["host_id"], state["selected_id"], updated)
             return next(a for a in updated if a.id == account_id)
+
+    def update_models(self, account_id: str, names: dict[str, str], *, fetched_at: float) -> AccountMeta:
+        """Replace the model list. A chosen model that is no longer listed is left empty for the person to pick."""
+        with self._vault_lock(), self._lock:
+            state = self._load()
+            accounts = self._parse_accounts(state["accounts"])
+            target = next((a for a in accounts if a.id == account_id), None)
+            if not target:
+                raise ValueError("Selected account does not exist.")
+            updated = replace(
+                target,
+                available_models=tuple(names),
+                model_names=dict(names),
+                models_fetched_at=fetched_at,
+                model=kept_model(target.model, names, ""),
+            )
+            self._save(state["host_id"], state["selected_id"], [updated if a.id == account_id else a for a in accounts])
+            return updated
 
     def get_secret(self, account_id: str) -> dict | None:
         with self._lock:

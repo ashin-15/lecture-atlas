@@ -142,8 +142,6 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .preview-meta { margin: 12px 0 6px; font-size: 12px; color: var(--muted); }
 .mono { font-family: var(--mono); font-size: 11px; }
 #consent-preview { max-height: 220px; overflow: auto; white-space: pre-wrap; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font: 12px/1.5 var(--mono); color: var(--body); }
-.pack-section { display: grid; gap: 6px; margin-top: 12px; }
-.pack-section textarea { width: 100%; resize: vertical; background: var(--bg); font: 12px/1.45 var(--mono); }
 .aside-head { position: sticky; top: 0; z-index: 1; background: var(--rail); padding-bottom: 10px; }
 .aside-head h2 { position: static; padding-bottom: 8px; }
 .segmented { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }

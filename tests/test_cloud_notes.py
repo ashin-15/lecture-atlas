@@ -22,9 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import synthetic_notes as sn
 
 from lecture_atlas.cloud_notes import (
-    DEFAULT_CAP_USD,
     MAX_OUTGOING_CHARS,
-    estimate_cost,
     _sample_library,
     prepare_cloud_notes_preview,
     prepare_sample_test,
@@ -35,10 +33,12 @@ from lecture_atlas.cloud_notes import (
 from lecture_atlas.gemma_cleanup import delete_gemma_files, gemma_files_status
 from lecture_atlas.library import Library
 from lecture_atlas.providers import (
+    DEFAULT_CAP_USD,
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
     ClaudeAPIClient,
     ProviderError,
+    estimate_cost,
 )
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
@@ -147,7 +147,7 @@ class CloudNotesCase(unittest.TestCase):
         self.vault.upsert_account(
             AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
                         billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
-                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client"),
+                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
             {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
              "scope": REQUIRED_CHATGPT_SCOPE},
             select=True,
@@ -328,8 +328,8 @@ class CapAndFailureTests(CloudNotesCase):
         self.assertAlmostEqual(estimate_cost("claude_api", CLAUDE_MODEL, "é" * 1000)["worst_case_usd"], 0.648, places=6)
 
     def test_a_model_without_a_verified_price_cannot_be_used(self):
-        with self.assertRaisesRegex(ValueError, "No verified price for claude-sonnet-5-6"):
-            estimate_cost("claude_api", "claude-sonnet-5-6", "text")
+        with self.assertRaisesRegex(ValueError, "No verified price for claude-fable-5-2"):
+            estimate_cost("claude_api", "claude-fable-5-2", "text")
 
     def test_cap_equal_to_the_worst_case_minus_a_fraction_of_a_cent_still_refuses(self):
         self.connect_claude()
@@ -530,7 +530,7 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
         stopped = threading.Event()
         with StandIn(chatgpt_reply=self.reply) as gpt:
             preview = self.approve("chatgpt_plan", "chatgpt_plan", "synthetic-gpt")
-            with mock.patch("lecture_atlas.cloud_notes._ensure_chatgpt_token", side_effect=lambda *a, **k: (stopped.set(), "refreshed")[1]):
+            with mock.patch("lecture_atlas.mapper._ensure_chatgpt_token", side_effect=lambda *a, **k: (stopped.set(), "refreshed")[1]):
                 with self.assertRaisesRegex(ValueError, "Cancelled before sending"):
                     run_cloud_notes(
                         self.library, self.vault, self.lid, account_id="chatgpt_plan", redaction_options=None,
@@ -712,7 +712,7 @@ class DesktopJourneyTests(CloudNotesCase):
             self.desktop.claude_base_url = sample_claude.base
             self.desktop._handle_connect_claude(f"  {CLAUDE_KEY} ", "")
             self.assertEqual(self.vault.selected_id(), "claude_api")
-            self.assertEqual(self.vault.get_account("claude_api").available_models, (CLAUDE_MODEL,))
+            self.assertEqual(self.vault.get_account("claude_api").available_models, (CLAUDE_MODEL, "claude-sonnet-5-6"))
             self.assertEqual([r["method"] for r in sample_claude.requests], ["GET"])
 
             self.desktop._handle_preview_sample_test({"account_id": "claude_api"})

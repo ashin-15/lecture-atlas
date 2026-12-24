@@ -24,7 +24,7 @@
       <button id="choose" disabled class="primary"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>Import</button>
     </div>
   </header>
-  <div id="notice" role="status" hidden><span></span><button aria-label="Dismiss message">Dismiss</button></div>
+  <div id="notice" role="status" hidden><span></span><button type="button" id="notice-cancel" hidden>Cancel mapping</button><button type="button" id="notice-dismiss" aria-label="Dismiss message">Dismiss</button></div>
   <div class="workspace">
     <nav id="courses" aria-label="Courses in class order">
       <h2>Courses <small>Class order</small></h2>
@@ -131,7 +131,7 @@
     <div class="dialog-head">
       <div>
         <h1>AI accounts</h1>
-        <p>Pick ChatGPT plan or Claude. The one you select writes the whole study document and map from the transcript text you approve. No preset account, no imported credentials, no local generation, no automatic switching.</p>
+        <p>Pick a ChatGPT plan or Claude. The one you select writes the whole study document and map from the transcript text you approve. No preset account, no local generation, no automatic switching.</p>
       </div>
       <span id="vault-badge" class="badge"></span>
     </div>
@@ -152,12 +152,12 @@
     <div class="divider"></div>
     <div id="provider-grid" class="setup-grid"></div>
     <div id="gemma-cleanup" class="stack" hidden></div>
-    <p class="policy-note">Not used: Claude subscription login, OpenAI or Gemini API keys, and reading credentials from other apps or environment variables. Audio is transcribed on this device and never sent; only the transcript text you approve is.</p>
+    <p class="policy-note">Lecture Atlas never opens another program's sign-in files, and does not use OpenAI or Gemini API keys or API keys set in your environment. Audio is transcribed on this device and never sent; only the transcript text you approve is.</p>
     <div class="actions"><button type="button" id="close-accounts">Done</button></div>
   </dialog>
 
   <dialog id="consent-dialog" class="wide">
-    <h1>Plain map or Prompt Pack: review outgoing text</h1>
+    <h1>Plain map: review outgoing text</h1>
     <p id="consent-dest"></p>
     <p id="consent-feedback" class="dialog-feedback" hidden></p>
     <div class="redaction-controls">
@@ -169,6 +169,9 @@
     </div>
     <label>Redact custom names or terms (comma-separated)
       <input type="text" id="red-custom" placeholder="e.g. Dr. Patel, Asha">
+    </label>
+    <label id="map-cap-row" hidden>Spending cap for this lecture, in dollars (nothing is sent if the worst case is higher)
+      <input type="number" id="map-cap" min="0.01" step="any" value="3">
     </label>
     <div class="preview-meta">
       <span id="preview-stats"></span>
@@ -184,32 +187,10 @@
       <input type="checkbox" id="confirm-sharing">
       I have permission to share this text and it excludes prohibited children's information.
     </label>
-    <p class="policy-note">Local audio never leaves this device. The preview above is the exact prompt text sent or copied. Stopping on error never switches providers.</p>
+    <p class="policy-note">Local audio never leaves this device. The preview above is the exact prompt text sent. Stopping on error never switches providers.</p>
     <div class="actions">
       <button type="button" id="cancel-consent">Cancel</button>
-      <button type="button" id="open-pack-import">Import Prompt Pack JSON</button>
       <button type="button" id="approve-map" class="primary">Approve &amp; map</button>
-    </div>
-  </dialog>
-
-  <dialog id="pack-dialog" class="wide">
-    <h1>Claude Prompt Pack</h1>
-    <p>Copy the approved prompt into your own Claude.ai chat, then paste the returned JSON below to validate every quote and timestamp.</p>
-    <p id="pack-feedback" class="dialog-feedback" hidden></p>
-    <div class="pack-section">
-      <div class="row-between">
-        <strong>1. Approved outgoing prompt</strong>
-        <button type="button" id="copy-pack">Copy prompt</button>
-      </div>
-      <textarea id="pack-prompt" readonly rows="7" aria-label="Approved prompt text"></textarea>
-    </div>
-    <div class="pack-section">
-      <strong>2. Paste JSON reply</strong>
-      <textarea id="pack-reply" rows="7" placeholder='{"concepts": [...]}' aria-label="JSON reply from Claude"></textarea>
-    </div>
-    <div class="actions">
-      <button type="button" id="close-pack">Close</button>
-      <button type="button" id="submit-pack" class="primary">Validate &amp; save map</button>
     </div>
   </dialog>
 

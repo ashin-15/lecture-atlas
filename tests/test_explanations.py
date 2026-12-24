@@ -1,21 +1,24 @@
 """Tests for LEA-22 lecture-only worked explanations, MathML AST validation, and consent binding."""
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent))
+
+import test_cloud_notes as cloud
+
 from lecture_atlas.library import Library
 from lecture_atlas.mapper import (
-    import_prompt_pack,
     prepare_consent_preview,
     run_mapping,
     validate_concept_map,
     validate_math_ast,
 )
-from lecture_atlas.providers import ProviderError
 from lecture_atlas.redaction import EXPLANATION_INSTRUCTIONS, MAPPER_INSTRUCTIONS
-from lecture_atlas.vault import AccountMeta, AccountVault
+from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
 FOURIER_INTEGRAL_AST = {
     "expr": {
@@ -286,14 +289,14 @@ class ExplanationTests(unittest.TestCase):
         # Intent: LEA-22 any change to the preview (including Include explanations) invalidates approval.
         vault = AccountVault(self.root / "vault")
         vault.upsert_account(
-            AccountMeta(id="prompt_pack", provider="prompt_pack", label="Prompt Pack", status="connected", billing_note="Zero cost"),
+            AccountMeta(id="claude_code", provider="claude_code", label="Claude plan", status="connected", billing_note="-"),
             select=True,
         )
         map_only = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="prompt_pack", provider="prompt_pack", include_explanations=False
+            self.library, self.hist["id"], {}, account_id="claude_code", provider="claude_code", include_explanations=False
         )
         with_exp = prepare_consent_preview(
-            self.library, self.hist["id"], {}, account_id="prompt_pack", provider="prompt_pack", include_explanations=True
+            self.library, self.hist["id"], {}, account_id="claude_code", provider="claude_code", include_explanations=True
         )
         self.assertIn(MAPPER_INSTRUCTIONS, map_only.outgoing_text)
         self.assertIn(EXPLANATION_INSTRUCTIONS, with_exp.outgoing_text)
@@ -306,17 +309,36 @@ class ExplanationTests(unittest.TestCase):
                 self.library,
                 vault,
                 self.hist["id"],
-                account_id="prompt_pack",
+                account_id="claude_code",
                 redaction_options={},
                 approved_sha256=map_only.sha256,
-                expected_provider="prompt_pack",
+                expected_provider="claude_code",
                 include_explanations=True,
+            )
+
+    def map_reply(self, lecture_id, reply):
+        """Map one lecture the way the app does, with a loopback stand-in giving the reply."""
+        vault = AccountVault(self.root / "claude-vault", store=MemoryStore())
+        vault.upsert_account(
+            AccountMeta(id="claude_api", provider="claude_api", label="Claude", status="connected", billing_note="-",
+                        available_models=(cloud.CLAUDE_MODEL,), model=cloud.CLAUDE_MODEL),
+            {"api_key": cloud.CLAUDE_KEY},
+        )
+        preview = prepare_consent_preview(
+            self.library, lecture_id, {}, account_id="claude_api", provider="claude_api", model=cloud.CLAUDE_MODEL,
+            include_explanations=True,
+        )
+        with cloud.StandIn(claude_reply=json.loads(reply)) as stand_in:
+            return run_mapping(
+                self.library, vault, lecture_id, account_id="claude_api", redaction_options={},
+                approved_sha256=preview.sha256, expected_provider="claude_api", expected_model=cloud.CLAUDE_MODEL,
+                sharing_confirmed=True, include_explanations=True, claude_base_url=stand_in.base,
             )
 
     def test_older_map_without_steps_stays_readable(self):
         passage = self.hist_passages[1]
         plain = json.dumps({"concepts": [{"title": "Freight costs", "spans": [{"passage_id": passage["id"], "quote": "freight costs"}]}]})
-        old_map = import_prompt_pack(self.library, self.hist["id"], plain)
+        old_map = self.map_reply(self.hist["id"], plain)
         self.assertFalse(old_map["has_explanations"])
         self.assertNotIn("steps", old_map["nodes"][0])
 
@@ -331,26 +353,11 @@ class ExplanationTests(unittest.TestCase):
                 ]
             }
         )
-        saved = import_prompt_pack(self.library, self.hist["id"], with_steps)
+        saved = self.map_reply(self.hist["id"], with_steps)
         self.assertTrue(saved["has_explanations"])
         self.assertEqual(saved["nodes"][0]["steps"][0]["kind"], "result")
 
-        bad_reply = json.dumps(
-            {
-                "concepts": [
-                    {
-                        "title": "Bad step",
-                        "spans": [{"passage_id": passage["id"], "quote": "freight costs"}],
-                        "steps": [{"kind": "result", "text": "Fabricated", "sources": [{"passage_id": 999, "quote": "nope"}]}],
-                    }
-                ]
-            }
-        )
-        with self.assertRaises((ProviderError, ValueError)):
-            import_prompt_pack(self.library, self.hist["id"], bad_reply)
-        self.assertEqual(self.library.concept_map(self.hist["id"]), saved)
-
-    def test_prompt_pack_reply_returns_validated_explanation_steps(self):
+    def test_a_mapping_reply_returns_validated_explanation_steps(self):
         p0, p2, p3 = self.math_passages[0], self.math_passages[2], self.math_passages[3]
         reply_payload = {
             "concepts": [
@@ -382,7 +389,7 @@ class ExplanationTests(unittest.TestCase):
                 }
             ]
         }
-        saved = import_prompt_pack(self.library, self.math["id"], json.dumps(reply_payload))
+        saved = self.map_reply(self.math["id"], json.dumps(reply_payload))
         self.assertTrue(saved["has_explanations"])
         self.assertEqual(saved["verified_count"], 1)
         self.assertEqual(saved["flagged_count"], 0)

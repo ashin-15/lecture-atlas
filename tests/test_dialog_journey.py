@@ -149,7 +149,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         vault.upsert_account(
             AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
                         billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
-                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client"),
+                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
             {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
              "scope": REQUIRED_CHATGPT_SCOPE},
             select=False,
@@ -168,11 +168,12 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         for name, value in dict(
             library=library, vault=vault, pending=None, job=None, import_thread=None, map_busy=False, notes_busy=False,
             delete_busy=False, rename_busy=False, login_busy=False, disconnect_busy=False, _closing=False,
-            _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={}, approved_packs={},
+            _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={},
             _critical_threads=set(),
         ).items():
             setattr(desktop, name, value)
         desktop._notes_cancel = threading.Event()
+        desktop._map_cancel = threading.Event()
         desktop._signin_lock = threading.Lock()
         desktop._critical_lock = threading.Lock()
         from concurrent.futures import ThreadPoolExecutor
