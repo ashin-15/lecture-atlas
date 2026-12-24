@@ -676,6 +676,33 @@ class DependencyTests(unittest.TestCase):
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", seen)
 
 
+class OptionalReportTests(unittest.TestCase):
+    """Claude API keys are saved through the Secret 1 typelib, which Ubuntu does not install with the
+    required packages, so the installer must say so instead of leaving a 'keyring not available' surprise."""
+
+    def report(self, found: dict) -> str:
+        with TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "python"
+            fake.write_text("#!/bin/sh\necho '" + json.dumps(found) + "'\n")
+            fake.chmod(0o755)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                inst.optional_report(str(fake))
+        return out.getvalue()
+
+    def test_missing_secret_typelib_is_named_for_both_distributions(self):
+        text = self.report({"ffmpeg": True, "cryptography": True, "secret": False})
+        self.assertIn("gir1.2-secret-1", text)
+        self.assertIn("libsecret", text)
+
+    def test_present_secret_typelib_is_silent(self):
+        self.assertEqual(self.report({"ffmpeg": True, "cryptography": True, "secret": True}), "")
+
+    def test_real_probe_reports_the_secret_key(self):
+        out = subprocess.run([sys.executable, "-I", "-c", inst.OPTIONAL_PROBE], capture_output=True, text=True)
+        self.assertIn("secret", json.loads(out.stdout))
+
+
 class BootstrapCommandTests(unittest.TestCase):
     # Intent: "one tested private curl command with a fixed reviewed bootstrap pin; header via pipe;
     # independently pinned bootstrap digest before execution; no credentials in commands or logs".

@@ -63,7 +63,7 @@ system package. Saved sign-ins stay until you disconnect them in the app.
   verified by size and SHA-256. Installed copies keep this environment under
   `$XDG_DATA_HOME/lecture-atlas/speech/`, outside the replaceable code, so updates and rollbacks do not
   touch it. FFmpeg with `fd` input is needed for audio import.
-- **Study notes:** use the cloud provider you select in the app; the installer downloads no models and sends nothing. Downloaded Gemma files from older releases are never touched by the installer.
+- **Study notes:** use the cloud provider you select in the app. Saving a Claude API key needs the Secret 1 keyring typelib (`gir1.2-secret-1` on Ubuntu, `libsecret` on CachyOS); the installer reports it as optional and does not install it; the installer downloads no models and sends nothing. Downloaded Gemma files from older releases are never touched by the installer.
 
 ## Checking the installer on clean systems
 

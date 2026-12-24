@@ -95,7 +95,14 @@ def has(m):
         __import__(m); return True
     except Exception:
         return False
-print(json.dumps({"ffmpeg": bool(shutil.which("ffmpeg")), "cryptography": has("cryptography")}))
+def secret():
+    try:
+        import gi; gi.require_version("Secret", "1")
+        from gi.repository import Secret
+        return True
+    except Exception:
+        return False
+print(json.dumps({"ffmpeg": bool(shutil.which("ffmpeg")), "cryptography": has("cryptography"), "secret": secret()}))
 '''
 ICON = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!-- {MARK} -->
@@ -300,6 +307,9 @@ def optional_report(python: str):
         say("Optional: FFmpeg is not installed, so importing audio is unavailable. Reading and samples work.")
     if not found.get("cryptography"):
         say("Optional: python cryptography is not installed, so Sign in with ChatGPT is unavailable.")
+    if not found.get("secret"):
+        say("Optional: the Secret 1 keyring typelib is not installed (gir1.2-secret-1 on Ubuntu, libsecret on "
+            "CachyOS), so saving a Claude API key is unavailable.")
 
 
 # ---- release selection and verification ----------------------------------------------------------
