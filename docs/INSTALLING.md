@@ -24,8 +24,8 @@ Append flags to the last line (for example `install.py --check`).
 
 - Refuses to run as root. It needs system Python 3.12+, GTK 3, WebKitGTK 4.1, GStreamer WAV playback
   and SQLite FTS5. If packages are missing (`--deps prompt`, the default) it prints the exact
-  `sudo pacman -S --needed --noconfirm ...` or `sudo apt-get install -y ...` command and, only after you answer yes in
-  a terminal, runs that one command with administrator access. `--deps check` (or `--check`) lists the
+  `sudo pacman -S --needed ...` or `sudo apt-get install --no-install-recommends ...` command and, only after you answer yes in
+  a terminal, runs that one command with administrator access; the package manager then shows its own transaction (added and removed packages) and asks before acting. `--deps check` (or `--check`) lists the
   command and never elevates. Declining, no terminal or no sudo stops without changes.
 - Selects the latest stable (not draft, not prerelease) release, or `--version X.Y.Z`. It requires an
   **immutable** release, runs `gh release verify` and `gh release verify-asset` on all three assets,

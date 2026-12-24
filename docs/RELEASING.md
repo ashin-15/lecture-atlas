@@ -104,6 +104,9 @@ at most seven days, check workflows read no secrets and no step interpolates eve
 After a release exists, `tools/bootstrap_command.py --commit <reviewed commit>` prints the one curl
 command (see docs/INSTALLING.md). The commit must be on private `main` and `install.py` at that commit
 is what the printed sha256 pins; a later change to `install.py` needs a new reviewed commit and a new
-command. Verify the exact command against the published release before announcing it. The installer
+command. Release notes come from the changelog entry (`compose_notes`), so put the printed command in that
+entry's `### Installation` section before the release is approved. Its `--commit` must be an *earlier*
+commit than the one carrying the changelog, already on private `main`, whose `install.py` is the
+reviewed one (the digest cannot name the commit that contains it). Verify the exact command against the published release before announcing it. The installer
 only installs releases that are published, immutable and verified, so it complements this process and
 does not publish anything.

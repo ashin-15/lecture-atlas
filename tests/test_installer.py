@@ -265,6 +265,20 @@ class IntegrationTests(InstallerCase):
         self.assertTrue((self.opt / "install.py").is_file())
         self.assertEqual(sorted(p.name for p in (self.opt / "versions/0.1.0").rglob("*") if p.name == "__pycache__"), [])
 
+    def test_launcher_names_the_interpreter_as_invoked_not_its_versioned_target(self):
+        # A system Python minor upgrade removes python3.N; the launcher must keep working.
+        self.publish("0.1.0")
+        versioned = self.tmp / "python3.99"
+        versioned.symlink_to(os.path.realpath(sys.executable))
+        alias = self.tmp / "python3"
+        alias.symlink_to(versioned)
+        result = subprocess.run([str(alias), "-I", str(ROOT / "install.py")], capture_output=True, text=True,
+                                env=self.env, stdin=subprocess.DEVNULL, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launcher = (self.home / ".local/bin/lecture-atlas").read_text()
+        self.assertIn(f"python={alias}\n", launcher)
+        self.assertNotIn("python3.99", launcher)
+
     def test_rerun_is_a_no_op_and_repairs_a_deleted_launcher(self):
         self.publish("0.1.0")
         self.install()
@@ -587,16 +601,16 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(inst.package_manager(ubuntu), "apt")
         self.assertIsNone(inst.package_manager({"ID": "fedora"}))
         self.assertEqual(inst.install_command("pacman", ["gtk", "webkit"]),
-                         ["pacman", "-S", "--needed", "--noconfirm", "gtk3", "webkit2gtk-4.1"])
+                         ["pacman", "-S", "--needed", "gtk3", "webkit2gtk-4.1"])
         self.assertEqual(inst.install_command("apt", ["gi", "gstreamer"]),
-                         ["apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gstreamer-1.0",
+                         ["apt-get", "install", "--no-install-recommends", "python3-gi", "gir1.2-gstreamer-1.0",
                           "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"])
 
     def test_confirmed_command_is_shown_and_elevated_once(self):
         ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["webkit"])
         self.assertTrue(ok)
-        elevate.assert_called_once_with(["apt-get", "install", "-y", "--no-install-recommends", "gir1.2-webkit2-4.1"])
-        self.assertIn("sudo apt-get install -y --no-install-recommends gir1.2-webkit2-4.1", out)
+        elevate.assert_called_once_with(["apt-get", "install", "--no-install-recommends", "gir1.2-webkit2-4.1"])
+        self.assertIn("sudo apt-get install --no-install-recommends gir1.2-webkit2-4.1", out)
         asked.assert_called_once()
 
     def test_declining_changes_nothing(self):
@@ -610,7 +624,7 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(ok)
         elevate.assert_not_called()
         asked.assert_not_called()
-        self.assertIn("sudo pacman -S --needed --noconfirm gtk3", out)
+        self.assertIn("sudo pacman -S --needed gtk3", out)
 
     def test_check_mode_never_elevates_or_asks(self):
         ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["gi"], mode="check")
@@ -646,9 +660,9 @@ class DependencyTests(unittest.TestCase):
                 mock.patch.object(inst.shutil, "which", side_effect=lambda n, path=None: f"/usr/bin/{n}"), \
                 mock.patch.object(inst.subprocess, "run",
                                   side_effect=lambda argv, env=None: calls.append((argv, env)) or mock.Mock(returncode=0)):
-            inst.elevate(["pacman", "-S", "--needed", "--noconfirm", "gtk3"])
+            inst.elevate(["pacman", "-S", "--needed", "gtk3"])
         argv, env = calls[0]
-        self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "gtk3"])
+        self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "gtk3"])
         self.assertTrue(set(env) <= {"PATH", "LANG", "TERM", "DEBIAN_FRONTEND"}, env)
 
     def test_gh_gets_its_sign_in_but_nothing_unrelated(self):

@@ -53,7 +53,9 @@ def main():
         prepared = docker("exec", name, "sh", "-c", f"{PREP[flavor]} && {USER} && head -3 /etc/os-release")
         print(prepared.stdout)
         as_user = "su tester -c "
-        pty = ("printf '%s\\n' {answer} | script -qec 'python3 -I /src/install.py' /dev/null")
+        # The installer asks once; the package manager then shows its transaction and asks itself (apt and
+        # pacman both default to yes on an empty line, and pacman may offer provider choices).
+        pty = ("printf '%s\\n' {answer} '' '' '' '' '' '' | script -qec 'python3 -I /src/install.py' /dev/null")
 
         def step(script):
             r = docker("exec", name, "sh", "-c", f"cd /home/tester && {as_user}\"{script}\"", check=False)

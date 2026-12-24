@@ -46,16 +46,16 @@ GH_ENV = ("PATH", "HOME", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "X
 
 PACKAGES = {
     "pacman": {
-        "python": ["python"], "gi": ["python-gobject"], "gtk": ["gtk3"], "webkit": ["webkit2gtk-4.1"],
+        "gi": ["python-gobject"], "gtk": ["gtk3"], "webkit": ["webkit2gtk-4.1"],
         "gstreamer": ["gstreamer", "gst-plugins-base", "gst-plugins-good"],
     },
     "apt": {
-        "python": ["python3"], "gi": ["python3-gi"], "gtk": ["gir1.2-gtk-3.0"],
+        "gi": ["python3-gi"], "gtk": ["gir1.2-gtk-3.0"],
         "webkit": ["gir1.2-webkit2-4.1"],
         "gstreamer": ["gir1.2-gstreamer-1.0", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"],
     },
 }
-LABELS = {"python": "Python 3.12 or newer", "gi": "PyGObject", "gtk": "GTK 3", "webkit": "WebKitGTK 4.1",
+LABELS = {"gi": "PyGObject", "gtk": "GTK 3", "webkit": "WebKitGTK 4.1",
           "gstreamer": "GStreamer with WAV playback", "fts5": "SQLite with full-text search (FTS5)"}
 # Each probe names one capability; the sample WAV pipeline is built, not played, so no sound device
 # or display is needed to check.
@@ -67,7 +67,6 @@ def attempt(name, fn):
         fn(); out[name] = True
     except Exception:
         out[name] = False
-def python(): assert sys.version_info >= (3, 12)
 def gi():
     import gi
 def gtk():
@@ -85,7 +84,7 @@ def gstreamer():
 def fts5():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
-for n, f in (("python", python), ("gi", gi), ("gtk", gtk), ("webkit", webkit), ("gstreamer", gstreamer), ("fts5", fts5)):
+for n, f in (("gi", gi), ("gtk", gtk), ("webkit", webkit), ("gstreamer", gstreamer), ("fts5", fts5)):
     attempt(n, f)
 print(json.dumps(out))
 '''
@@ -240,10 +239,10 @@ def missing_capabilities(found: dict) -> list[str]:
 def install_command(manager: str, missing: list[str]) -> list[str]:
     packages = [p for cap in missing for p in PACKAGES[manager].get(cap, [])]
     if manager == "pacman":
-        # -S without -y: a partial database refresh is how Arch systems break. The confirmation was
-        # already given for this exact command, so the manager asks nothing more.
-        return ["pacman", "-S", "--needed", "--noconfirm", *packages]
-    return ["apt-get", "install", "-y", "--no-install-recommends", *packages]
+        # -S without -y: a partial database refresh is how Arch systems break. The manager shows its
+        # own transaction (added and removed packages) and asks before acting.
+        return ["pacman", "-S", "--needed", *packages]
+    return ["apt-get", "install", "--no-install-recommends", *packages]
 
 
 def elevate(command: list[str]) -> int:
@@ -558,7 +557,7 @@ def check_owned(path: Path):
             raise Failure(f"{path} exists and was not created by this installer; move it away first.")
 
 
-def write_owned(path: Path, text: str, mode: int, previous_hash: str | None) -> str:
+def write_owned(path: Path, text: str, mode: int) -> str:
     """Create or replace our own file atomically; never overwrite a file we did not write."""
     check_owned(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -593,12 +592,17 @@ def write_state(layout: Layout, state: dict):
     os.replace(tmp, layout.state)
 
 
+def check_all_owned(layout: Layout):
+    for owned in (layout.launcher, layout.desktop, layout.icon):
+        check_owned(owned)
+
+
 def integrate(layout: Layout, python: str):
     state = read_state(layout)
     files = state.get("files", {})
-    files["launcher"] = write_owned(layout.launcher, launcher_text(layout, python), 0o755, files.get("launcher"))
-    files["desktop"] = write_owned(layout.desktop, desktop_text(layout), 0o644, files.get("desktop"))
-    files["icon"] = write_owned(layout.icon, ICON, 0o644, files.get("icon"))
+    files["launcher"] = write_owned(layout.launcher, launcher_text(layout, python), 0o755)
+    files["desktop"] = write_owned(layout.desktop, desktop_text(layout), 0o644)
+    files["icon"] = write_owned(layout.icon, ICON, 0o644)
     write_state(layout, {**state, "python": python, "files": files, "version": layout.installed()})
     if str(layout.bin) not in layout.path.split(":"):
         say(f"Note: {layout.bin} is not on your PATH, so `lecture-atlas` will not run from a terminal until you "
@@ -643,8 +647,7 @@ def install(layout: Layout, python: str, args, release_info: dict | None = None)
     if installed == version:
         say(f"Lecture Atlas {version} is already installed; checking its launcher and menu entry.")
         if not args.check:
-            for owned in (layout.launcher, layout.desktop, layout.icon):
-                check_owned(owned)
+            check_all_owned(layout)
             integrate(layout, python)
         return 0
     if installed and version_key(version) < version_key(installed) and not args.version:
@@ -656,8 +659,7 @@ def install(layout: Layout, python: str, args, release_info: dict | None = None)
     if args.check:
         say(f"Check only: would {action} {version}. Nothing was changed.")
         return 0
-    for owned in (layout.launcher, layout.desktop, layout.icon):
-        check_owned(owned)
+    check_all_owned(layout)
     layout.opt.mkdir(parents=True, exist_ok=True)
     clean_staging(layout)
     stage = Path(tempfile.mkdtemp(dir=layout.opt, prefix=".staging-"))
@@ -818,7 +820,8 @@ def main(argv=None) -> int:
     if sys.version_info < (3, 12):
         raise Failure("Python 3.12 or newer is required; this is " + sys.version.split()[0] + ".")
     layout = Layout()
-    python = os.path.realpath(sys.executable)
+    # As invoked (/usr/bin/python3), not resolved: a Python minor upgrade must not break the launcher.
+    python = os.path.abspath(sys.executable)
     handle = None if args.check else lock(layout)
     try:
         if args.uninstall:
