@@ -307,6 +307,20 @@ class VersionTests(TempCase):
         self.assertNotIn("Misplaced", versions.release_notes_from(moved, FIXVER))
 
 
+CLAUSES = (
+    ("a digest", "inputs.approved_sha256 != ''"),
+    ("manual dispatch", "github.event_name == 'workflow_dispatch'"),
+    ("main only", "github.ref == 'refs/heads/main'"),
+    ("protection confirmation", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"),
+)
+REVERSALS = (
+    ("the digest", "inputs.approved_sha256 != ''", "inputs.approved_sha256 == ''"),
+    ("manual dispatch", "github.event_name == 'workflow_dispatch'", "github.event_name != 'workflow_dispatch'"),
+    ("main only", "github.ref == 'refs/heads/main'", "github.ref != 'refs/heads/main'"),
+    ("protection confirmation", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'", "vars.RELEASE_ENVIRONMENTS_PROTECTED != 'true'"),
+)
+
+
 class WorkflowTests(unittest.TestCase):
     # Intent: pin actions, contents read, separate authorized publisher, timeouts, short retention,
     # no automatic release, never run proposed code with write access.
@@ -360,18 +374,14 @@ class WorkflowTests(unittest.TestCase):
             "writer without a digest in its gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"))),
             "writer without the protection variable": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "inputs.approved_sha256 != ''"))),
             **{
-                f"writer condition without {name}": ("release.yml", mutate(rel, lambda d, a=part: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace(a, "true"))))
+                f"{job}: writer condition without {name}": ("release.yml", mutate(rel, lambda d, a=part, job=job: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace(a, "true"))))
                 for job in ("stage", "publish")
-                for name, part in (
-                    ("a digest", "inputs.approved_sha256 != ''"),
-                    ("manual dispatch", "github.event_name == 'workflow_dispatch'"),
-                    ("main only", "github.ref == 'refs/heads/main'"),
-                    ("protection confirmation", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"),
-                )
+                for name, part in CLAUSES
             },
             **{
-                f"writer condition with an empty digest allowed in {job}": ("release.yml", mutate(rel, lambda d, job=job: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace("inputs.approved_sha256 != ''", "inputs.approved_sha256 == ''"))))
+                f"{job}: writer condition with {name} reversed": ("release.yml", mutate(rel, lambda d, a=part, b=flipped, job=job: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace(a, b))))
                 for job in ("stage", "publish")
+                for name, part, flipped in REVERSALS
             },
             "writer condition joined with or": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", d["jobs"]["stage"]["if"].replace("&& github.ref", "|| github.ref")))),
             "verify job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify"].__setitem__("permissions", {"contents": "write"}))),
@@ -787,6 +797,22 @@ class NetGuardTests(unittest.TestCase):
         out = self.attempt("socket.socket().connect(('127.0.0.1', 8080)); socket.socket().connect(('localhost', 80)); socket.socket(socket.AF_INET6).connect(('::1', 80, 0, 0))")
         self.assertNotIn("refused", out)
         self.assertEqual(out.count("connect"), 3)
+
+
+class IsolationEntryTests(unittest.TestCase):
+    # Intent: the approved isolated gate carries no inherited token or account variable into
+    # the process tree, on the entry every script uses. Harmless sentinels stand in for real tokens.
+    def test_entry_drops_inherited_variables_and_keeps_gate_variables(self):
+        if subprocess.run(["unshare", "--net", "--map-root-user", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged network namespaces are unavailable here")
+        env = {**os.environ, "LA_SENTINEL_TOKEN": "sentinel", "GH_TOKEN": "sentinel", "CI": "true", "CHECK_DIST_DIR": "/a b/dist"}
+        result = subprocess.run(
+            ["sh", str(ROOT / "tools/isolate.sh"), "sh", "-c",
+             'echo "${LA_SENTINEL_TOKEN-unset}|${GH_TOKEN-unset}|${CI-unset}|${CHECK_DIST_DIR-unset}|${HOME-unset}"'],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "unset|unset|true|/a b/dist|unset")
 
 
 if __name__ == "__main__":
