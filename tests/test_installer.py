@@ -1,0 +1,736 @@
+"""One-link Linux installer: release verification, strict extraction, system packages, per-user
+integration, upgrades, rollback, uninstall and data preservation.
+
+Intent: the approved single-link Linux plan. Real release archives are built from the shipped files
+by tools/archive.py and installed by the real install.py in a disposable HOME. The GitHub CLI is the
+recording stand-in tests/standin/gh_installer, so there is no network, no sign-in and no model."""
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT))
+
+import archive  # noqa: E402
+import bootstrap_command  # noqa: E402
+from test_release_tools import FIXVER, commit_all, git, head, make_repo  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("install_under_test", ROOT / "install.py")
+inst = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(inst)
+
+STANDIN = ROOT / "tests/standin/gh_installer"
+CACHYOS_OS_RELEASE = 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAME="CachyOS"\n'
+UBUNTU_OS_RELEASE = 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\n'
+
+
+def build_release(tmp: Path, version: str, data_format: int = 1, broken: bool = False) -> dict:
+    repo = make_repo(tmp / f"repo-{version}")
+    for rel in ("lecture_atlas/__init__.py", "pyproject.toml"):
+        path = repo / rel
+        path.write_text(path.read_text().replace(FIXVER, version))
+    if data_format != 1:
+        init = repo / "lecture_atlas/__init__.py"
+        init.write_text(init.read_text().replace("DATA_FORMAT = 1", f"DATA_FORMAT = {data_format}"))
+    if broken:
+        with (repo / "lecture_atlas/library.py").open("a") as handle:
+            handle.write("\nraise RuntimeError('this release cannot start')\n")
+    commit_all(repo)
+    out = tmp / f"assets-{version}"
+    manifest = archive.build(repo, out, version)
+    return {"version": version, "dir": out, "commit": manifest["commit"], "manifest": manifest}
+
+
+class Releases:
+    """Built once: the same bytes serve every test."""
+
+    cache = None
+
+    @classmethod
+    def get(cls):
+        if cls.cache is None:
+            tmp = TemporaryDirectory()
+            base = Path(tmp.name)
+            cls.cache = {"tmp": tmp, "0.1.0": build_release(base, "0.1.0"), "0.2.0": build_release(base, "0.2.0"),
+                         "0.3.0": build_release(base, "0.3.0", data_format=2),
+                         "0.2.1": build_release(base, "0.2.1", broken=True)}
+        return cls.cache
+
+
+def tearDownModule():
+    if Releases.cache:
+        Releases.cache["tmp"].cleanup()
+
+
+class InstallerCase(unittest.TestCase):
+    def setUp(self):
+        self.rel = Releases.get()
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.gh = self.tmp / "gh"
+        for name in ("assets",):
+            (self.gh / name).mkdir(parents=True)
+        for name in ("releases.json", "refs.json", "signed.json"):
+            (self.gh / name).write_text("{}")
+        (self.gh / "unverified.txt").write_text("")
+        (self.gh / "calls.log").write_text("")
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        (bindir / "gh").write_text(f'#!/bin/sh\nFAKE_GH="{self.gh}" exec "{STANDIN}" "$@"\n')
+        (bindir / "gh").chmod(0o755)
+        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(self.home), "LANG": "C.UTF-8",
+                    "XDG_DATA_HOME": str(self.home / ".local/share"), "XDG_CACHE_HOME": str(self.home / ".cache")}
+        self.opt = self.home / ".local/opt/lecture-atlas"
+        self.library = self.home / ".local/share/lecture-atlas"
+
+    # -- fixture helpers
+    def publish(self, version, **changes):
+        """Serve a release the way GitHub would: assets, a tag at the built commit and its signed digests."""
+        built = self.rel[version]
+        tag = f"v{version}"
+        folder = self.gh / "assets" / tag
+        folder.mkdir(parents=True, exist_ok=True)
+        assets, signed = [], {}
+        for path in sorted(built["dir"].iterdir()):
+            shutil.copy(path, folder / path.name)
+            signed[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            assets.append({"name": path.name, "size": path.stat().st_size})
+        release = {"tag_name": tag, "draft": False, "prerelease": False, "immutable": True, "assets": assets}
+        release.update(changes)
+        for name, key, value in (("releases.json", tag, release), ("refs.json", tag, built["commit"]),
+                                 ("signed.json", tag, signed)):
+            data = json.loads((self.gh / name).read_text())
+            data[key] = value
+            (self.gh / name).write_text(json.dumps(data))
+
+    def run_installer(self, *args, env=None, stdin=subprocess.DEVNULL):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "install.py"), *args], capture_output=True,
+                              text=True, env={**self.env, **(env or {})}, stdin=stdin, timeout=300)
+
+    def install(self, *args):
+        result = self.run_installer(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def refused(self, *args, text, launcher_absent=True):
+        result = self.run_installer(*args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(text, result.stderr)
+        self.assertFalse((self.opt / "current").exists(), "a refused install must leave no version")
+        if launcher_absent:
+            self.assertFalse((self.home / ".local/bin/lecture-atlas").exists())
+        self.assertEqual([p for p in self.opt.glob(".staging-*")], [])
+        return result
+
+    def current(self):
+        return os.readlink(self.opt / "current")
+
+    def snapshot(self, folder: Path):
+        return {str(p.relative_to(folder)): (p.read_bytes() if p.is_file() else None)
+                for p in sorted(folder.rglob("*"))} if folder.exists() else {}
+
+    def make_library(self):
+        from lecture_atlas.library import Library
+        Library(self.library)
+        (self.library / "models/gemma-4/rev").mkdir(parents=True)
+        (self.library / "models/gemma-4/rev/model.gguf").write_bytes(b"not a real model")
+        (self.library / "speech/faster-whisper-1.2.1/base.en").mkdir(parents=True)
+        (self.library / "speech/faster-whisper-1.2.1/base.en/model.bin").write_bytes(b"speech stand-in")
+        (self.library / "accounts.json").write_text('{"account": "fixture"}')
+        (self.library / "notes").mkdir()
+        (self.library / "notes/n1.txt").write_text("my own notes")
+
+
+class ReleaseSelectionTests(InstallerCase):
+    # Intent: "latest stable release or an explicit version"; "require ... immutable status ... matching
+    # tag and commit"; "run gh release verify ... and verify-asset on each attachment".
+    def test_installs_newest_stable_release_and_verifies_every_attachment(self):
+        self.publish("0.1.0")
+        self.publish("0.2.0")
+        self.publish("0.3.0", draft=True)
+        self.publish("0.2.1", prerelease=True)
+        self.install()
+        self.assertEqual(self.current(), "versions/0.2.0")
+        calls = (self.gh / "calls.log").read_text()
+        self.assertIn("release verify v0.2.0 --repo ashin-15/lecture-atlas", calls)
+        self.assertEqual(calls.count("release verify-asset v0.2.0"), 3)
+        self.assertNotIn("token_in_env=True", calls)
+
+    def test_explicit_version_is_installed(self):
+        self.publish("0.1.0")
+        self.publish("0.2.0")
+        self.install("--version", "0.1.0")
+        self.assertEqual(self.current(), "versions/0.1.0")
+
+    def test_refuses_a_mutable_release(self):
+        self.publish("0.1.0", immutable=False)
+        self.refused(text="not an immutable release")
+
+    def test_refuses_when_release_signature_fails(self):
+        self.publish("0.1.0")
+        (self.gh / "unverified.txt").write_text("v0.1.0\n")
+        self.refused(text="release verification failed")
+
+    def test_refuses_an_asset_that_differs_from_what_github_signed(self):
+        self.publish("0.1.0")
+        asset = self.gh / "assets/v0.1.0" / archive.archive_name("0.1.0")
+        blob = bytearray(asset.read_bytes())
+        blob[-5] ^= 1
+        asset.write_bytes(bytes(blob))
+        self.refused(text="attestation does not match")
+
+    def test_refuses_sums_and_manifest_that_disagree_even_when_signed(self):
+        # A compromised publisher that signs a consistent-looking but wrong SHA256SUMS is still caught.
+        self.publish("0.1.0")
+        sums = self.gh / "assets/v0.1.0/SHA256SUMS"
+        sums.write_text(sums.read_text().replace("a", "b", 1) if "a" in sums.read_text() else "x")
+        signed = json.loads((self.gh / "signed.json").read_text())
+        signed["v0.1.0"]["SHA256SUMS"] = hashlib.sha256(sums.read_bytes()).hexdigest()
+        (self.gh / "signed.json").write_text(json.dumps(signed))
+        self.refused(text="SHA256SUMS")
+
+    def test_refuses_a_tag_that_points_at_another_commit(self):
+        self.publish("0.1.0")
+        refs = {"v0.1.0": "0" * 40}
+        (self.gh / "refs.json").write_text(json.dumps(refs))
+        self.refused(text="does not point at the commit")
+
+    def test_refuses_duplicate_and_missing_assets(self):
+        self.publish("0.1.0")
+        releases = json.loads((self.gh / "releases.json").read_text())
+        releases["v0.1.0"]["assets"].append(releases["v0.1.0"]["assets"][0])
+        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.refused(text="more than once")
+        releases["v0.1.0"]["assets"] = releases["v0.1.0"]["assets"][:1]
+        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.refused(text="exactly the archive")
+
+    def test_refuses_a_size_that_differs_from_the_release_listing(self):
+        self.publish("0.1.0")
+        releases = json.loads((self.gh / "releases.json").read_text())
+        releases["v0.1.0"]["assets"][0]["size"] += 1
+        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.refused(text="different size")
+
+    def test_expired_sign_in_is_explained(self):
+        self.publish("0.1.0")
+        (self.gh / "authfail").write_text("")
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gh auth login", result.stderr)
+        self.assertFalse(self.opt.exists() and (self.opt / "current").exists())
+
+    def test_check_only_reports_and_changes_nothing(self):
+        self.publish("0.1.0")
+        before = self.snapshot(self.home)
+        result = self.install("--check")
+        self.assertIn("would install 0.1.0", result.stdout)
+        self.assertEqual(self.snapshot(self.home), before)
+        self.assertNotIn("release download", (self.gh / "calls.log").read_text())
+
+
+class IntegrationTests(InstallerCase):
+    # Intent: "per-user launcher, icon and desktop entry", "reruns", "never overwrite what is not ours".
+    def test_installs_launcher_entry_and_icon_with_absolute_paths(self):
+        self.publish("0.1.0")
+        result = self.install()
+        launcher = self.home / ".local/bin/lecture-atlas"
+        entry = self.library.parent / "applications/lecture-atlas.desktop"
+        icon = self.library.parent / "icons/hicolor/scalable/apps/lecture-atlas.svg"
+        self.assertTrue(os.access(launcher, os.X_OK))
+        text = launcher.read_text()
+        self.assertIn(f"opt={self.opt}\n", text)
+        self.assertIn("exec \"$python\" -s -m lecture_atlas", text)
+        self.assertEqual(subprocess.run(["sh", "-n", str(launcher)]).returncode, 0)
+        self.assertIn(f'Exec="{launcher}"', entry.read_text())
+        self.assertIn(f"Icon={icon}", entry.read_text())
+        self.assertIn("<svg", icon.read_text())
+        self.assertIn("is not on your PATH", result.stdout)
+        self.assertTrue((self.opt / "install.py").is_file())
+        self.assertEqual(sorted(p.name for p in (self.opt / "versions/0.1.0").rglob("*") if p.name == "__pycache__"), [])
+
+    def test_rerun_is_a_no_op_and_repairs_a_deleted_launcher(self):
+        self.publish("0.1.0")
+        self.install()
+        launcher = self.home / ".local/bin/lecture-atlas"
+        launcher.unlink()
+        downloads = (self.gh / "calls.log").read_text().count("release download")
+        result = self.install()
+        self.assertIn("already installed", result.stdout)
+        self.assertTrue(launcher.is_file())
+        self.assertEqual((self.gh / "calls.log").read_text().count("release download"), downloads)
+
+    def test_never_overwrites_a_launcher_it_did_not_write(self):
+        self.publish("0.1.0")
+        launcher = self.home / ".local/bin/lecture-atlas"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\necho mine\n")
+        self.refused(text="was not created by this installer", launcher_absent=False)
+        self.assertEqual(launcher.read_text(), "#!/bin/sh\necho mine\n")
+
+    def test_concurrent_installer_is_refused(self):
+        self.publish("0.1.0")
+        import fcntl
+        self.opt.mkdir(parents=True)
+        with open(self.opt / ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already running", result.stderr)
+
+    def test_stale_staging_from_a_killed_run_is_cleaned(self):
+        self.publish("0.1.0")
+        (self.opt / ".staging-dead/tree").mkdir(parents=True)
+        self.install()
+        self.assertEqual(list(self.opt.glob(".staging-*")), [])
+
+    def test_refuses_to_run_with_too_little_disk(self):
+        self.publish("0.1.0")
+        layout = inst.Layout(self.env)
+        args = mock.Mock(version=None, check=False)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(inst, "free_bytes", return_value=1024), \
+                mock.patch.object(inst, "gh", wraps=inst.gh):
+            with self.assertRaisesRegex(inst.Failure, "Not enough free disk space"):
+                inst.install(layout, sys.executable, args)
+        self.assertFalse((self.opt / "current").exists())
+        self.assertEqual(list(self.opt.glob(".staging-*")), [])
+
+
+class UpgradeAndRollbackTests(InstallerCase):
+    # Intent: "staged atomic upgrades", "previous-version rollback with database safeguards",
+    # "downgrade protection", "interrupted updates", "require the app to close before switching".
+    def test_upgrade_keeps_previous_backs_up_library_and_preserves_data(self):
+        self.publish("0.1.0")
+        self.install()
+        self.make_library()
+        before = {k: v for k, v in self.snapshot(self.library).items() if not k.startswith("library.sqlite3")}
+        self.publish("0.2.0")
+        result = self.install()
+        self.assertEqual(self.current(), "versions/0.2.0")
+        self.assertEqual(os.readlink(self.opt / "previous"), "versions/0.1.0")
+        backups = list(self.library.glob("backups/*-before-0.2.0/library.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        with sqlite3.connect(backups[0]) as db:
+            self.assertGreater(db.execute("SELECT count(*) FROM lectures").fetchone()[0], 0)
+        after = {k: v for k, v in self.snapshot(self.library).items()
+                 if not k.startswith(("library.sqlite3", "backups"))}
+        self.assertEqual(after, before)
+        self.assertIn("Library backup", result.stdout)
+
+    def test_only_current_and_previous_are_kept(self):
+        for version in ("0.1.0", "0.2.0"):
+            self.publish(version)
+        self.publish("0.3.0")
+        self.install("--version", "0.1.0")
+        self.install("--version", "0.2.0")
+        self.install("--version", "0.3.0")
+        self.assertEqual(sorted(p.name for p in (self.opt / "versions").iterdir()), ["0.2.0", "0.3.0"])
+
+    def test_a_release_that_cannot_start_leaves_the_working_version(self):
+        self.publish("0.1.0")
+        self.install()
+        self.publish("0.2.1")
+        result = self.run_installer("--version", "0.2.1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("failed its start-up check", result.stderr)
+        self.assertEqual(self.current(), "versions/0.1.0")
+        self.assertEqual(sorted(p.name for p in (self.opt / "versions").iterdir()), ["0.1.0"])
+        self.assertEqual(list(self.opt.glob(".staging-*")), [])
+
+    def test_older_release_is_not_installed_unless_requested(self):
+        self.publish("0.1.0")
+        self.publish("0.2.0")
+        self.install("--version", "0.2.0")
+        self.gh_remove("v0.2.0")
+        result = self.install()
+        self.assertIn("newer than the latest release", result.stdout)
+        self.assertEqual(self.current(), "versions/0.2.0")
+        self.install("--version", "0.1.0")
+        self.assertEqual(self.current(), "versions/0.1.0")
+
+    def gh_remove(self, tag):
+        data = json.loads((self.gh / "releases.json").read_text())
+        data.pop(tag)
+        (self.gh / "releases.json").write_text(json.dumps(data))
+
+    def test_explicit_downgrade_is_blocked_when_the_library_is_newer(self):
+        self.publish("0.2.0")
+        self.publish("0.3.0")
+        self.install("--version", "0.3.0")
+        self.make_library()
+        with sqlite3.connect(self.library / "library.sqlite3") as db:
+            db.execute("UPDATE library_meta SET value = '2' WHERE key = 'data_format'")
+        self.refused_keep_version("0.2.0", "newer format")
+
+    def refused_keep_version(self, version, text):
+        before = (self.library / "library.sqlite3").read_bytes()
+        result = self.run_installer("--version", version)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(text, result.stderr)
+        self.assertEqual((self.library / "library.sqlite3").read_bytes(), before)
+
+    def test_rollback_switches_back_without_touching_the_library(self):
+        self.publish("0.1.0")
+        self.publish("0.2.0")
+        self.install("--version", "0.1.0")
+        self.install()
+        self.make_library()
+        before = self.snapshot(self.library)
+        self.install("--rollback")
+        self.assertEqual(self.current(), "versions/0.1.0")
+        self.assertEqual(os.readlink(self.opt / "previous"), "versions/0.2.0")
+        self.assertEqual(self.snapshot(self.library), before)
+
+    def test_rollback_is_blocked_when_the_library_format_is_newer(self):
+        self.publish("0.2.0")
+        self.publish("0.3.0")
+        self.install("--version", "0.2.0")
+        self.install("--version", "0.3.0")
+        self.make_library()
+        before = self.snapshot(self.library)
+        with sqlite3.connect(self.library / "library.sqlite3") as db:
+            db.execute("UPDATE library_meta SET value = '2' WHERE key = 'data_format'")
+        before = self.snapshot(self.library)
+        result = self.run_installer("--rollback")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Rollback is blocked", result.stderr)
+        self.assertEqual(self.current(), "versions/0.3.0")
+        self.assertEqual(self.snapshot(self.library), before)
+
+    def test_rollback_without_a_previous_version_is_refused(self):
+        self.publish("0.1.0")
+        self.install()
+        result = self.run_installer("--rollback")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no previous version", result.stderr)
+
+    def test_an_open_app_blocks_switching_and_rollback(self):
+        self.publish("0.1.0")
+        self.publish("0.2.0")
+        self.install("--version", "0.1.0")
+        running = subprocess.Popen(["sleep", "60"], env={**os.environ, "LECTURE_ATLAS_INSTALL": str(self.opt)})
+        self.addCleanup(running.kill)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is open", result.stderr)
+        self.assertEqual(self.current(), "versions/0.1.0")
+        self.assertEqual(self.run_installer("--uninstall").returncode, 1)
+        running.kill()
+        running.wait()
+        self.install()
+
+
+class UninstallTests(InstallerCase):
+    # Intent: "uninstall preserving libraries, accounts, audio, notes, models and system packages".
+    def test_removes_only_the_app_and_keeps_every_user_file(self):
+        self.publish("0.1.0")
+        self.install()
+        self.make_library()
+        (self.library / "audio").mkdir()
+        (self.library / "audio/lecture.wav").write_bytes(b"RIFF fixture")
+        unrelated = self.home / ".local/bin/other-tool"
+        unrelated.write_text("keep me")
+        before = self.snapshot(self.library)
+        result = self.install("--uninstall")
+        self.assertEqual(self.snapshot(self.library), before)
+        self.assertEqual(unrelated.read_text(), "keep me")
+        self.assertFalse(self.opt.exists())
+        self.assertFalse((self.home / ".local/bin/lecture-atlas").exists())
+        self.assertFalse((self.library.parent / "applications/lecture-atlas.desktop").exists())
+        self.assertFalse((self.library.parent / "icons/hicolor/scalable/apps/lecture-atlas.svg").exists())
+        self.assertIn("Left untouched", result.stdout)
+
+    def test_modified_files_are_kept_and_reported(self):
+        self.publish("0.1.0")
+        self.install()
+        launcher = self.home / ".local/bin/lecture-atlas"
+        launcher.write_text(launcher.read_text() + "# my edit\n")
+        readme = self.opt / "versions/0.1.0/README.md"
+        readme.write_text("changed by hand")
+        result = self.install("--uninstall")
+        self.assertTrue(launcher.exists())
+        self.assertEqual(readme.read_text(), "changed by hand")
+        self.assertIn(str(launcher), result.stdout)
+        self.assertIn(str(readme), result.stdout)
+
+    def test_uninstall_when_nothing_is_installed(self):
+        self.assertIn("not installed", self.install("--uninstall").stdout)
+
+
+class ExtractionTests(unittest.TestCase):
+    # Intent: "strict extraction ... reject unsafe paths, links, devices, duplicate names and
+    # oversized archives".
+    def setUp(self):
+        self.rel = Releases.get()["0.1.0"]
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.top = "lecture-atlas-0.1.0"
+        with tarfile.open(self.rel["dir"] / archive.archive_name("0.1.0")) as tar:
+            self.members = [(m, tar.extractfile(m).read()) for m in tar.getmembers()]
+
+    def craft(self, mutate) -> Path:
+        members = [(tarfile.TarInfo(m.name), data) for m, data in self.members]
+        for info, (original, _data) in zip((i for i, _ in members), self.members):
+            info.size, info.mode, info.mtime = original.size, original.mode, 0
+        members = mutate(members)
+        path = self.tmp / "crafted.tar.gz"
+        with tarfile.open(path, "w:gz") as tar:
+            for info, data in members:
+                info.size = len(data) if info.isreg() else 0
+                tar.addfile(info, io.BytesIO(data))
+        return path
+
+    def refuse(self, mutate, text):
+        self.attempts = getattr(self, "attempts", 0) + 1
+        dest = self.tmp / f"dest{self.attempts}"
+        outside = self.snapshot_outside()
+        with self.assertRaisesRegex(inst.Failure, text):
+            inst.extract(self.craft(mutate), self.rel["manifest"], dest)
+        self.assertEqual(self.snapshot_outside(), outside)
+
+    def snapshot_outside(self):
+        return sorted(str(p) for p in self.tmp.parent.glob("*") if p.is_file()) + \
+            sorted(p.name for p in self.tmp.iterdir() if not p.name.startswith("dest") and p.name != "crafted.tar.gz")
+
+    def member(self, info_name, typ=tarfile.SYMTYPE, link="/etc/passwd"):
+        info = tarfile.TarInfo(info_name)
+        info.type, info.linkname = typ, link
+        return info
+
+    def test_accepts_the_real_archive_and_only_its_files(self):
+        dest = self.tmp / "dest"
+        inst.extract(self.craft(lambda m: m), self.rel["manifest"], dest)
+        listed = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+        self.assertEqual(listed, sorted([f["path"] for f in self.rel["manifest"]["files"]] + ["MANIFEST.json"]))
+        self.assertEqual(oct((dest / "setup-asr").stat().st_mode & 0o777), "0o755")
+
+    def test_refuses_symlink_hardlink_and_device(self):
+        for typ in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.DIRTYPE):
+            with self.subTest(typ=typ):
+                self.refuse(lambda m, t=typ: m + [(self.member(f"{self.top}/evil", t), b"")], "not a regular file")
+
+    def test_refuses_traversal_absolute_and_odd_names(self):
+        for name in (f"{self.top}/../escape", "/etc/passwd", f"{self.top}/a b", f"{self.top}//x", "other/x",
+                     f"{self.top}/.hidden/../x"):
+            with self.subTest(name=name):
+                self.refuse(lambda m, n=name: m + [(self.member(n, tarfile.REGTYPE), b"x")], "Unsafe archive member")
+
+    def test_refuses_duplicate_extra_and_missing_members(self):
+        first = self.members[1][0].name
+        self.refuse(lambda m: m + [(self.member(first, tarfile.REGTYPE), b"y")], "Duplicate")
+        self.refuse(lambda m: m + [(self.member(f"{self.top}/extra.py", tarfile.REGTYPE), b"y")], "not in the manifest")
+        self.refuse(lambda m: [x for x in m if not x[0].name.endswith("README.md")], "missing files")
+
+    def test_refuses_changed_content_and_wrong_mode(self):
+        def edit(members):
+            return [(i, d + b"x" if i.name.endswith("README.md") else d) for i, d in members]
+        self.refuse(edit, "does not match the manifest")
+
+        def chmod(members):
+            for info, _ in members:
+                if info.name.endswith("setup-asr"):
+                    info.mode = 0o644
+            return members
+        self.refuse(chmod, "unexpected file mode")
+
+    def test_refuses_an_oversized_member(self):
+        with mock.patch.object(inst, "MAX_FILE", 1000):
+            self.refuse(lambda m: m, "too large")
+
+
+class DependencyTests(unittest.TestCase):
+    # Intent: the submitted deps answer "offer to install them after confirmation, using administrator
+    # access"; "show the exact apt or pacman transaction, then elevate only the fixed package-manager
+    # command"; declining, missing privileges or noninteractive input stops safely; check never elevates.
+    def os_release(self, text):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "os-release"
+        path.write_text(text)
+        return inst.os_release(path)
+
+    def fix(self, release, missing, mode="prompt", interactive=True, answer="y"):
+        found = {name: name not in missing for name in inst.LABELS}
+        later = {name: True for name in inst.LABELS}
+        out = io.StringIO()
+        with mock.patch.object(inst, "probe", side_effect=[found, later]), \
+                mock.patch.object(inst, "elevate", return_value=0) as elevate, \
+                mock.patch("builtins.input", return_value=answer) as asked, \
+                mock.patch("sys.stdout", out):
+            ok = inst.ensure_dependencies(sys.executable, mode, interactive, release)
+        return ok, elevate, asked, out.getvalue()
+
+    def test_distribution_mapping_matches_the_approved_package_names(self):
+        cachy = self.os_release(CACHYOS_OS_RELEASE)
+        ubuntu = self.os_release(UBUNTU_OS_RELEASE)
+        self.assertEqual(inst.package_manager(cachy), "pacman")
+        self.assertEqual(inst.package_manager(ubuntu), "apt")
+        self.assertIsNone(inst.package_manager({"ID": "fedora"}))
+        self.assertEqual(inst.install_command("pacman", ["gtk", "webkit"]),
+                         ["pacman", "-S", "--needed", "gtk3", "webkit2gtk-4.1"])
+        self.assertEqual(inst.install_command("apt", ["gi", "gstreamer"]),
+                         ["apt-get", "install", "--no-install-recommends", "python3-gi", "gir1.2-gstreamer-1.0",
+                          "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"])
+
+    def test_confirmed_command_is_shown_and_elevated_once(self):
+        ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["webkit"])
+        self.assertTrue(ok)
+        elevate.assert_called_once_with(["apt-get", "install", "--no-install-recommends", "gir1.2-webkit2-4.1"])
+        self.assertIn("sudo apt-get install --no-install-recommends gir1.2-webkit2-4.1", out)
+        asked.assert_called_once()
+
+    def test_declining_changes_nothing(self):
+        ok, elevate, _asked, out = self.fix(self.os_release(CACHYOS_OS_RELEASE), ["gtk"], answer="n")
+        self.assertFalse(ok)
+        elevate.assert_not_called()
+        self.assertIn("Declined", out)
+
+    def test_no_terminal_stops_with_instructions(self):
+        ok, elevate, asked, out = self.fix(self.os_release(CACHYOS_OS_RELEASE), ["gtk"], interactive=False)
+        self.assertFalse(ok)
+        elevate.assert_not_called()
+        asked.assert_not_called()
+        self.assertIn("sudo pacman -S --needed gtk3", out)
+
+    def test_check_mode_never_elevates_or_asks(self):
+        ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["gi"], mode="check")
+        self.assertFalse(ok)
+        elevate.assert_not_called()
+        asked.assert_not_called()
+        self.assertIn("Check only", out)
+
+    def test_nothing_missing_needs_nothing(self):
+        ok, elevate, asked, _out = self.fix(self.os_release(UBUNTU_OS_RELEASE), [])
+        self.assertTrue(ok)
+        elevate.assert_not_called()
+
+    def test_unsupported_system_and_missing_fts5_get_instructions_only(self):
+        ok, elevate, _asked, out = self.fix({"ID": "fedora"}, ["gtk"])
+        self.assertFalse(ok)
+        elevate.assert_not_called()
+        self.assertIn("not supported for automatic setup", out)
+        ok, elevate, _asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["fts5"])
+        self.assertFalse(ok)
+        self.assertIn("FTS5", out)
+
+    def test_failed_package_manager_leaves_things_as_they_are(self):
+        found = {name: name != "gtk" for name in inst.LABELS}
+        with mock.patch.object(inst, "probe", return_value=found), mock.patch.object(inst, "elevate", return_value=100), \
+                mock.patch("builtins.input", return_value="y"), mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(inst.ensure_dependencies(sys.executable, "prompt", True,
+                                                      self.os_release(CACHYOS_OS_RELEASE)))
+
+    def test_elevation_runs_only_the_fixed_tool_with_a_clean_environment(self):
+        calls = []
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret", "AWS_SECRET_ACCESS_KEY": "x"}), \
+                mock.patch.object(inst.shutil, "which", side_effect=lambda n, path=None: f"/usr/bin/{n}"), \
+                mock.patch.object(inst.subprocess, "run",
+                                  side_effect=lambda argv, env=None: calls.append((argv, env)) or mock.Mock(returncode=0)):
+            inst.elevate(["pacman", "-S", "--needed", "gtk3"])
+        argv, env = calls[0]
+        self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "gtk3"])
+        self.assertTrue(set(env) <= {"PATH", "LANG", "TERM", "DEBIAN_FRONTEND"}, env)
+
+    def test_gh_gets_its_sign_in_but_nothing_unrelated(self):
+        seen = {}
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "t", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/usr/bin"}), \
+                mock.patch.object(inst.shutil, "which", return_value="/usr/bin/gh"), \
+                mock.patch.object(inst.subprocess, "run",
+                                  side_effect=lambda argv, **kw: seen.update(kw["env"]) or mock.Mock(returncode=0, stdout=b"")):
+            inst.gh(["api", "x"])
+        self.assertIn("GH_TOKEN", seen)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", seen)
+
+
+class BootstrapCommandTests(unittest.TestCase):
+    # Intent: "one tested private curl command with a fixed reviewed bootstrap pin; header via pipe;
+    # independently pinned bootstrap digest before execution; no credentials in commands or logs".
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        (self.repo / "install.py").write_text("import sys\nprint('installer ran', sys.argv[1:])\n")
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "installer")
+        self.commit = head(self.repo)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        self.log = self.tmp / "curl.log"
+        # gh prints a secret; curl serves the installer only for the header it was piped on stdin.
+        (bindir / "gh").write_text("#!/bin/sh\necho SECRET-TOKEN-VALUE\n")
+        (bindir / "curl").write_text(f"""#!/bin/sh
+echo "ARGV: $*" >> {self.log}
+header=$(cat)
+echo "STDIN-HEADER-SEEN" >> {self.log}
+[ "$header" = "Authorization: Bearer SECRET-TOKEN-VALUE" ] || exit 22
+out=
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out=$2; shift; done
+cp "{self.tmp}/served.py" "$out"
+""")
+        for name in ("gh", "curl"):
+            (bindir / name).chmod(0o755)
+        shutil.copy(self.repo / "install.py", self.tmp / "served.py")
+        self.env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(self.tmp)}
+
+    def run_command(self, args=""):
+        text = bootstrap_command.command(self.repo, self.commit, args=args)
+        return subprocess.run(["sh", "-c", text], capture_output=True, text=True, env=self.env), text
+
+    def test_command_pins_the_commit_and_digest_of_the_reviewed_installer(self):
+        _result, text = self.run_command()
+        digest = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
+        self.assertIn(f"echo '{digest}  install.py' | sha256sum -c -", text)
+        self.assertIn(f"contents/install.py?ref={self.commit}", text)
+        self.assertIn("--proto '=https'", text)
+        self.assertNotIn("-L", text.replace("-qfsS", ""))
+
+    def test_matching_installer_runs_and_the_token_only_travels_on_stdin(self):
+        result, text = self.run_command(" --check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("installer ran ['--check']", result.stdout)
+        logged = self.log.read_text()
+        self.assertIn("STDIN-HEADER-SEEN", logged)
+        for place in (text, logged, result.stdout, result.stderr):
+            self.assertNotIn("SECRET-TOKEN-VALUE", place)
+
+    def test_a_tampered_installer_never_runs(self):
+        (self.tmp / "served.py").write_text("print('evil ran')\n")
+        result, _text = self.run_command()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("ran", result.stdout)
+
+    def test_a_rejected_sign_in_stops_before_anything_runs(self):
+        (self.tmp / "bin/gh").write_text("#!/bin/sh\necho WRONG\n")
+        result, _text = self.run_command()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("installer ran", result.stdout)
+
+    def test_rejects_malformed_commit_and_arguments(self):
+        with self.assertRaises(SystemExit):
+            bootstrap_command.command(self.repo, "main")
+        with self.assertRaises(SystemExit):
+            bootstrap_command.command(self.repo, self.commit, args="; rm -rf ~")
+
+
+if __name__ == "__main__":
+    unittest.main()

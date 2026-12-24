@@ -12,9 +12,11 @@ from typing import Protocol
 from .models import Passage
 
 ROOT = Path(__file__).resolve().parent.parent
-VENV = ROOT / ".venv"
+# The installer keeps the speech environment outside the replaceable code and names it here; a
+# checkout keeps its own .venv. Either way the layout is bin/python plus base.en/.
+VENV = Path(os.environ["LECTURE_ATLAS_SPEECH"]) if os.environ.get("LECTURE_ATLAS_SPEECH") else ROOT / ".venv"
 SAMPLE_RATE = 16000
-SETUP = "Local English transcription needs faster-whisper and base.en. Run ./setup-asr from the project folder, then import again."
+SETUP = "Local English transcription needs faster-whisper and base.en. Run ./setup-asr from the project folder (or lecture-atlas --setup-asr when installed), then import again."
 
 
 class TranscriptionHook(Protocol):

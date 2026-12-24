@@ -14,6 +14,7 @@ EXECUTABLE = ("setup-asr",)
 # Data is limited to the named samples and web assets: a stray credential or personal recording
 # under lecture_atlas must fail the build rather than ship.
 DATA_FILES = (
+    "lecture_atlas/speech.lock",
     "lecture_atlas/samples/history.json",
     "lecture_atlas/samples/history.wav",
     "lecture_atlas/samples/math.json",
@@ -33,6 +34,7 @@ REQUIRED = (
     "lecture_atlas/samples/history.wav",
     "lecture_atlas/samples/math.json",
     "lecture_atlas/samples/math.wav",
+    "lecture_atlas/speech.lock",
     "lecture_atlas/web/app.js",
     "lecture_atlas/web/index.html",
     "lecture_atlas/web/style.css",

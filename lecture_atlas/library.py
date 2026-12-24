@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from . import DATA_FORMAT
 from .asr import TranscriptionHook
 from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, read_transcript
 from .models import Passage, annotate
@@ -82,7 +83,13 @@ class Library:
         self.directory = directory
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connect() as db:
+            self._refuse_newer_format(db)
             db.executescript(SCHEMA)
+            db.execute(
+                "INSERT INTO library_meta(key, value) VALUES('data_format', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(DATA_FORMAT),),
+            )
             cols = {r["name"] for r in db.execute("PRAGMA table_info(lectures)")}
             if "sample_key" not in cols:
                 db.execute("ALTER TABLE lectures ADD COLUMN sample_key TEXT")
@@ -136,6 +143,21 @@ class Library:
                     sample_key=sample_key,
                 )
         self.retry_pending_cleanups()
+
+    @staticmethod
+    def _refuse_newer_format(db):
+        has_meta = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_meta'"
+        ).fetchone()
+        row = has_meta and db.execute(
+            "SELECT value FROM library_meta WHERE key = 'data_format'"
+        ).fetchone()
+        # A library from before the format was recorded is format 1.
+        if row and int(row["value"]) > DATA_FORMAT:
+            raise ValueError(
+                "This library was written by a newer Lecture Atlas. Update the app; "
+                "opening it with this version could lose data."
+            )
 
     @contextmanager
     def connect(self):
