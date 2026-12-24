@@ -86,6 +86,8 @@ class ArchiveTests(TempCase):
         for name in (archive.archive_name(VERSION), "MANIFEST.json", "SHA256SUMS"):
             self.assertEqual((first / name).read_bytes(), (self.tmp / "b" / name).read_bytes(), name)
         archive.verify_assets(first, VERSION)
+        raw = (first / archive.archive_name(VERSION)).read_bytes()
+        self.assertEqual(raw[4:8], b"\0\0\0\0", "the gzip header must not carry a build time")
         with tarfile.open(first / archive.archive_name(VERSION)) as tar:
             names = [m.name for m in tar.getmembers()]
             self.assertEqual({m.mtime for m in tar.getmembers()}, {1767323045})
@@ -330,6 +332,9 @@ class ReleaseTests(TempCase):
     # and publication without approval; rehearse without publishing.
     def setUp(self):
         super().setUp()
+        changelog = self.repo / "CHANGELOG.md"
+        changelog.write_text(changelog.read_text().replace("- Unreleased", "- 2026-01-03"))
+        commit_all(self.repo)
         self.assets = self.tmp / "dist"
         archive.build(self.repo, self.assets, VERSION)
         self.digest = archive.verify_assets(self.assets, VERSION)[0]
@@ -363,6 +368,8 @@ class ReleaseTests(TempCase):
 
     def test_unreleased_changelog_blocks_publication(self):
         gh = FakeGh()
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text().replace("- 2026-01-03", "- Unreleased"))
         with self.assertRaisesRegex(release.Refused, "Unreleased"):
             release.publish(approved_sha256=self.digest, immutability_confirmed=True, gh=gh, **self.args)
         self.assertEqual(gh.writes, [])
@@ -396,11 +403,6 @@ class ReleaseTests(TempCase):
             self.preflight(FakeGh(tag_error="gh: HTTP 502"))
 
     def test_approved_publication_publishes_exactly_the_tested_bytes(self):
-        path = self.repo / "CHANGELOG.md"
-        path.write_text(path.read_text().replace("- Unreleased", "- 2026-01-03"))
-        commit_all(self.repo)
-        shutil.rmtree(self.assets)
-        archive.build(self.repo, self.assets, VERSION)
         digest, manifest = archive.verify_assets(self.assets, VERSION)
         gh = FakeGh()
         got = release.publish(approved_sha256=digest, immutability_confirmed=True, gh=gh, **self.args)
