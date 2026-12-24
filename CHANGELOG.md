@@ -10,6 +10,8 @@ approved.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 
 - Reproducible model-free Linux release archive with a manifest and SHA256SUMS, continuous checks
@@ -35,6 +37,24 @@ approved.
 
 - Local Gemma audio notes and the in-app Gemma download. Downloaded Gemma files are never removed
   automatically; a Delete downloaded Gemma files button removes them on request.
+
+### Installation
+
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It needs the GitHub CLI
+(`gh`) signed in to an account that can read this private repository. It fetches `install.py` from
+reviewed commit `a71c86b304d905947bc95cfc0e4e671a5cb715f9`, checks its sha256 and only then runs it:
+
+```sh
+( set -eu
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+gh auth token --hostname github.com | sed 's/^/Authorization: Bearer /' | curl -qfsS --proto '=https' --max-time 120 -H @- \
+  -H 'Accept: application/vnd.github.raw+json' \
+  'https://api.github.com/repos/ashin-15/lecture-atlas/contents/install.py?ref=a71c86b304d905947bc95cfc0e4e671a5cb715f9' -o install.py
+echo '8771d65d0f047b04efd8a177df4f0f691b1e04e0631e99d8641b641ea673dc38  install.py' | sha256sum -c -
+/usr/bin/python3 -I install.py )
+```
 
 ## [0.1.0] - Unreleased
 
