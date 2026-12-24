@@ -1,7 +1,9 @@
 """Claude Code and Codex, run as installed programs on the person's own plan.
 
 The app never opens either program's credential files: it asks the program itself whether it is signed in, and the
-program sends the request. Every run is one text request with tools off, in an empty folder.
+program sends the request. Every run is one text request in an empty folder. Claude Code is offered no tools. Codex
+has no switch for its exec and wait tools, so they are still offered but cannot run, and a reply that used any tool is
+thrown away.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ CLAUDE_SYSTEM_PROMPT = (
     "Reply with only the requested JSON."
 )
 
-# Unknown names are ignored by Codex, so a release that drops one of these does not break the run.
+# Codex refuses a name it does not know, failing the run. It still accepts the names it lists as removed.
 _CODEX_FEATURES_OFF = (
     "shell_tool", "unified_exec", "code_mode_host", "plugins", "remote_plugin", "apps", "hooks", "multi_agent",
     "multi_agent_v2", "image_generation", "browser_use", "browser_use_external", "browser_use_full_cdp_access",
@@ -53,6 +55,9 @@ _CODEX_SETTINGS = (
     "include_permissions_instructions=false",
     "include_collaboration_mode_instructions=false",
     "include_apps_instructions=false",
+    # Models with sub-agents or questions back to the person offer those tools whatever the feature switches say.
+    "agents.enabled=false",
+    "tools.experimental_request_user_input.enabled=false",
     *(f"features.{name}=false" for name in _CODEX_FEATURES_OFF),
 )
 # Item types a tool-free run can produce. Anything else means Codex tried to act on this computer or the web.
