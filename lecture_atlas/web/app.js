@@ -347,7 +347,7 @@ function renderAccounts() {
       usageBtn.onclick = () => send({ action: 'open_usage', provider: acct.provider });
       actions.append(usageBtn);
     }
-    if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired) {
+    if (['chatgpt_plan', 'codex', 'claude_api'].includes(acct.provider) && !acct.retired) {
       const refreshBtn = element('button', 'Refresh models');
       refreshBtn.type = 'button';
       refreshBtn.onclick = () => {
@@ -2079,6 +2079,7 @@ function requestPreview() {
     $('#confirm-sharing').disabled = true;
     $('#sharing-gate').hidden = true;
     $('#preview-stats').textContent = '';
+    $('#consent-cost-retention').textContent = '';
     $('#preview-digest').textContent = '';
     $('#replace-warning').hidden = true;
     $('#consent-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts.';
@@ -2090,6 +2091,7 @@ function requestPreview() {
   $('#confirm-sharing').checked = false;
   $('#confirm-sharing').disabled = true;
   $('#preview-stats').textContent = '';
+  $('#consent-cost-retention').textContent = '';
   $('#preview-digest').textContent = '';
   $('#consent-preview').textContent = 'Loading preview…';
   const reqId = ++previewRequest;
@@ -2128,9 +2130,11 @@ function requestPreview() {
     provider: acct?.provider || '',
     endpoint: acct?.endpoint || '',
     model: acct?.model || '',
+    max_cost_usd: capValue('#map-cap'),
   });
 }
 
+$('#map-cap').oninput = requestPreview;
 for (const sel of ['#red-qa', '#red-emails', '#red-phones', '#red-urls', '#red-ids', '#include-explanations']) {
   $(sel).onchange = requestPreview;
 }
@@ -2143,6 +2147,7 @@ function send(message) {
 
 $('#notice-dismiss').onclick = () => notice('');
 $('#notice-cancel').onclick = () => {
+  notice('Cancelling…', false, true);
   $('#notice-cancel').hidden = true;
   send({ action: 'cancel_map' });
 };
@@ -2770,11 +2775,11 @@ window.receive = message => {
     sampleTest = { account_id: message.value.account_id, sha256: message.value.sha256, cost: message.value.estimated_cost_short };
     renderAccounts();
   } else if (message.event === 'account_notice') {
-    if (sampleRunning) { sampleRunning = false; renderAccounts(); }
+    if (message.sample) { sampleRunning = false; renderAccounts(); }
     dialogFeedback('#account-feedback', message.value, false);
     notice(message.value, false);
   } else if (message.event === 'account_error') {
-    if (sampleRunning) { sampleRunning = false; renderAccounts(); }
+    if (message.sample) { sampleRunning = false; renderAccounts(); }
     if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'chatgpt_signin_state') {
@@ -2824,6 +2829,7 @@ window.receive = message => {
     $('#preview-stats').textContent = `${consentPreview.passage_count} passages · ${consentPreview.char_count} chars · ${totalRedacted} redacted`;
     $('#preview-digest').textContent = `sha256: ${consentPreview.sha256.slice(0, 16)}…`;
     $('#consent-preview').textContent = consentPreview.outgoing_text;
+    $('#consent-cost-retention').textContent = [consentPreview.estimated_cost, consentPreview.retention_note].filter(Boolean).join(' ');
     updateApproveButton();
   } else if (message.event === 'consent_error') {
     if (consentDialog.open) dialogFeedback('#consent-feedback', message.value, true);

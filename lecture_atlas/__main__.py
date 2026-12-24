@@ -296,7 +296,7 @@ class Desktop:
             self._handle_preview_sample_test(message)
         elif action == "run_sample_test":
             if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
-                self.notify("account_error", "Wait for the running operation to finish before testing.")
+                self.notify("account_error", "Wait for the running operation to finish before testing.", sample=True)
                 return
             self.notes_busy = True
             self._notes_cancel = Event()
@@ -394,6 +394,7 @@ class Desktop:
                 endpoint=str(message.get("endpoint", "")),
                 model=str(message.get("model", "")),
                 include_explanations=bool(message.get("include_explanations", False)),
+                max_cost_usd=message.get("max_cost_usd"),
             )
         elif action == "run_map":
             if self.map_busy or self.notes_busy or self.delete_busy or self.rename_busy:
@@ -754,9 +755,12 @@ class Desktop:
             if not models:
                 raise ValueError("This key has no Claude model with a verified price, so the spending cap cannot be enforced.")
             info = provider_info("claude_api")
-            chosen = str(model).strip()
-            if chosen not in models:
-                chosen = DEFAULT_CLAUDE_MODEL if DEFAULT_CLAUDE_MODEL in models else models[0]
+            current = self.vault.get_account("claude_api")
+            chosen = kept_model(
+                str(model).strip() or (current.model if current else ""),
+                models,
+                DEFAULT_CLAUDE_MODEL if DEFAULT_CLAUDE_MODEL in models else models[0],
+            )
             self.selection_epoch += 1
             self.vault.upsert_account(
                 AccountMeta(
@@ -1295,9 +1299,10 @@ class Desktop:
             self._idle_notify(
                 "account_notice",
                 f"Sample test passed: {result['topics']} topics and {result['timeline']} timeline rows. No lecture of yours was read or changed.",
+                sample=True,
             )
         except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
-            self._idle_notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify("account_error", scrub_secrets(str(error)), sample=True)
         finally:
             self.notes_busy = False
             self._idle_notify_accounts()
@@ -1382,6 +1387,7 @@ class Desktop:
         endpoint: str = "",
         model: str = "",
         include_explanations: bool = False,
+        max_cost_usd: object = None,
     ):
         try:
             preview = prepare_consent_preview(
@@ -1393,6 +1399,7 @@ class Desktop:
                 endpoint=endpoint,
                 model=model,
                 include_explanations=include_explanations,
+                max_cost_usd=max_cost_usd,
             )
             payload = preview.to_dict()
             payload["request_id"] = request_id

@@ -235,7 +235,7 @@ class RedactedPreview:
     include_reconstruction: bool = False
 
     def to_dict(self) -> dict:
-        data = {
+        return {
             "lecture_id": self.lecture_id,
             "seconds": self.seconds,
             "passage_count": len(self.passages),
@@ -246,15 +246,9 @@ class RedactedPreview:
             "include_explanations": self.include_explanations,
             "include_reconstruction": self.include_reconstruction,
             "mode": self.mode,
+            "estimated_cost": self.estimated_cost,
+            "retention_note": self.retention_note,
         }
-        if self.mode == NOTES_MODE:
-            data.update(
-                {
-                    "estimated_cost": self.estimated_cost,
-                    "retention_note": self.retention_note,
-                }
-            )
-        return data
 
 
 def redact_text(text: str, options: RedactionOptions) -> tuple[str, dict[str, int]]:

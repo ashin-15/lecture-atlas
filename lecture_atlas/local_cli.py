@@ -347,7 +347,7 @@ class CodexClient:
 
 def parse_codex_events(code: int, out: str, err: str, *, model: str) -> str:
     text = ""
-    completed = False
+    completed = failed = False
     failure = ""
     for line in out.splitlines():
         try:
@@ -368,11 +368,13 @@ def parse_codex_events(code: int, out: str, err: str, *, model: str) -> str:
         elif kind == "turn.completed":
             completed = True
         elif kind == "turn.failed":
+            failed = True
             error = event.get("error")
             failure = str(error.get("message", "") if isinstance(error, dict) else error)
         elif kind == "error":
+            # Codex also writes this for errors it goes on to retry, so it only words a failure and never decides one.
             failure = failure or str(event.get("message", ""))
-    if failure or not completed or code != 0:
+    if failed or not completed or code != 0:
         raise ProviderError(_codex_failure(failure or err, model, code))
     if not text.strip():
         raise ProviderError("Codex finished without any text. Existing notes were kept.")

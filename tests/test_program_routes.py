@@ -24,7 +24,12 @@ import synthetic_notes as sn
 import test_cloud_notes as cloud
 
 from lecture_atlas.__main__ import Desktop
-from lecture_atlas.cloud_notes import prepare_cloud_notes_preview, run_cloud_notes
+from lecture_atlas.cloud_notes import (
+    prepare_cloud_notes_preview,
+    prepare_sample_test,
+    run_cloud_notes,
+    run_sample_test,
+)
 from lecture_atlas.library import Library
 from lecture_atlas.local_cli import ClaudeCodeClient
 from lecture_atlas.mapper import prepare_consent_preview, run_mapping
@@ -107,7 +112,8 @@ def alive(pid: int) -> bool:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except OSError:
         return False
-    return state != "Z"
+    # A killed process is a zombie (Z) until reaped and reads as dead (X) while the reaper removes it.
+    return state not in ("Z", "X")
 
 
 class ProgramCase(unittest.TestCase):
@@ -314,6 +320,31 @@ class CodexTests(ProgramCase):
             self.assert_no_billing_variables(call)
         self.assertEqual((saved["provider"], saved["model"]), ("codex", "gpt-6-luna"))
 
+    def test_a_send_after_codex_was_signed_in_with_a_key_sends_nothing(self):
+        # Intent: the approved plan says a plan choice cannot become a key bill.
+        self.plan["codex_account"] = {"type": "apiKey"}
+        self.save_plan()
+        with self.assertRaisesRegex(ProviderError, "other than a ChatGPT account"):
+            self.write_notes("codex")
+        self.assertEqual(self.sends("codex"), [])
+
+    def test_a_reconnect_codex_recovers_from_keeps_the_reply(self):
+        # Intent: "Make sure it's working"; Codex 0.179.0 writes an error event for errors it then retries.
+        self.plan["codex_events"] = codex_events(self.reply, items=[{"type": "error", "message": "Reconnecting... 1/5"}])
+        self.save_plan()
+        _, saved = self.write_notes("codex")
+        self.assertEqual(saved["provider"], "codex")
+
+    def test_the_sample_test_with_no_chosen_model_sends_nothing(self):
+        # Intent: the approved plan says to ask for a new pick and never switch silently.
+        account = self.vault.get_account("codex")
+        self.vault.update_models("codex", {"gpt-6-luna": "GPT-6 Luna"}, fetched_at=time.time() - 7200)
+        preview = prepare_sample_test(self.vault.get_account("codex"))
+        self.assertEqual(account.model, "gpt-6-sol")
+        with self.assertRaisesRegex(ValueError, "Choose a model"):
+            run_sample_test(self.vault, "codex", approved_sha256=preview.sha256)
+        self.assertEqual(self.sends("codex"), [])
+
     def test_a_reply_after_codex_used_a_tool_is_thrown_away(self):
         self.plan["codex_events"] = codex_events(self.reply, items=[
             {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "cat notes"}},
@@ -413,6 +444,26 @@ class KeyRouteMapTests(ProgramCase):
                     sharing_confirmed=True, max_cost_usd="0.01", claude_base_url=stand_in.base,
                 )
             self.assertEqual(stand_in.requests, [])
+
+    def test_the_plain_map_review_shows_the_estimate_and_who_keeps_the_text(self):
+        # Intent: the approved plan asks for estimates, and consent text saying who receives text and for how long.
+        (self.codex_home / "AGENTS.md").write_text("Prefer short answers.\n")
+        for provider, model in (("claude_api", cloud.CLAUDE_MODEL), ("codex", "gpt-6-luna")):
+            self.desktop._handle_preview_consent(self.lid, None, 1, account_id=provider, provider=provider,
+                                                 model=model, max_cost_usd="2")
+        key, codex = [value for event, value in self.events if event == "consent_preview"]
+        self.assertRegex(key["estimated_cost"], r"at most \$\d+\.\d\d .* Your cap for this lecture: \$2\.00\.")
+        self.assertIn("Console organization's retention terms", key["retention_note"])
+        self.assertIn(str(self.codex_home / "AGENTS.md"), codex["retention_note"])
+
+    def test_saving_the_key_again_keeps_the_chosen_model(self):
+        # Intent: the approved plan says never switch silently; the default model costs more than this choice.
+        with cloud.StandIn() as stand_in:
+            self.desktop.claude_base_url = stand_in.base
+            self.desktop._handle_connect_claude(cloud.CLAUDE_KEY, "")
+            self.desktop._handle_select_model("claude_api", "claude-sonnet-5-6")
+            self.desktop._handle_connect_claude(cloud.CLAUDE_KEY, "")
+        self.assertEqual(self.vault.get_account("claude_api").model, "claude-sonnet-5-6")
 
 
 class RetiredPromptPackTests(ProgramCase):

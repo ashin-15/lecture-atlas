@@ -5,11 +5,11 @@ from __future__ import annotations
 import math
 import re
 import time
+from dataclasses import replace
 
-from .local_cli import ClaudeCodeClient, CodexClient
+from .local_cli import ClaudeCodeClient, CodexClient, codex_instructions_file
 from .models import Passage, annotate
 from .providers import (
-    CLAUDE_PLAN_MODELS,
     CLAUDE_RATES,
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
@@ -17,6 +17,8 @@ from .providers import (
     ClaudeAPIClient,
     ProviderError,
     check_cap,
+    estimate_cost,
+    parse_cap,
     parse_model_json,
 )
 from .reconstruction import (
@@ -545,6 +547,33 @@ def validate_concept_map(
     }
 
 
+def _retention_note(provider: str) -> str:
+    if provider == "claude_api":
+        return "Transcript text only, no audio. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
+    if provider == "claude_code":
+        return (
+            "Transcript text only, no audio. Sent to Anthropic by Claude Code with a one-line instruction and its own short "
+            "details (date, operating system, possibly your account email). Anthropic keeps it 30 days, or 5 years if you "
+            "allow model improvement."
+        )
+    if provider == "codex":
+        note = "Transcript text only, no audio. Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
+        instructions = codex_instructions_file()
+        if instructions:
+            note += f" Codex also sends your global instructions file, {instructions}."
+        return note
+    return "Transcript text only, no audio. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
+
+
+def destination_notes(provider: str, model: str, outgoing_text: str, max_cost_usd: object) -> tuple[str, str]:
+    """(cost line, retention line) that a review dialog shows before consent."""
+    estimate = estimate_cost(provider, model, outgoing_text)
+    cost_line = estimate["summary"]
+    if estimate["billable"]:
+        cost_line += f" Your cap for this lecture: ${parse_cap(max_cost_usd):.2f}."
+    return cost_line, _retention_note(provider)
+
+
 def prepare_consent_preview(
     library,
     lecture_id: int,
@@ -555,21 +584,20 @@ def prepare_consent_preview(
     endpoint: str = "",
     model: str = "",
     include_explanations: bool = False,
+    max_cost_usd: object = None,
 ) -> RedactedPreview:
     lecture = library.get_lecture(lecture_id)
     if not lecture:
         raise ValueError("Lecture not found.")
     passages = library.passages(lecture_id)
-    return build_preview(
-        lecture,
-        passages,
-        RedactionOptions.from_dict(redaction_options),
-        account_id=account_id,
-        provider=provider,
-        endpoint=endpoint,
-        model=model,
-        include_explanations=include_explanations,
-    )
+    options = RedactionOptions.from_dict(redaction_options)
+    bound = dict(account_id=account_id, provider=provider, endpoint=endpoint, model=model,
+                 include_explanations=include_explanations)
+    preview = build_preview(lecture, passages, options, **bound)
+    if not provider:
+        return preview
+    cost_line, retention_note = destination_notes(provider, model, preview.outgoing_text, max_cost_usd)
+    return replace(preview, estimated_cost=cost_line, retention_note=retention_note)
 
 
 def _ensure_chatgpt_token(
@@ -622,9 +650,6 @@ MODELS_TTL_SECONDS = 3600
 
 def list_account_models(vault: AccountVault, account, *, chatgpt_config=None, claude_base_url=None) -> dict[str, str]:
     """Ask the account what it can use now, as {model: display name}. No lecture text leaves."""
-    if account.provider == "claude_code":
-        ClaudeCodeClient().plan()
-        return dict(CLAUDE_PLAN_MODELS)
     if account.provider == "codex":
         return CodexClient().account_and_models()[1]
     if account.provider == "chatgpt_plan":
@@ -648,8 +673,13 @@ def refresh_account_models(vault: AccountVault, account, **endpoints):
 
 
 def require_listed_model(vault: AccountVault, account, **endpoints):
-    """Before a send, re-read a stale plan model list so a withdrawn model is reported before any text leaves."""
-    if account.provider in ("chatgpt_plan", "codex") and time.time() - account.models_fetched_at > MODELS_TTL_SECONDS:
+    """Before a send, re-read a plan model list so a withdrawn model is reported before any text leaves."""
+    if not account.model:
+        raise ValueError("Choose a model for this account in AI Accounts first.")
+    # Codex's sign-in can be changed outside this app at any time, and an API key there would bill this send, so it
+    # is asked every time; asking also returns the current models.
+    stale = time.time() - account.models_fetched_at > MODELS_TTL_SECONDS
+    if account.provider == "codex" or (account.provider == "chatgpt_plan" and stale):
         refreshed = refresh_account_models(vault, account, **endpoints)
         if refreshed.model != account.model:
             raise ProviderError(
@@ -657,8 +687,6 @@ def require_listed_model(vault: AccountVault, account, **endpoints):
                 "Choose a model in AI Accounts, then review again. Nothing was sent."
             )
         return refreshed
-    if not account.model:
-        raise ValueError("Choose a model for this account in AI Accounts first.")
     return account
 
 

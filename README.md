@@ -32,7 +32,7 @@ Audio is transcribed on this computer with local Whisper, and audio is never sen
 
 **Who receives the text:** Anthropic for the two Claude options, OpenAI for the two ChatGPT options. On a Claude plan, Anthropic keeps it 30 days, or 5 years if you allow model improvement in your Claude settings; Claude Code also adds short details of its own, such as the date, your operating system and possibly your account email. With an API key, your Console organization's retention terms apply. For ChatGPT, your data controls apply.
 
-**Models:** The model lists show what your account lists, with **Refresh models** in **AI Accounts**. If the model you chose is no longer listed, the app stops and asks you to choose again; it never switches for you. **Test with bundled sample** sends only a bundled sample chapter to the selected provider and saves nothing.
+**Models:** The ChatGPT, Codex and API key lists show what your account lists, with **Refresh models** in **AI Accounts**; the Claude plan offers the three fixed models above. If the model you chose is no longer listed, the app stops and asks you to choose again; it never switches for you. **Test with bundled sample** sends only a bundled sample chapter to the selected provider and saves nothing.
 
 There is no second stage, no automatic switching and no local generation. The app never falls back to another provider.
 
@@ -46,7 +46,7 @@ Local Gemma, offline excerpts and local-model generation are retired. Existing f
 
 ## Plain concept map
 
-The older plain concept map and Explanation view remain, reached from **Plain map…**, and use the same four options. A running request can be stopped with **Cancel mapping**.
+The older plain concept map and Explanation view remain, reached from **Plain map…**, and use the same four options. **Cancel mapping** keeps the saved map. Claude Code and Codex are stopped at once; Sign in with ChatGPT and the Claude key cannot be interrupted, so their request is still used or billed and the reply is discarded when it arrives.
 
 OpenAI Platform and Gemini keys, keys found in environment variables or in other programs' files, and automatic provider switching are not supported. Lecture Atlas never opens another program's sign-in files. The manual Claude Prompt Pack has been removed; maps you saved with it still open, and its account entry stays listed as retired.
 

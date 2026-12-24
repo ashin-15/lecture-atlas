@@ -23,9 +23,11 @@ approved.
 - A ChatGPT plan can also be used through the installed Codex, signed in with ChatGPT. Text goes to
   OpenAI, together with your global Codex instructions file if you have one.
 - The Claude API key option also writes the plain map, under the same spending cap.
-- Model lists show what your account really lists, with names and a Refresh models button. A chosen
-  model that is withdrawn is reported and never swapped for another.
-- A plain map or a sample test can be cancelled while it runs.
+- The ChatGPT, Codex and API key model lists show what your account lists, with names and a Refresh
+  models button. The Claude plan offers three fixed models. A chosen model that is withdrawn is
+  reported and never swapped for another.
+- A plain map or a sample test can be cancelled. Claude Code and Codex stop at once; the other
+  routes discard the reply when it arrives.
 
 ### Changed
 

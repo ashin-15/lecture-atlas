@@ -13,12 +13,12 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .local_cli import codex_instructions_file
 from .mapper import (
     _QUESTION_START_RE,
     _passage_supports_gap,
     _validate_reconstructions,
     _validate_span,
+    destination_notes,
     send_approved_text,
     validate_concept_map,
     validate_math_ast,
@@ -29,7 +29,6 @@ from .providers import (
     check_cap,
     claude_rates,
     estimate_cost,
-    parse_cap,
 )
 from .reconstruction import RECONSTRUCTION_LABEL
 from .redaction import (
@@ -55,24 +54,6 @@ MAX_LEVEL_CARDS = 4
 _TONES = {"primary", "accent", "outline", "plain"}
 _RELATION_OPS = {"=", "≠", "≈", "≡", "<", ">", "≤", "≥", "→", "⇒", "⇔"}
 _CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}(?:\s*[–-]\s*\d{1,2}:\d{2})?\b")
-
-
-def _retention_note(provider: str) -> str:
-    if provider == "claude_api":
-        return "Transcript text only, no audio. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
-    if provider == "claude_code":
-        return (
-            "Transcript text only, no audio. Sent to Anthropic by Claude Code with a one-line instruction and its own short "
-            "details (date, operating system, possibly your account email). Anthropic keeps it 30 days, or 5 years if you "
-            "allow model improvement."
-        )
-    if provider == "codex":
-        note = "Transcript text only, no audio. Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
-        instructions = codex_instructions_file()
-        if instructions:
-            note += f" Codex also sends your global instructions file, {instructions}."
-        return note
-    return "Transcript text only, no audio. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
 
 
 def prepare_cloud_notes_preview(
@@ -102,10 +83,7 @@ def prepare_cloud_notes_preview(
         mode=NOTES_MODE,
         include_reconstruction=include_reconstruction,
     )
-    estimate = estimate_cost(provider, model, draft.outgoing_text)
-    cost_line = estimate["summary"]
-    if estimate["billable"]:
-        cost_line += f" Your cap for this lecture: ${parse_cap(max_cost_usd):.2f}."
+    cost_line, retention_note = destination_notes(provider, model, draft.outgoing_text, max_cost_usd)
     return build_preview(
         lecture,
         passages,
@@ -116,7 +94,7 @@ def prepare_cloud_notes_preview(
         mode=NOTES_MODE,
         include_reconstruction=include_reconstruction,
         estimated_cost=cost_line,
-        retention_note=_retention_note(provider),
+        retention_note=retention_note,
     )
 
 
