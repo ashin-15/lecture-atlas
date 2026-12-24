@@ -98,3 +98,12 @@ Every `.yml` and `.yaml` workflow holds `contents: read` at the top level. Only 
 only with an approved digest, a manual dispatch on `main` and confirmed protection. Actions are pinned
 to 40-character commits, checkouts do not persist credentials, jobs have timeouts, artifacts are kept
 at most seven days, check workflows read no secrets and no step interpolates event data into a script.
+
+## The install link
+
+After a release exists, `tools/bootstrap_command.py --commit <reviewed commit>` prints the one curl
+command (see docs/INSTALLING.md). The commit must be on private `main` and `install.py` at that commit
+is what the printed sha256 pins; a later change to `install.py` needs a new reviewed commit and a new
+command. Verify the exact command against the published release before announcing it. The installer
+only installs releases that are published, immutable and verified, so it complements this process and
+does not publish anything.

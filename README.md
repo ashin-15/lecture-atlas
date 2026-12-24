@@ -2,6 +2,10 @@
 
 Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library and audio transcription on the device. Optional AI concept mapping supports eligible ChatGPT plans, loopback local models, manual Claude Prompt Pack export/import, and offline deterministic grouping.
 
+## Install for one user (Linux x86-64)
+
+Private repository readers signed in with the GitHub CLI can install, update, roll back and uninstall with one pinned command from the release notes. See [docs/INSTALLING.md](docs/INSTALLING.md). Missing system packages are offered with the exact command and your confirmation; nothing is downloaded beyond the app unless you choose optional English transcription or Gemma notes.
+
 ## Open the reader
 
 Run from this folder using **system Python**, not the speech environment:
@@ -49,13 +53,13 @@ Every mapped concept, span, qualification and gap is checked against real lectur
 
 ## Enable English audio import
 
-Once, with internet access and `uv` installed, run:
+Once, with internet access and `uv` installed, run (installed copies: `lecture-atlas --setup-asr`):
 
 ```sh
 ./setup-asr
 ```
 
-This separate setup step installs faster-whisper in the project's `.venv` and downloads the public `Systran/faster-whisper-base.en` model from Hugging Face, without a sign-in. The desktop app never downloads speech transcription weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
+This separate setup step shows the sizes, licence and hosts and asks you to confirm. It then installs the locked, hash-checked faster-whisper 1.2.1 packages in the project's `.venv` and downloads the four pinned `Systran/faster-whisper-base.en` files (147,769,510 bytes, MIT) from Hugging Face, each verified by SHA-256, without a sign-in. The desktop app never downloads speech transcription weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
 
 WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a mono 16 kHz WAV copy for replay (about 115 MB per hour), then runs the English model locally on the CPU. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
 

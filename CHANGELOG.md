@@ -15,6 +15,13 @@ approved.
 - Reproducible model-free Linux release archive with a manifest and SHA256SUMS, continuous checks
   for pull requests and the main branch, and an approval-only release process
   (see docs/RELEASING.md).
+- One-link Linux installer for CachyOS and Ubuntu 24.04 (x86-64): a pinned bootstrap command, verified
+  immutable releases, user launcher, menu entry and icon, upgrades, rollback with database backups and
+  uninstall that keeps all your data (see docs/INSTALLING.md).
+- `lecture-atlas --setup-asr` and `./setup-asr` now show sizes and ask for confirmation, install locked
+  hash-checked packages and verify the four pinned base.en files; installed copies keep the speech
+  environment outside the replaceable code.
+- The library records its data format, and an older release refuses to open a library from a newer one.
 
 ## [0.1.0] - Unreleased
 

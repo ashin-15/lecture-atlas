@@ -1,0 +1,75 @@
+# Installing Lecture Atlas from one private link
+
+Linux x86-64 only: current CachyOS and Ubuntu 24.04 LTS with a graphical session. The repository is
+private, so the link works for people who can read it and are signed in with the GitHub CLI
+(`gh auth login`); there is no anonymous download.
+
+## The command
+
+The release notes of each installer release carry the exact command. Its shape, produced by
+`tools/bootstrap_command.py --commit <reviewed commit>`, is:
+
+1. `gh auth token | sed ...` sends your GitHub credential straight into curl's header input
+   (`-H @-`), never into the URL, an argument or the terminal.
+2. curl fetches `install.py` from one fixed GitHub contents URL at a **pinned commit**, over HTTPS,
+   following no redirects.
+3. `sha256sum -c` checks the file against the digest written in the command. Only then does
+   `/usr/bin/python3 -I install.py` run.
+
+The digest in the command, not the network, is what authenticates the installer, so copy the command
+from a source you trust. A change to `install.py` needs a new reviewed commit and a new command.
+Append flags to the last line (for example `install.py --check`).
+
+## What the installer does
+
+- Refuses to run as root. It needs system Python 3.12+, GTK 3, WebKitGTK 4.1, GStreamer WAV playback
+  and SQLite FTS5. If packages are missing (`--deps prompt`, the default) it prints the exact
+  `sudo pacman -S --needed ...` or `sudo apt-get install ...` command and, only after you answer yes in
+  a terminal, runs that one command with administrator access. `--deps check` (or `--check`) lists the
+  command and never elevates. Declining, no terminal or no sudo stops without changes.
+- Selects the latest stable (not draft, not prerelease) release, or `--version X.Y.Z`. It requires an
+  **immutable** release, runs `gh release verify` and `gh release verify-asset` on all three assets,
+  compares sizes and SHA-256 values with `SHA256SUMS` and `MANIFEST.json`, and checks that the tag
+  points at the manifest's commit. Anything missing, duplicated or different stops before extraction.
+- Extracts only the manifest's regular files, with the manifest's modes, into a staging folder on the
+  same filesystem (no links, devices, duplicate or escaping names; size limits; free-space check),
+  starts the staged code against a throwaway library, and only then switches.
+- Installs code under `~/.local/opt/lecture-atlas/versions/X.Y.Z` with a `current` link, keeps the
+  previous version, and writes `~/.local/bin/lecture-atlas`, a desktop entry and an icon under
+  `$XDG_DATA_HOME`. It reports a `PATH` problem but never edits your shell profile. It never overwrites
+  a launcher, entry or icon it did not write.
+- Never starts or updates by itself. Rerun the same command to check or update. It will not install an
+  older release unless you ask with `--version`, and it will not downgrade over a library written by a
+  newer format.
+- Needs the app closed before it switches versions. Before an update it saves a consistent copy of the
+  library database under `$XDG_DATA_HOME/lecture-atlas/backups/`.
+
+## Rollback and uninstall
+
+`python3 -I ~/.local/opt/lecture-atlas/install.py --rollback` switches back to the previous version
+unless the library has been upgraded to a format that version cannot read; then it refuses and tells
+you where the backups are. It never restores an older database by itself.
+
+`... --uninstall` removes only files listed in each version's inventory (and unmodified), the launcher,
+entry and icon. It keeps your library, audio, notes, accounts, models, speech setup, backups and every
+system package. Saved sign-ins stay until you disconnect them in the app.
+
+## Optional parts (never automatic)
+
+- **English transcription:** `lecture-atlas --setup-asr` (or `./setup-asr` in a checkout). It shows
+  the sizes, licence and hosts first and asks for confirmation: locked, hash-checked faster-whisper
+  1.2.1 packages (about 114 MB, plus about 40 MB if uv must fetch Python 3.12) through `uv`, and the four
+  MIT-licensed `Systran/faster-whisper-base.en` files at a pinned revision (147,769,510 bytes), each
+  verified by size and SHA-256. Installed copies keep this environment under
+  `$XDG_DATA_HOME/lecture-atlas/speech/`, outside the replaceable code, so updates and rollbacks do not
+  touch it. FFmpeg with `fd` input is needed for audio import.
+- **Gemma 4 E4B notes:** unchanged. The in-app card keeps its own consent, 6.15 GB download plus 1 GiB
+  free-space reserve, manual paths and offline paired-input test. The installer never downloads models.
+
+## Checking the installer on clean systems
+
+`tools/journey.py` (part of `tools/check.sh`) installs a built archive with the real installer against
+a stand-in `gh`, launches it and uninstalls. `tools/distro_journey.py ubuntu|cachyos ASSETS VERSION`
+repeats that in disposable Ubuntu 24.04 and CachyOS containers, including the missing-package prompts,
+and runs the install itself with no network. Real GitHub signatures are the one part these cannot
+stand in for; the first installer release is verified against the real service.
