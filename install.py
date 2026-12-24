@@ -167,6 +167,20 @@ class Layout:
         return match.group(1) if match and (self.versions / match.group(1)).is_dir() else None
 
 
+def is_real_root() -> bool:
+    """True for the actual administrator. Inside a user namespace uid 0 maps to an ordinary user."""
+    if os.geteuid() != 0:
+        return False
+    try:
+        for line in Path("/proc/self/uid_map").read_text().splitlines():
+            inside, outside, _count = line.split()
+            if inside == "0" and outside != "0":
+                return False
+    except (OSError, ValueError):
+        pass
+    return True
+
+
 def gh_env():
     return {k: os.environ[k] for k in GH_ENV if k in os.environ}
 
@@ -793,7 +807,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.version and not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", args.version):
         raise Failure("--version must look like 1.2.3.")
-    if os.geteuid() == 0:
+    if is_real_root():
         raise Failure("Run this as your own user, not as root.")
     if not (sys.platform == "linux" and os.uname().machine == "x86_64"):
         raise Failure("Only Linux on x86-64 is supported.")
