@@ -301,6 +301,10 @@ class VersionTests(TempCase):
         sections = versions.changelog_sections((self.repo / "CHANGELOG.md").read_text())
         self.assertEqual([s[0] for s in sections], [FIXVER, "0.2.0"])
         self.assertNotIn("Pending work", versions.release_notes(self.repo, FIXVER))
+        # Even placed between releases, pending notes stay out of the entry above them.
+        text = (self.repo / "CHANGELOG.md").read_text()
+        moved = text.replace("## [0.2.0]", "## [Unreleased]\n\n- Misplaced pending note.\n\n## [0.2.0]")
+        self.assertNotIn("Misplaced", versions.release_notes_from(moved, FIXVER))
 
 
 class WorkflowTests(unittest.TestCase):
@@ -353,6 +357,8 @@ class WorkflowTests(unittest.TestCase):
             "publish without needs": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].pop("needs"))),
             "publish needing the wrong job": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].__setitem__("needs", "verify"))),
             "writer without a digest and protection gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].pop("if"))),
+            "writer without a digest in its gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"))),
+            "writer without the protection variable": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "inputs.approved_sha256 != ''"))),
             "verify job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify"].__setitem__("permissions", {"contents": "write"}))),
             "post-publication job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify-published"].__setitem__("permissions", {"contents": "write"}))),
         }
@@ -517,6 +523,12 @@ class ReleaseTests(TempCase):
                 with self.assertRaises(release.Refused):
                     release.preflight(gh=self.gh(), **{**self.args, "version": version})
 
+    def test_metadata_that_no_longer_agrees_with_the_tag_is_refused(self):
+        path = self.repo / "pyproject.toml"
+        path.write_text(path.read_text().replace(f'version = "{FIXVER}"', 'version = "0.3.1"'))
+        with self.assertRaisesRegex(release.Refused, "disagree|CHANGELOG"):
+            release.preflight(gh=self.gh(), **self.args)
+
     def test_missing_asset_is_refused(self):
         (self.assets / "SHA256SUMS").unlink()
         with self.assertRaisesRegex(release.Refused, "SHA256SUMS"):
@@ -628,13 +640,14 @@ class ReleaseTests(TempCase):
             "unsigned": (dict(signed=False), {}),
             "public repository": (dict(private=False), {}),
             "other approved bytes": ({}, dict(approved_sha256="0" * 64)),
+            "tag moved to another commit": (dict(tags={f"v{FIXVER}": "e" * 40}), {}),
             "tag at another commit": ({}, dict(commit="e" * 40)),
         }
         for name, (state, override) in cases.items():
             with self.subTest(name):
                 gh = self.published()
                 for key, value in state.items():
-                    setattr(gh, key, value)
+                    getattr(gh, key).update(value) if isinstance(value, dict) else setattr(gh, key, value)
                 with self.assertRaises((release.Refused, archive.ArchiveError)):
                     self.verify(gh, **override)
 
@@ -680,6 +693,11 @@ class NetGuardTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("netguard", result.stdout)
+        result = self.run_python(
+            "import socket\ns=socket.socket()\ntry:\n s.connect(('192.0.2.1', 80))\nexcept OSError as e:\n print(e)\n raise SystemExit(0)\nraise SystemExit(3)"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("netguard", result.stdout)
         result = self.run_python(
             "import socket\ns=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
             "c=socket.create_connection(s.getsockname(),2);print('connected')"

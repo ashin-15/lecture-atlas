@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
-PENDING = re.compile(r"^## \[Unreleased\]\s*$", re.MULTILINE)
+PENDING_SECTION = re.compile(r"^## \[Unreleased\]\s*$.*?(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
 HEADING = re.compile(r"^## \[([^\]]+)\] - (Unreleased|\d{4}-\d{2}-\d{2})\s*$", re.MULTILINE)
 
 
@@ -17,11 +17,8 @@ def parse(version: str) -> tuple[int, int, int]:
 
 def changelog_sections(text: str) -> list[tuple[str, str, str]]:
     """(version, date or 'Unreleased', body) from newest to oldest; pending notes are excluded."""
-    pending = PENDING.search(text)
-    if pending:
-        # Pending changes belong to no release; they must not leak into a release entry.
-        end = text.find("\n## [", pending.end())
-        text = text[: pending.start()] + (text[end + 1 :] if end != -1 else "")
+    # Pending changes belong to no release; they must not leak into a release entry.
+    text = PENDING_SECTION.sub("", text)
     found = list(HEADING.finditer(text))
     return [
         (m.group(1), m.group(2), text[m.end() : found[i + 1].start() if i + 1 < len(found) else None])
@@ -83,7 +80,11 @@ def check_versions(root: Path, tag: str | None = None) -> list[str]:
 
 
 def release_notes(root: Path, version: str) -> str:
-    for name, _date, body in changelog_sections((root / "CHANGELOG.md").read_text()):
+    return release_notes_from((root / "CHANGELOG.md").read_text(), version)
+
+
+def release_notes_from(text: str, version: str) -> str:
+    for name, _date, body in changelog_sections(text):
         if name == version:
             return body.strip() + "\n"
     raise ValueError(f"CHANGELOG.md has no entry for {version}")
