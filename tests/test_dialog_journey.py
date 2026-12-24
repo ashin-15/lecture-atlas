@@ -1,0 +1,244 @@
+"""The real account and consent dialogs, driven in a browser against the app's own message handlers.
+
+Intent: the spending cap a person sees and edits is the one that reaches the app, an unusable cap sends
+nothing, and each selected provider's route can finish. Everything is synthetic and every provider is a
+disposable loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections import deque
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import synthetic_notes as sn
+import test_cloud_notes as cloud
+
+import lecture_atlas.server as srv
+from lecture_atlas.__main__ import Desktop
+from lecture_atlas.library import Library
+from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig
+from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
+
+BRIDGE_STUB = """
+window.webkit = {messageHandlers: {library: {postMessage(text) {
+  fetch('__bridge', {method: 'POST', body: text});
+}}}};
+setInterval(async () => {
+  const events = await (await fetch('__events')).json();
+  for (const event of events) window.receive(event);
+}, 40);
+"""
+
+# The page script is one classic script, so the driver sees the same top-level names the app does.
+DRIVER = """
+;(async () => {
+  const wait = async (check, what) => {
+    for (let i = 0; i < 400; i++) {
+      if (check()) return;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error('timed out waiting for ' + what);
+  };
+  const expect = (ok, what) => { if (!ok) throw new Error('expected ' + what); };
+  const note = (name, value) => fetch('__log', {method: 'POST', body: JSON.stringify({name, value})});
+  const type = (input, value) => { input.value = value; input.dispatchEvent(new Event('input', {bubbles: true})); };
+  const previewShown = () => !$('#notes-consent-preview').textContent.startsWith('Loading') && notesPreview;
+  const reopenConsent = async () => {
+    $('#open-mapper').click();
+    await wait(() => notesConsentDialog.open && previewShown(), 'the consent preview');
+  };
+  try {
+    await wait(() => !$('#open-mapper').disabled && !$('#open-accounts').disabled && chapter, 'the library');
+    await openChapter(%(lecture)d);
+    await wait(() => chapter && chapter.id === %(lecture)d, 'the synthetic lecture');
+
+    $('#open-accounts').click();
+    await wait(() => $('#claude-key'), 'the Claude setup');
+    type($('#claude-key'), %(key)s);
+    [...document.querySelectorAll('button')].find(b => b.textContent === 'Check and save key').click();
+    await wait(() => $('#account-feedback').textContent.includes('Claude key checked'), 'the key check');
+    await wait(() => $('#sample-test'), 'the sample test button');
+    $('#sample-test').click();
+    await wait(() => $('#sample-test') && $('#sample-test').textContent.includes('click to confirm'), 'the sample cost');
+    $('#sample-test').click();
+    await wait(() => $('#account-feedback').textContent.includes('Sample test passed'), 'the sample test');
+    $('#close-accounts').click();
+
+    await reopenConsent();
+    expect(!$('#notes-cap-row').hidden, 'the cap row for Claude');
+    await note('default_cap', $('#notes-cap').value);
+
+    for (const bad of ['', '-1']) {
+      type($('#notes-cap'), bad);
+      await wait(() => $('#notes-feedback').classList.contains('error') && !$('#notes-feedback').hidden, 'the cap refusal');
+      $('#confirm-notes-sharing').checked = true;
+      $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
+      await note('approve_disabled_for_' + JSON.stringify(bad), $('#approve-notes').disabled);
+      $('#approve-notes').click();
+    }
+
+    type($('#notes-cap'), '2.5');
+    await wait(() => previewShown(), 'the preview for the edited cap');
+    $('#confirm-notes-sharing').checked = true;
+    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
+    await wait(() => !$('#approve-notes').disabled, 'the approve button');
+    $('#approve-notes').click();
+    await wait(() => !notesConsentDialog.open && currentNotes && currentNotes.provider === 'claude_api', 'the Claude notes');
+
+    $('#open-accounts').click();
+    await wait(() => [...document.querySelectorAll('.account-row')].length === 2, 'both accounts');
+    const row = [...document.querySelectorAll('.account-row')].find(r => r.textContent.includes('ChatGPT'));
+    [...row.querySelectorAll('button')].find(b => b.textContent === 'Use').click();
+    await wait(() => accountState.selected_id === 'chatgpt_plan', 'the ChatGPT selection');
+    $('#close-accounts').click();
+
+    await reopenConsent();
+    await note('chatgpt_cap_row_hidden', $('#notes-cap-row').hidden);
+    $('#confirm-notes-sharing').checked = true;
+    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
+    await wait(() => !$('#approve-notes').disabled, 'the approve button for ChatGPT');
+    $('#approve-notes').click();
+    await wait(() => !notesConsentDialog.open && currentNotes.provider === 'chatgpt_plan', 'the ChatGPT notes');
+    await note('finished', true);
+  } catch (error) {
+    await note('failed', String(error && error.message || error));
+  }
+  await fetch('__done', {method: 'POST', body: ''});
+})();
+"""
+
+
+class FakeResult:
+    def __init__(self, text):
+        self.text = text
+
+    def get_js_value(self):
+        return self
+
+    def to_string(self):
+        return self.text
+
+
+@unittest.skipUnless(shutil.which("chromium"), "needs a Chromium browser")
+class AccountAndConsentDialogJourney(unittest.TestCase):
+    def test_cap_edits_reach_the_app_and_each_selected_provider_finishes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        library = Library(root / "lib")
+        lecture_id, passages = sn.build_lecture(library)
+        reply = sn.model_reply(passages)
+        marker = passages[0]["text"]
+
+        vault = AccountVault(root / "vault", store=MemoryStore())
+        vault.upsert_account(
+            AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
+                        billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
+                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client"),
+            {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
+             "scope": REQUIRED_CHATGPT_SCOPE},
+            select=False,
+        )
+
+        def pick(lecture_reply, sample_reply):
+            return lambda body: lecture_reply if marker in json.dumps(body) else sample_reply
+
+        sample = cloud.SampleTestTests.sample_reply(None)
+
+        events: deque = deque()
+        sent: list[dict] = []
+        logged: dict = {}
+        finished = threading.Event()
+        desktop = object.__new__(Desktop)
+        for name, value in dict(
+            library=library, vault=vault, pending=None, job=None, import_thread=None, map_busy=False, notes_busy=False,
+            delete_busy=False, rename_busy=False, login_busy=False, disconnect_busy=False, _closing=False,
+            _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={}, approved_packs={},
+            _critical_threads=set(),
+        ).items():
+            setattr(desktop, name, value)
+        desktop._notes_cancel = threading.Event()
+        desktop._signin_lock = threading.Lock()
+        desktop._critical_lock = threading.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+
+        desktop._account_executor = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(desktop._account_executor.shutdown, wait=True)
+        desktop.notify = lambda event, value=None, **details: events.append(dict(event=event, value=value, **details))
+        desktop._idle_notify = desktop.notify
+        desktop._idle_notify_accounts = lambda: events.append(dict(event="accounts", value=desktop.accounts_payload()))
+        desktop.view = mock.Mock()
+
+        class Bridge(srv.Handler):
+            def do_GET(self):
+                if self.path.rsplit("/", 1)[-1] == "__events":
+                    drained = []
+                    while events:
+                        drained.append(events.popleft())
+                    return self.reply("application/json", json.dumps(drained).encode())
+                super().do_GET()
+
+            def do_POST(self):
+                route = self.path.rsplit("/", 1)[-1]
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                if route == "__bridge":
+                    sent.append(json.loads(body))
+                    desktop.message(None, FakeResult(body))
+                elif route == "__log":
+                    entry = json.loads(body)
+                    logged[entry["name"]] = entry["value"]
+                elif route == "__done":
+                    finished.set()
+                self.reply("application/json", b"{}")
+
+        web = root / "web"
+        shutil.copytree(srv.WEB, web)
+        (web / "app.js").write_text(BRIDGE_STUB + (web / "app.js").read_text() + DRIVER % {"key": json.dumps(cloud.CLAUDE_KEY), "lecture": lecture_id})
+
+        with cloud.StandIn(claude_reply=pick(reply, sample), claude_events=None) as claude, \
+                cloud.StandIn(chatgpt_reply=pick(reply, sample)) as gpt, \
+                mock.patch.object(srv, "WEB", web), mock.patch.object(srv, "Handler", Bridge), \
+                mock.patch.object(Desktop, "claude_base_url", claude.base), \
+                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)), \
+                srv.serve(library) as url:
+            desktop.url = url
+            desktop.view.get_uri.return_value = url
+            profile = root / "profile"
+            browser = subprocess.Popen(
+                ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}", url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                self.assertTrue(finished.wait(90), f"the page never finished; it reported {logged}")
+            finally:
+                browser.kill()
+                browser.wait()
+            for thread in list(desktop._critical_threads):
+                thread.join(10)
+
+            self.assertNotIn("failed", logged, logged.get("failed"))
+            self.assertIs(logged.get("finished"), True)
+            self.assertEqual(logged["default_cap"], "3")
+            self.assertIs(logged['approve_disabled_for_""'], True)
+            self.assertIs(logged['approve_disabled_for_"-1"'], True)
+            self.assertIs(logged["chatgpt_cap_row_hidden"], True)
+
+            caps = [m["max_cost_usd"] for m in sent if m["action"] == "preview_notes_consent"]
+            self.assertEqual(caps, ["3", "0", "0", "2.5", ""])
+            self.assertEqual([m["max_cost_usd"] for m in sent if m["action"] == "run_study_notes"], ["2.5", ""])
+
+            self.assertEqual([r["headers"]["x-api-key"] for r in claude.sends()], [cloud.CLAUDE_KEY] * 2)
+            self.assertNotIn(marker, json.dumps(claude.sends()[0]["body"]))
+            self.assertIn(marker, json.dumps(claude.sends()[1]["body"]))
+            self.assertEqual(len(gpt.sends()), 1)
+            self.assertEqual(gpt.sends()[0]["body"]["input"][0]["content"].count(marker), 1)
+            self.assertEqual(library.study_notes(lecture_id)["provider"], "chatgpt_plan")

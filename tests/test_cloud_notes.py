@@ -82,9 +82,10 @@ class StandIn:
                     self.end_headers()
                     return
                 if self.path.endswith("/v1/messages"):
-                    events = claude_events if claude_events is not None else outer.claude_stream(claude_reply)
+                    reply = claude_reply(body) if callable(claude_reply) else claude_reply
+                    events = claude_events if claude_events is not None else outer.claude_stream(reply)
                 else:
-                    text = json.dumps(chatgpt_reply)
+                    text = json.dumps(chatgpt_reply(body) if callable(chatgpt_reply) else chatgpt_reply)
                     events = (
                         f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': text})}\n\n"
                         f"event: response.completed\ndata: {json.dumps({'type': 'response.completed'})}\n\n"
@@ -232,6 +233,14 @@ class SameDocumentTests(CloudNotesCase):
             via_claude = self.run_claude(claude)
         self.assertEqual(len(gpt.sends()), 1)
         self.assertEqual(gpt.sends()[0]["path"], "/v1/responses")
+        self.assertEqual(
+            gpt.sends()[0]["body"],
+            {"model": "synthetic-gpt", "store": False, "stream": True, "input": [{"role": "user", "content": preview_gpt.outgoing_text}]},
+        )
+        self.assertEqual(gpt.sends()[0]["headers"]["authorization"], "Bearer synthetic-access-token")
+        (claude_post,) = claude.sends()
+        self.assertEqual(claude_post["headers"]["x-api-key"], CLAUDE_KEY)
+        self.assertEqual(claude_post["body"]["messages"], [{"role": "user", "content": preview_gpt.outgoing_text}])
         self.assertEqual(preview_gpt.outgoing_text, self.approve("claude_api", "claude_api", CLAUDE_MODEL).outgoing_text)
         doc_gpt, doc_claude = via_gpt["document"], via_claude["document"]
         for key in ("source_note", "usage"):
@@ -354,6 +363,25 @@ class CapAndFailureTests(CloudNotesCase):
         self.assertEqual(self.library.study_notes(self.lid)["created_at"], first["created_at"])
         self.assertIn("overloaded", self.vault.get_account("claude_api").last_error)
 
+    def test_a_failed_selected_request_never_falls_back_to_the_other_connected_provider(self):
+        self.connect_chatgpt()
+        self.connect_claude()
+        self.vault.select("claude_api")
+        with StandIn(status=529) as down, StandIn(chatgpt_reply=self.reply) as healthy:
+            preview = self.approve("claude_api", "claude_api", CLAUDE_MODEL)
+            with self.assertRaisesRegex(ProviderError, "overloaded"):
+                run_cloud_notes(
+                    self.library, self.vault, self.lid, account_id="claude_api", redaction_options=None,
+                    approved_sha256=preview.sha256, expected_provider="claude_api", expected_model=CLAUDE_MODEL,
+                    sharing_confirmed=True, claude_base_url=down.base, chatgpt_config=ChatGPTAuthConfig(api_base=healthy.base),
+                )
+            self.assertEqual(len(down.sends()), 1)
+            self.assertEqual(healthy.requests, [])
+        self.assertIsNone(self.library.study_notes(self.lid))
+        self.assertEqual(self.vault.selected_id(), "claude_api")
+
+    def test_an_overlong_lecture_is_refused_before_any_request(self):
+        self.connect_claude()
         with self.library.connect() as db:
             db.execute("UPDATE passages SET text=? WHERE id=?", ("word " * (MAX_OUTGOING_CHARS // 4), self.passages[1]["id"]))
         with StandIn(claude_reply=self.reply) as untouched:
@@ -465,6 +493,15 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
                 self.run_claude(stand_in)
         self.assert_previous_records_untouched()
 
+    def test_a_reply_whose_topics_have_no_content_replaces_nothing(self):
+        hollow = json.loads(json.dumps(self.reply))
+        for topic in hollow["topics"]:
+            topic["blocks"] = []
+        with StandIn(claude_reply=hollow) as stand_in:
+            with self.assertRaisesRegex(ValueError, "missing a usable topics"):
+                self.run_claude(stand_in)
+        self.assert_previous_records_untouched()
+
     def test_cancelling_before_the_request_or_before_saving_keeps_everything(self):
         stopped = threading.Event()
         stopped.set()
@@ -545,6 +582,35 @@ class EquationEvidenceTests(CloudNotesCase):
         points = json.dumps(doc["timeline"][0]["points"])
         self.assertIn("c a = 1", points)
         self.assertNotIn("C A = 1", points)
+
+    def validate_with_words(self, words, quote, math_obj):
+        passages = [dict(p) for p in self.passages]
+        passages[3]["text"] = words
+        reply = json.loads(json.dumps(self.reply))
+        reply["topics"][0]["blocks"].append(
+            {"type": "paragraph", "text": ["Check: ", {"math": math_obj}], "sources": [sn._src(passages[3], quote)]}
+        )
+        doc, _ = validate_cloud_notes(reply, passages, self.library.get_lecture(self.lid), provider_label="Claude", model=CLAUDE_MODEL)
+        return doc
+
+    def test_a_spoken_minus_does_not_support_a_printed_plus(self):
+        def equation(op):
+            return sn.math(sn._row(sn._num("x"), sn._mo(op), sn._num("y"), sn._mo("="), sn._num("z")), f"x {op} y = z", f"x {op} y = z")
+
+        plus, minus = equation("+"), equation("-")
+        words = "Write x - y = z here."
+        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(self.validate_with_words(words, "x - y = z", plus)))
+        self.assertEqual(self.withheld(self.validate_with_words(words, "x - y = z", minus)), set())
+
+    def test_a_spoken_one_is_not_found_inside_ten(self):
+        one = sn.math(sn._row(sn._num("x"), sn._mo("="), sn._mn("1")), "x = 1", "x equals 1")
+        doc = self.validate_with_words("We found x equals 10 today.", "x equals 10", one)
+        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(doc))
+
+    def test_a_repeat_with_the_same_printed_text_but_another_expression_is_dropped(self):
+        other = sn.math(sn._row(sn._num("c"), sn._num("a"), sn._mo("="), sn._mn("2")), "c a = 1", "c a equals two")
+        doc, _ = self.validate(lambda r: r["timeline"][0]["points"].extend([[{"math": sn.NORM_STEP1}], [{"math": other}]]))
+        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(doc))
 
     def test_a_malformed_expression_is_listed_instead_of_silently_disappearing(self):
         broken = {"expr": {"type": "not-a-node"}, "text": "x ?? y", "spoken": "x y"}

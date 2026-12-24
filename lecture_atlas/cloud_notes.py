@@ -6,6 +6,7 @@ pass. Nothing here hears audio, generates locally, runs a second stage or switch
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import tempfile
@@ -15,7 +16,6 @@ from pathlib import Path
 from .mapper import (
     _QUESTION_START_RE,
     _ensure_chatgpt_token,
-    _norm_exact,
     _passage_supports_gap,
     _validate_reconstructions,
     _validate_span,
@@ -165,7 +165,7 @@ class _Ctx:
         self.by_id = {int(p["id"]): p for p in passages}
         self.order = {int(p["id"]): i for i, p in enumerate(passages)}
         self.supported_math: set[str] = set()
-        self.transcript = " ".join(_words(str(p.get("text", ""))) for p in passages)
+        self.transcript = _evidence(str(p.get("text", "")) for p in passages)
         self.withheld: list[dict] = []
         self.verified_blocks = 0
         self.flagged_blocks = 0
@@ -190,12 +190,18 @@ def _math_relations(node: object) -> bool:
 
 
 def _words(text: str) -> str:
-    return " ".join(re.sub(r"[^0-9a-z]+", " ", text.lower()).split())
+    """Whole word and number tokens plus each symbol, so 'x + y' differs from 'x - y' and '1' is not inside '10'."""
+    return " ".join(re.findall(r"[0-9a-z]+|[^\sa-z0-9]", text.lower()))
+
+
+def _evidence(texts) -> str:
+    """Tokenised quotes joined with a separator no spoken wording contains, so a match never spans two quotes."""
+    return " ¦ ".join(_words(t) for t in texts)
 
 
 def _norm_math(math_obj: dict) -> str:
-    # Case and symbols stay: x and X, or mu and M, are different quantities.
-    return _norm_exact(str(math_obj.get("text", "")))
+    # The checked expression is the identity, not its fallback text: the reader draws the expression.
+    return json.dumps(math_obj["expr"], sort_keys=True, ensure_ascii=False)
 
 
 def _clean_math(raw: object, ctx: _Ctx, what: str = "equation") -> dict | None:
@@ -211,11 +217,11 @@ def _clean_math(raw: object, ctx: _Ctx, what: str = "equation") -> dict | None:
 def _math_ok(math_obj: dict, quotes: str, ctx: _Ctx) -> bool:
     """The transcript spells equations in words: the spoken wording must sit inside the cited quotes, or repeat a supported equation."""
     spoken = _words(math_obj["spoken"])
-    return _norm_math(math_obj) in ctx.supported_math or bool(spoken and spoken in quotes)
+    return _norm_math(math_obj) in ctx.supported_math or bool(spoken and f" {spoken} " in f" {quotes} ")
 
 
 def _runs(raw: object, ctx: _Ctx, *, quotes: str) -> list:
-    """Normalise text or mixed text/math runs. An inline relation (an equation) needs support or becomes plain text."""
+    """Normalise text or mixed text/math runs. An inline relation (an equation) the quotes do not support is dropped and listed as withheld."""
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, list):
@@ -281,7 +287,7 @@ def _clean_block(raw: object, ctx: _Ctx) -> dict | None:
     sources = _sources(raw.get("sources"), ctx, f"{btype or 'block'} source")
     verified_sources = [s for s in sources if s["verified"]]
     sourced = bool(verified_sources)
-    quoted = " ".join(_words(s["quote"]) for s in verified_sources)
+    quoted = _evidence(s["quote"] for s in verified_sources)
     block: dict = {"type": btype, "sources": sources, "verified": sourced}
 
     def finish() -> dict:
@@ -401,6 +407,8 @@ def _clean_section(raw: object, ctx: _Ctx, index: int, *, prefix: str, require_r
     if rng is None and require_range:
         return None
     blocks = [b for b in (_clean_block(b, ctx) for b in (raw.get("blocks") if isinstance(raw.get("blocks"), list) else [])[:MAX_BLOCKS]) if b]
+    if not blocks:
+        return None
     section = {
         "id": sec_id,
         "title": title,
@@ -481,7 +489,7 @@ def _map_levels(raw: object, ctx: _Ctx, topic_ids: set[str]) -> dict:
             if not isinstance(card, dict) or not _text(card.get("title"), 160):
                 continue
             sources = _sources(card.get("sources"), ctx, "Map card source")
-            quoted = " ".join(_words(s["quote"]) for s in sources if s["verified"])
+            quoted = _evidence(s["quote"] for s in sources if s["verified"])
             math_obj = _clean_math(card.get("math"), ctx, "map card formula") if card.get("math") is not None else None
             if math_obj is not None and not _math_ok(math_obj, quoted, ctx):
                 ctx.withhold("map card formula", math_obj["text"], "no spoken support in the transcript")
@@ -517,7 +525,7 @@ def _formula_sheet(raw: object, ctx: _Ctx, section_ids: list[str]) -> list[dict]
         if key in seen:
             continue
         sources = [s for s in _sources(f.get("sources"), ctx, f"Formula {idx + 1} source") if s["verified"]]
-        if not sources or not _math_ok(math_obj, " ".join(_words(s["quote"]) for s in sources), ctx):
+        if not sources or not _math_ok(math_obj, _evidence(s["quote"] for s in sources), ctx):
             ctx.withhold("formula sheet entry", math_obj["text"], "no spoken support in the transcript")
             continue
         seen.add(key)
@@ -850,11 +858,6 @@ def run_cloud_notes(
         coverage=coverage,
         map_data=map_data,
     )
-
-
-SAMPLE_CONSENT = (
-    "Sends the text of one bundled sample lecture, never your own lectures, to the selected provider and saves nothing."
-)
 
 
 @contextmanager
