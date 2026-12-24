@@ -48,9 +48,10 @@ def main():
     name = f"la-{flavor}-{uuid.uuid4().hex[:8]}"
     snapshot = f"{name}-deps"
     mounts = ["-v", f"{ROOT}:/src:ro", "-v", f"{assets}:/assets:ro"]
-    base = ["run", "--name", name, *ENVIRONMENT, *mounts, IMAGES[flavor], "sh", "-c"]
     try:
-        docker(*base, f"{PREP[flavor]} && {USER} && cat /etc/os-release | head -3")
+        docker("run", "-d", "--name", name, *ENVIRONMENT, *mounts, IMAGES[flavor], "sleep", "infinity")
+        prepared = docker("exec", name, "sh", "-c", f"{PREP[flavor]} && {USER} && head -3 /etc/os-release")
+        print(prepared.stdout)
         as_user = "su tester -c "
         pty = ("printf '%s\\n' {answer} | script -qec 'python3 -I /src/install.py' /dev/null")
 
