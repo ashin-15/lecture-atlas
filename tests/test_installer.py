@@ -587,16 +587,16 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(inst.package_manager(ubuntu), "apt")
         self.assertIsNone(inst.package_manager({"ID": "fedora"}))
         self.assertEqual(inst.install_command("pacman", ["gtk", "webkit"]),
-                         ["pacman", "-S", "--needed", "gtk3", "webkit2gtk-4.1"])
+                         ["pacman", "-S", "--needed", "--noconfirm", "gtk3", "webkit2gtk-4.1"])
         self.assertEqual(inst.install_command("apt", ["gi", "gstreamer"]),
-                         ["apt-get", "install", "--no-install-recommends", "python3-gi", "gir1.2-gstreamer-1.0",
+                         ["apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gstreamer-1.0",
                           "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"])
 
     def test_confirmed_command_is_shown_and_elevated_once(self):
         ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["webkit"])
         self.assertTrue(ok)
-        elevate.assert_called_once_with(["apt-get", "install", "--no-install-recommends", "gir1.2-webkit2-4.1"])
-        self.assertIn("sudo apt-get install --no-install-recommends gir1.2-webkit2-4.1", out)
+        elevate.assert_called_once_with(["apt-get", "install", "-y", "--no-install-recommends", "gir1.2-webkit2-4.1"])
+        self.assertIn("sudo apt-get install -y --no-install-recommends gir1.2-webkit2-4.1", out)
         asked.assert_called_once()
 
     def test_declining_changes_nothing(self):
@@ -610,7 +610,7 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(ok)
         elevate.assert_not_called()
         asked.assert_not_called()
-        self.assertIn("sudo pacman -S --needed gtk3", out)
+        self.assertIn("sudo pacman -S --needed --noconfirm gtk3", out)
 
     def test_check_mode_never_elevates_or_asks(self):
         ok, elevate, asked, out = self.fix(self.os_release(UBUNTU_OS_RELEASE), ["gi"], mode="check")
@@ -646,9 +646,9 @@ class DependencyTests(unittest.TestCase):
                 mock.patch.object(inst.shutil, "which", side_effect=lambda n, path=None: f"/usr/bin/{n}"), \
                 mock.patch.object(inst.subprocess, "run",
                                   side_effect=lambda argv, env=None: calls.append((argv, env)) or mock.Mock(returncode=0)):
-            inst.elevate(["pacman", "-S", "--needed", "gtk3"])
+            inst.elevate(["pacman", "-S", "--needed", "--noconfirm", "gtk3"])
         argv, env = calls[0]
-        self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "gtk3"])
+        self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "gtk3"])
         self.assertTrue(set(env) <= {"PATH", "LANG", "TERM", "DEBIAN_FRONTEND"}, env)
 
     def test_gh_gets_its_sign_in_but_nothing_unrelated(self):

@@ -240,9 +240,10 @@ def missing_capabilities(found: dict) -> list[str]:
 def install_command(manager: str, missing: list[str]) -> list[str]:
     packages = [p for cap in missing for p in PACKAGES[manager].get(cap, [])]
     if manager == "pacman":
-        # -S without -y: a partial database refresh is how Arch systems break.
-        return ["pacman", "-S", "--needed", *packages]
-    return ["apt-get", "install", "--no-install-recommends", *packages]
+        # -S without -y: a partial database refresh is how Arch systems break. The confirmation was
+        # already given for this exact command, so the manager asks nothing more.
+        return ["pacman", "-S", "--needed", "--noconfirm", *packages]
+    return ["apt-get", "install", "-y", "--no-install-recommends", *packages]
 
 
 def elevate(command: list[str]) -> int:
