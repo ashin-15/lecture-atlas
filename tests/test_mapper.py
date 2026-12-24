@@ -1,5 +1,5 @@
 """Mock-only checks for AI concept mapping: vault isolation, redaction, OAuth PKCE/JWKS,
-Responses SSE (input array, store=false, response.completed), 
+Responses SSE (input array, store=false, response.completed),
 Prompt Pack, GLib import/map dispatch, and strict source-link validation."""
 
 from __future__ import annotations
@@ -350,7 +350,7 @@ class MapperTests(unittest.TestCase):
                     f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
                     f"event: response.completed\n"
                     f"data: {json.dumps({'type': 'response.completed'})}\n\n"
-                ).encode()
+                ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
@@ -585,7 +585,7 @@ class MapperTests(unittest.TestCase):
                     f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
                     f"event: response.completed\n"
                     f"data: {json.dumps({'type': 'response.completed'})}\n\n"
-                ).encode()
+                ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(sse)))
@@ -683,29 +683,29 @@ class MapperTests(unittest.TestCase):
                     raw = (
                         f"event: response.output_text.delta\n"
                         f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
-                    ).encode()
+                    ).encode("utf-8")
                 elif k == "incomplete":
                     raw = (
                         f"event: response.incomplete\n"
                         f"data: {json.dumps({'type': 'response.incomplete'})}\n\n"
-                    ).encode()
+                    ).encode("utf-8")
                 elif k == "midstream_limit":
                     raw = (
                         f"event: response.failed\n"
                         f"data: {json.dumps({'type': 'response.failed', 'response': {'error': {'code': 'subscription_sharing_usage_limit_exceeded'}}})}\n\n"
-                    ).encode()
+                    ).encode("utf-8")
                 elif k == "echo_secret":
                     raw = (
                         f"event: response.failed\n"
                         f"data: {json.dumps({'type': 'response.failed', 'response': {'error': {'message': f'bad Bearer {token} raw {token}'}}})}\n\n"
-                    ).encode()
+                    ).encode("utf-8")
                 else:
                     raw = (
                         f"event: response.output_text.delta\n"
                         f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': expected_json})}\n\n"
                         f"event: response.completed\n"
                         f"data: {json.dumps({'type': 'response.completed'})}\n\n"
-                    ).encode()
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
@@ -1204,9 +1204,8 @@ class MapperTests(unittest.TestCase):
                 cb_ok.server_close()
 
     def test_glib_dispatch_covers_import_file_and_map_events(self):
-        from gi.repository import GLib
-
         from lecture_atlas.__main__ import Desktop, ImportJob
+        from gi.repository import GLib
 
         fake = object.__new__(Desktop)
         fake.library = self.library
@@ -1281,7 +1280,7 @@ class MapperTests(unittest.TestCase):
             select=True,
         )
         import fcntl
-        from threading import current_thread
+        from threading import Event, current_thread
 
         real_flock = fcntl.flock
         entered = Event()
@@ -1564,16 +1563,17 @@ class MapperTests(unittest.TestCase):
                 HTTPSHandler,
                 "https_open",
                 lambda _h, req, b=payload, c=ctype: make_http_response(req, 400, b, c),
-            ), self.assertRaises(ProviderError) as ex:
-                client.exchange_code(
-                    client_id="oaiapp_test",
-                    code="code-1",
-                    redirect_uri="http://127.0.0.1:12345/callback",
-                    code_verifier="v" * 43,
-                    resource="https://api.openai.com/v1",
-                    expected_nonce="n1",
-                    jwks={"keys": []},
-                )
+            ):
+                with self.assertRaises(ProviderError) as ex:
+                    client.exchange_code(
+                        client_id="oaiapp_test",
+                        code="code-1",
+                        redirect_uri="http://127.0.0.1:12345/callback",
+                        code_verifier="v" * 43,
+                        resource="https://api.openai.com/v1",
+                        expected_nonce="n1",
+                        jwks={"keys": []},
+                    )
             self.assertEqual(str(ex.exception), "OAuth token exchange failed (HTTP 400).")
             self.assertIsNone(ex.exception.error_code)
 
@@ -1581,12 +1581,13 @@ class MapperTests(unittest.TestCase):
                 HTTPSHandler,
                 "https_open",
                 lambda _h, req, b=payload, c=ctype: make_http_response(req, 400, b, c),
-            ), self.assertRaises(ProviderError) as rf:
-                client.refresh_tokens(
-                    client_id="oaiapp_test",
-                    refresh_token=secret_refresh,
-                    resource="https://api.openai.com/v1",
-                )
+            ):
+                with self.assertRaises(ProviderError) as rf:
+                    client.refresh_tokens(
+                        client_id="oaiapp_test",
+                        refresh_token=secret_refresh,
+                        resource="https://api.openai.com/v1",
+                    )
             self.assertEqual(str(rf.exception), "OAuth token refresh failed (HTTP 400).")
             self.assertIsNone(rf.exception.error_code)
 
@@ -1744,7 +1745,6 @@ class MapperTests(unittest.TestCase):
     def _make_bare_desktop(self, vault: AccountVault):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Lock
-
         from lecture_atlas.__main__ import Desktop
 
         class FakeClipboardOwner:
@@ -1801,9 +1801,7 @@ class MapperTests(unittest.TestCase):
 
     def test_pending_signin_exact_url_single_deadline_failures_and_pre_exchange_cleanup(self):
         from threading import Event
-
         from gi.repository import GLib
-
         from lecture_atlas.__main__ import Desktop, _safe_pending_auth_url
         from lecture_atlas.providers import _start_loopback_callback as real_start
 
@@ -1835,6 +1833,7 @@ class MapperTests(unittest.TestCase):
                     if self.mode == "finish_error":
                         raise RuntimeError("eval failed")
                     order.append("clear_finished")
+                    return None
 
             desktop.view = ControlledView("ok")
 
@@ -2002,7 +2001,6 @@ class MapperTests(unittest.TestCase):
 
     def test_pending_signin_retry_after_exchange_failure_ignores_stale_state(self):
         from gi.repository import GLib
-
         from lecture_atlas.providers import _start_loopback_callback as real_start
 
         vault = AccountVault(self.root / "retry-vault", store=MemoryStore())

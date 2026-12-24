@@ -352,7 +352,7 @@ class CapAndFailureTests(CloudNotesCase):
             )
             self.assertEqual(len(gpt.sends()), 1)
 
-    def test_provider_failure_and_overlong_lecture_keep_previous_notes(self):
+    def test_provider_failure_keeps_previous_notes(self):
         self.connect_claude()
         with StandIn(claude_reply=self.reply) as ok:
             first = self.run_claude(ok)

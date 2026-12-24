@@ -30,6 +30,11 @@ from lecture_atlas.library import Library
 from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
+JOURNEY_ACTIONS = {
+    "accounts_state", "connect_claude", "preview_sample_test", "run_sample_test", "preview_notes_consent",
+    "run_study_notes", "select_account", "toggle_checklist",
+}
+
 BRIDGE_STUB = """
 window.webkit = {messageHandlers: {library: {postMessage(text) {
   fetch('__bridge', {method: 'POST', body: text});
@@ -179,8 +184,15 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         desktop.view = mock.Mock()
 
         class Bridge(srv.Handler):
+            def route(self):
+                """The test routes live under the per-launch prefix on the launch host, like every other route."""
+                path = self.path.split("?", 1)[0]
+                if self.headers.get("Host") != self.server.host or not path.startswith(self.server.prefix):
+                    return None
+                return path.removeprefix(self.server.prefix)
+
             def do_GET(self):
-                if self.path.rsplit("/", 1)[-1] == "__events":
+                if self.route() == "__events":
                     drained = []
                     while events:
                         drained.append(events.popleft())
@@ -188,11 +200,16 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                 super().do_GET()
 
             def do_POST(self):
-                route = self.path.rsplit("/", 1)[-1]
+                route = self.route()
+                if route is None:
+                    return self.send_error(404)
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
                 if route == "__bridge":
-                    sent.append(json.loads(body))
-                    desktop.message(None, FakeResult(body))
+                    message = json.loads(body)
+                    sent.append(message)
+                    # Anything that could open a real browser or sign-in stays unreachable from this page.
+                    if message.get("action") in JOURNEY_ACTIONS:
+                        desktop.message(None, FakeResult(body))
                 elif route == "__log":
                     entry = json.loads(body)
                     logged[entry["name"]] = entry["value"]
@@ -214,7 +231,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             desktop.view.get_uri.return_value = url
             profile = root / "profile"
             browser = subprocess.Popen(
-                ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}", url],
+                ["chromium", "--headless=new", "--disable-gpu", f"--user-data-dir={profile}", url],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
@@ -232,6 +249,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertIs(logged['approve_disabled_for_"-1"'], True)
             self.assertIs(logged["chatgpt_cap_row_hidden"], True)
 
+            self.assertEqual({m["action"] for m in sent} - JOURNEY_ACTIONS, set())
             caps = [m["max_cost_usd"] for m in sent if m["action"] == "preview_notes_consent"]
             self.assertEqual(caps, ["3", "0", "0", "2.5", ""])
             self.assertEqual([m["max_cost_usd"] for m in sent if m["action"] == "run_study_notes"], ["2.5", ""])
