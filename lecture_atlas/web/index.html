@@ -10,7 +10,7 @@
   <header>
     <div class="brand">
       <svg viewBox="0 0 28 28" aria-hidden="true"><path d="M2 5q6-1 12 3 6-4 12-3v16q-6-1-12 3-6-4-12-3zM14 8v16M6 10l4 1.5M6 15l4 1.5M22 10l-4 1.5M22 15l-4 1.5"/></svg>
-      Lecture Atlas <span class="badge">Local audio</span>
+      Lecture Atlas <span class="badge">Local audio · cloud notes</span>
     </div>
     <div class="tools">
       <button aria-controls="courses" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>Courses</button>
@@ -130,8 +130,8 @@
   <dialog id="accounts-dialog" class="wide">
     <div class="dialog-head">
       <div>
-        <h1>AI mapping accounts</h1>
-        <p>Use plans and local models. No preset account, no paid API keys, no imported credentials, and no automatic switching.</p>
+        <h1>AI accounts</h1>
+        <p>Pick ChatGPT plan or Claude. The one you select writes the whole study document and map from the transcript text you approve. No preset account, no imported credentials, no local generation, no automatic switching.</p>
       </div>
       <span id="vault-badge" class="badge"></span>
     </div>
@@ -151,12 +151,13 @@
     <div id="account-list" class="stack"></div>
     <div class="divider"></div>
     <div id="provider-grid" class="setup-grid"></div>
-    <p class="policy-note">Excluded by policy: Claude subscription login, paid Claude/OpenAI/Gemini API keys, and reading credentials from other apps or environment variables. Audio transcription stays strictly local.</p>
+    <div id="gemma-cleanup" class="stack" hidden></div>
+    <p class="policy-note">Not used: Claude subscription login, OpenAI or Gemini API keys, and reading credentials from other apps or environment variables. Audio is transcribed on this device and never sent; only the transcript text you approve is.</p>
     <div class="actions"><button type="button" id="close-accounts">Done</button></div>
   </dialog>
 
   <dialog id="consent-dialog" class="wide">
-    <h1>Review outgoing text before mapping</h1>
+    <h1>Plain map or Prompt Pack: review outgoing text</h1>
     <p id="consent-dest"></p>
     <p id="consent-feedback" class="dialog-feedback" hidden></p>
     <div class="redaction-controls">
@@ -213,15 +214,10 @@
   </dialog>
 
   <dialog id="notes-consent-dialog" class="wide">
-    <h1>Create study notes</h1>
+    <h1>Write study notes and map</h1>
     <p id="notes-dest"></p>
     <p id="notes-feedback" class="dialog-feedback" hidden></p>
-    <div class="notes-mode-row">
-      <label class="check"><input type="radio" name="notes-mode" value="notes" checked> Audio + transcript (local Gemma 4 E4B)</label>
-      <label class="check"><input type="radio" name="notes-mode" value="notes_text_only"> Transcript only (no audio sent)</label>
-      <label class="check"><input type="radio" name="notes-mode" value="notes_offline"> Offline excerpts (not AI notes)</label>
-    </div>
-    <div id="notes-gemma-status" class="exp-summary"></div>
+    <button type="button" id="notes-open-accounts" hidden>Open AI accounts</button>
     <div class="redaction-controls">
       <label class="check"><input type="checkbox" id="nred-qa" checked> Redact Q&amp;A / student lines</label>
       <label class="check"><input type="checkbox" id="nred-emails" checked> Redact emails</label>
@@ -229,36 +225,24 @@
       <label class="check"><input type="checkbox" id="nred-urls" checked> Redact URLs</label>
       <label class="check"><input type="checkbox" id="nred-ids" checked> Redact IDs</label>
     </div>
-    <label>Redact custom names or terms (comma-separated; excludes matching audio intervals)
+    <label>Redact custom names or terms (comma-separated)
       <input type="text" id="nred-custom" placeholder="e.g. Dr. Patel, Asha">
     </label>
-    <label>Additional audio exclusions in seconds (optional, e.g. 12-18, 45.5-50)
-      <input type="text" id="nred-manual-audio" placeholder="start-end">
+    <label id="notes-cap-row" hidden>Spending cap for this lecture, in dollars (nothing is sent if the worst case is higher)
+      <input type="number" id="notes-cap" min="0.01" step="any" value="3">
     </label>
-    <div id="notes-audio-review" class="notes-audio-review" hidden>
-      <div class="preview-meta">
-        <span id="notes-clip-stats"></span>
-        <span id="notes-cost-retention" class="muted-small"></span>
-      </div>
-      <div id="notes-excluded-list" class="stack"></div>
-      <div id="notes-clip-list" class="notes-clip-list"></div>
-      <p class="policy-note">Text redaction cannot remove voices. Corresponding audio intervals are excluded automatically across overlaps. Background voices may still appear in allowed intervals.</p>
-    </div>
     <div class="preview-meta">
       <span id="notes-preview-stats"></span>
       <span id="notes-preview-digest" class="mono"></span>
     </div>
+    <p id="notes-cost-retention" class="muted-small"></p>
     <pre id="notes-consent-preview" tabindex="0" aria-label="Exact outgoing study notes prompt preview"></pre>
     <label id="reconstruction-gate" class="check explain-toggle">
       <input type="checkbox" id="include-reconstruction">
       Allow labeled AI reconstruction between clear expressions in worked examples (not spoken; structural check only)
     </label>
     <p id="notes-replace-warning" class="dialog-feedback error" hidden></p>
-    <label id="voice-permission-gate" class="check sharing-confirm">
-      <input type="checkbox" id="confirm-voice">
-      I allow local Gemma 4 E4B to process these audio clips and their matching transcript on this device.
-    </label>
-    <label id="notes-sharing-gate" class="check sharing-confirm" hidden>
+    <label id="notes-sharing-gate" class="check sharing-confirm">
       <input type="checkbox" id="confirm-notes-sharing">
       I have permission to share this text and it excludes prohibited children's information.
     </label>
@@ -266,10 +250,10 @@
       <span id="notes-progress-text">Preparing…</span>
       <button type="button" id="cancel-notes-run">Cancel</button>
     </div>
-    <p class="policy-note">Approval binds to exact clip bytes, excluded ranges, transcript text, mode, and destination. Any change invalidates approval. Stopping never switches providers or downgrades to text-only.</p>
+    <p class="policy-note">Approval binds to the exact text above, the selected provider and model, and the reconstruction choice. Any change invalidates approval. One request goes to the one selected provider; stopping never switches providers or generates anything locally.</p>
     <div class="actions">
       <button type="button" id="cancel-notes-consent">Cancel</button>
-      <button type="button" id="approve-notes" class="primary">Approve &amp; create notes</button>
+      <button type="button" id="approve-notes" class="primary">Approve &amp; write notes</button>
     </div>
   </dialog>
 </body>

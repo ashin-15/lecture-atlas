@@ -1,5 +1,5 @@
 """Mock-only checks for AI concept mapping: vault isolation, redaction, OAuth PKCE/JWKS,
-Responses SSE (input array, store=false, response.completed), loopback local models,
+Responses SSE (input array, store=false, response.completed),
 Prompt Pack, GLib import/map dispatch, and strict source-link validation."""
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ from lecture_atlas.providers import (
     REQUIRED_CHATGPT_SCOPE,
     ChatGPTAuthConfig,
     ChatGPTPlanClient,
-    LocalModelClient,
     ProviderError,
     _start_loopback_callback,
     make_pkce_pair,
@@ -219,7 +218,7 @@ class MapperTests(unittest.TestCase):
             self.assertNotIn("gemini-inherited-secret", serialized)
             self.assertEqual(
                 {p["id"] for p in PROVIDER_CATALOG},
-                {"local_gemma", "chatgpt_plan", "local_model", "prompt_pack", "offline"},
+                {"chatgpt_plan", "claude_api", "prompt_pack"},
             )
             self.assertEqual(DEFAULT_CHATGPT_USAGE_URL, "https://chatgpt.com/settings/usage")
             self.assertIn("enabled credits", provider_info("chatgpt_plan")["billing_note"])
@@ -888,23 +887,23 @@ class MapperTests(unittest.TestCase):
 
     def test_consent_binds_destination_and_sharing_confirmation(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
-        preview_offline = prepare_consent_preview(
-            self.library, self.lecture_id, {}, account_id="offline", provider="offline"
+        preview_pack = prepare_consent_preview(
+            self.library, self.lecture_id, {}, account_id="prompt_pack", provider="prompt_pack"
         )
         preview_other_text = prepare_consent_preview(
-            self.library, self.lecture_id, {"custom_terms": "railways"}, account_id="offline", provider="offline"
+            self.library, self.lecture_id, {"custom_terms": "railways"}, account_id="prompt_pack", provider="prompt_pack"
         )
-        self.assertNotEqual(preview_offline.sha256, preview_other_text.sha256)
+        self.assertNotEqual(preview_pack.sha256, preview_other_text.sha256)
 
         with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
             run_mapping(
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="offline",
+                account_id="prompt_pack",
                 redaction_options={},
                 approved_sha256=preview_other_text.sha256,
-                expected_provider="offline",
+                expected_provider="prompt_pack",
             )
 
         with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
@@ -912,9 +911,9 @@ class MapperTests(unittest.TestCase):
                 self.library,
                 vault,
                 self.lecture_id,
-                account_id="offline",
+                account_id="prompt_pack",
                 redaction_options={},
-                approved_sha256=preview_offline.sha256,
+                approved_sha256=preview_pack.sha256,
                 expected_provider="chatgpt_plan",
             )
 
@@ -1330,7 +1329,7 @@ class MapperTests(unittest.TestCase):
         self.assertEqual(vault.get_account(acct_id).model, "m2")
         self.assertEqual(vault.get_secret(acct_id)["access_token"], "tok_c2")
 
-    def test_loopback_local_model_succeeds_and_refuses_redirects_and_remote_urls(self):
+    def test_loopback_url_validator_refuses_remote_and_credentialed_urls(self):
         for bad in (
             "https://api.openai.com/v1",
             "http://192.168.1.10:11434/v1",
@@ -1341,42 +1340,7 @@ class MapperTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_loopback_url(bad)
 
-        expected = self._valid_concepts_payload()
-        state = {"redirect": False, "hits": [], "bodies": []}
-
-        class LocalHandler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                state["hits"].append(self.path)
-                state["bodies"].append(json.loads(self.rfile.read(length).decode("utf-8")))
-                if state["redirect"]:
-                    self.send_response(302)
-                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
-                    self.end_headers()
-                    return
-                raw = json.dumps({"choices": [{"message": {"content": json.dumps(expected)}}]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-        preview = prepare_consent_preview(self.library, self.lecture_id, {})
-        with _MockServer(LocalHandler) as mock:
-            result = LocalModelClient().map_text(f"{mock.base}/v1", "test-llm", preview)
-            self.assertEqual(result["concepts"][0]["title"], "Freight costs")
-            self.assertEqual(state["bodies"][0]["messages"][0]["content"], preview.outgoing_text)
-
-            state["redirect"] = True
-            state["hits"].clear()
-            with self.assertRaisesRegex(ProviderError, "redirect"):
-                LocalModelClient().map_text(f"{mock.base}/v1", "test-llm", preview)
-            self.assertEqual(state["hits"], ["/v1/chat/completions"])
-
-    def test_prompt_pack_and_offline_preserve_map_and_use_zero_sockets(self):
+    def test_prompt_pack_preserves_map_and_uses_zero_sockets(self):
         vault = AccountVault(self.root / "vault", store=MemoryStore())
         vault.upsert_account(
             AccountMeta(
@@ -1423,27 +1387,6 @@ class MapperTests(unittest.TestCase):
                 with self.subTest(bad=bad[:25]), self.assertRaises((ProviderError, ValueError)):
                     import_prompt_pack(self.library, self.lecture_id, bad)
             self.assertEqual(self.library.concept_map(self.lecture_id), before_pack)
-
-            off_preview = prepare_consent_preview(
-                self.library, self.lecture_id, {}, account_id="offline", provider="offline"
-            )
-            offline_saved = run_mapping(
-                self.library,
-                vault,
-                self.lecture_id,
-                account_id="offline",
-                redaction_options={},
-                approved_sha256=off_preview.sha256,
-                expected_provider="offline",
-            )
-            self.assertEqual(offline_saved["provider"], "offline")
-            self.assertEqual(offline_saved["verified_count"], len(self.passages))
-            self.assertEqual(offline_saved["flagged_count"], 0)
-            self.assertEqual(
-                [n["spans"][0]["passage_id"] for n in offline_saved["nodes"]],
-                [p["id"] for p in self.passages],
-            )
-            self.assertEqual(offline_saved["nodes"][2]["kind"], "gap")
 
     def test_source_link_validator_flags_income_gap_unanchored_qual_and_huge_ints(self):
         note_path = self.root / "income.txt"

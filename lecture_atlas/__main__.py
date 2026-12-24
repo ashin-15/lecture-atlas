@@ -20,35 +20,36 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 from .asr import FasterWhisper
-from .audio_notes import (
-    GEMMA_MODEL_LABEL,
-    AudioNotesError,
-    _is_managed_pair_path,
-    find_local_gemma_status,
-    pair_model_label,
-    verify_local_gemma_readiness,
+from .cloud_notes import (
+    CLAUDE_RATES,
+    estimate_cost,
+    prepare_cloud_notes_preview,
+    prepare_sample_test,
+    run_cloud_notes,
+    run_sample_test,
 )
-from .gemma_download import GemmaDownloader, GemmaDownloadError, scrub_download_error
+from .gemma_cleanup import delete_gemma_files, gemma_files_status
 from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
 from .mapper import (
     import_prompt_pack,
     prepare_consent_preview,
-    prepare_notes_consent_preview,
     run_mapping,
-    run_study_notes,
 )
 from .providers import (
+    DEFAULT_CLAUDE_MODEL,
     PROVIDER_CATALOG,
     ChatGPTPlanClient,
+    ClaudeAPIClient,
     ProviderError,
     _start_loopback_callback,
     make_pkce_pair,
     provider_info,
-    validate_loopback_url,
 )
 from .server import serve
 from .vault import AccountMeta, AccountVault, scrub_secrets
+
+PROVIDER_IDS = frozenset(p["id"] for p in PROVIDER_CATALOG)
 
 
 class ImportJob:
@@ -158,6 +159,10 @@ class _NonPersistentClipboardOwner:
 
 
 class Desktop:
+    # Loopback stand-in endpoints for disposable checks; None means the real providers.
+    claude_base_url: str | None = None
+    chatgpt_config = None
+
     def __init__(self, library, url, vault=None):
         self.library = library
         self.url = url
@@ -169,13 +174,7 @@ class Desktop:
         self.notes_busy = False
         self.delete_busy = False
         self.rename_busy = False
-        self._notes_mode = ""
         self._notes_cancel = Event()
-        self.gemma_downloader = GemmaDownloader(self.library.directory)
-        self._gemma_download_cancel = Event()
-        self._gemma_download_busy = False
-        self._gemma_verify_cancel = Event()
-        self._gemma_verify_busy = False
         self.login_busy = False
         self.disconnect_busy = False
         self._closing = False
@@ -249,6 +248,9 @@ class Desktop:
                 "error": scrub_secrets(str(error)),
             }
         state["catalog"] = list(PROVIDER_CATALOG)
+        for account in state.get("accounts", []):
+            account["retired"] = account.get("provider") not in PROVIDER_IDS
+        state["gemma_files"] = gemma_files_status(self.library.directory)
         return state
 
     def message(self, manager, result):
@@ -287,50 +289,34 @@ class Desktop:
                 self._pending_signin_payload(),
                 attempt_seq=self._current_signin_seq(),
             )
-        elif action == "gemma_status":
-            self.notify("gemma_status", self._gemma_status_payload())
-        elif action == "configure_gemma":
-            self._handle_configure_gemma(
-                str(message.get("model_path", "")),
-                str(message.get("mmproj_path", "")),
-            )
-        elif action == "download_gemma":
-            self._handle_download_gemma()
-        elif action == "cancel_gemma_download":
-            self._gemma_download_cancel.set()
-            self.notify("gemma_download_progress", {"state": "cancelling", "message": "Stopping download and preserving partial files…"})
-        elif action == "discard_gemma_partials":
-            self._handle_discard_gemma_partials()
-        elif action == "verify_gemma":
-            self._handle_verify_gemma(
-                target=str(message.get("target", "active")),
-                device_mode=str(message.get("device_mode", "auto")),
-                expected_model_path=str(message.get("expected_model_path", "")),
-                expected_mmproj_path=str(message.get("expected_mmproj_path", "")),
-            )
-        elif action == "activate_gemma_pair":
-            self._handle_activate_gemma_pair(
-                target=str(message.get("target", "managed")),
-                expected_model_path=str(message.get("expected_model_path", "")),
-                expected_mmproj_path=str(message.get("expected_mmproj_path", "")),
-            )
+        elif action == "gemma_files_status":
+            self.notify("gemma_files", gemma_files_status(self.library.directory))
+        elif action == "delete_gemma_files":
+            self._handle_delete_gemma_files()
+        elif action == "preview_sample_test":
+            self._handle_preview_sample_test(message)
+        elif action == "run_sample_test":
+            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
+                self.notify("account_error", "Wait for the running operation to finish before testing.")
+                return
+            self.notes_busy = True
+            self._notes_cancel = Event()
+            self._start_critical_thread(self._handle_run_sample_test, message)
         elif action == "preview_notes_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("notes_consent_error", "Wait for the current class change to finish before creating study notes.")
                 return
             self._handle_preview_notes_consent(message)
         elif action == "run_study_notes":
-            mode = str(message.get("mode", "notes"))
-            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy or (mode == "notes" and self._gemma_verify_busy):
+            if self.notes_busy or self.map_busy or self.delete_busy or self.rename_busy:
                 self.notify(
                     "notes_error",
-                    "Another study notes, mapping, rename, deletion, or offline verification operation is already running.",
+                    "Another study notes, mapping, rename or deletion operation is already running.",
                     lecture=message.get("lecture"),
                     request_id=message.get("request_id"),
                 )
                 return
             self.notes_busy = True
-            self._notes_mode = mode
             self._notes_cancel = Event()
             self._start_critical_thread(self._handle_run_study_notes, message)
         elif action == "cancel_notes":
@@ -351,9 +337,9 @@ class Desktop:
             self._submit_account_op(
                 self._handle_select_model, message.get("id", ""), message.get("model", "")
             )
-        elif action == "connect_local":
+        elif action == "connect_claude":
             self._submit_account_op(
-                self._handle_connect_local, message.get("endpoint", ""), message.get("model", "")
+                self._handle_connect_claude, message.get("api_key", ""), message.get("model", "")
             )
         elif action == "connect_prompt_pack":
             self._submit_account_op(self._handle_connect_prompt_pack)
@@ -388,9 +374,10 @@ class Desktop:
                 self._handle_disconnect_account, str(message.get("id", ""))
             )
         elif action == "open_usage":
-            usage_url = provider_info("chatgpt_plan").get("usage_url", "")
+            which = "claude_api" if message.get("provider") == "claude_api" else "chatgpt_plan"
+            usage_url = provider_info(which).get("usage_url", "")
             if usage_url and not webbrowser.open(usage_url):
-                self.notify("account_error", f"Could not open browser. Visit {usage_url} to view ChatGPT usage.")
+                self.notify("account_error", f"Could not open browser. Visit {usage_url} to view usage.")
         elif action == "preview_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("consent_error", "Wait for the current class change to finish before mapping.")
@@ -766,23 +753,12 @@ class Desktop:
     def _handle_select_account(self, account_id):
         try:
             self.selection_epoch += 1
-            if account_id in (None, "", "offline"):
-                if account_id == "offline":
-                    info = provider_info("offline")
-                    self.vault.upsert_account(
-                        AccountMeta(
-                            id="offline",
-                            provider="offline",
-                            label=info["name"],
-                            status="connected",
-                            billing_note=info["billing_note"],
-                            usage_note=info["auth_kind"],
-                        ),
-                        select=True,
-                    )
-                else:
-                    self.vault.select(None)
+            if account_id in (None, ""):
+                self.vault.select(None)
             else:
+                chosen = self.vault.get_account(str(account_id))
+                if chosen and chosen.provider not in PROVIDER_IDS:
+                    raise ValueError("This account type was retired. Choose ChatGPT plan or Claude instead.")
                 self.vault.select(str(account_id))
             self._idle_notify_accounts()
         except (ValueError, OSError) as error:
@@ -795,28 +771,49 @@ class Desktop:
         except (ValueError, OSError) as error:
             self._idle_notify("account_error", scrub_secrets(str(error)))
 
-    def _handle_connect_local(self, endpoint: str, model: str):
+    def _handle_connect_claude(self, api_key: str, model: str):
+        """Check the key against the model list (no lecture text leaves) before it is stored."""
+        key = str(api_key).strip()
         try:
-            safe_url = validate_loopback_url(endpoint)
-            model_name = model.strip() or "local-model"
-            info = provider_info("local_model")
+            if not key:
+                raise ValueError("Paste your Anthropic API key first.")
+            models = [m for m in ClaudeAPIClient(self.claude_base_url).list_models(key) if m in CLAUDE_RATES]
+            if not models:
+                raise ValueError("This key has no Claude model with a verified price, so the spending cap cannot be enforced.")
+            info = provider_info("claude_api")
+            chosen = str(model).strip()
+            if chosen not in models:
+                chosen = DEFAULT_CLAUDE_MODEL if DEFAULT_CLAUDE_MODEL in models else models[0]
             self.selection_epoch += 1
             self.vault.upsert_account(
                 AccountMeta(
-                    id="local_model",
-                    provider="local_model",
-                    label=f"{info['name']} ({model_name})",
+                    id="claude_api",
+                    provider="claude_api",
+                    label=info["name"],
                     status="connected",
                     billing_note=info["billing_note"],
-                    usage_note=safe_url,
-                    endpoint=safe_url,
-                    model=model_name,
+                    usage_note="Billed by Anthropic to your API key",
+                    available_models=tuple(models),
+                    model=chosen,
                 ),
+                {"api_key": key},
                 select=True,
+                require_keyring=True,
             )
             self._idle_notify_accounts()
+            self._idle_notify("account_notice", "Claude key checked and saved. Nothing was sent from a lecture.")
+        except (ProviderError, ValueError, OSError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error), (key,) if key else ()))
+
+    def _handle_delete_gemma_files(self):
+        try:
+            if self.notes_busy:
+                raise ValueError("Wait for the running study notes before deleting files.")
+            freed = delete_gemma_files(self.library.directory)
+            self.notify("gemma_files", gemma_files_status(self.library.directory))
+            self.notify("account_notice", f"Deleted downloaded Gemma files ({freed / 1e9:.2f} GB freed).")
         except (ValueError, OSError) as error:
-            self._idle_notify("account_error", scrub_secrets(str(error)))
+            self.notify("account_error", scrub_secrets(str(error)))
 
     def _handle_connect_prompt_pack(self):
         try:
@@ -1253,364 +1250,59 @@ class Desktop:
         finally:
             self.disconnect_busy = False
 
-    def _gemma_config_path(self) -> Path:
-        return self.library.directory / "gemma_config.json"
-
-    def _gemma_candidate_path(self) -> Path:
-        return self.library.directory / "gemma_candidate.json"
-
-    def _read_pair_json(self, path: Path) -> dict:
-        if not path.is_file() or path.is_symlink():
-            return {"model_path": "", "mmproj_path": ""}
+    def _handle_preview_sample_test(self, message: dict):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    "model_path": str(data.get("model_path", "")).strip(),
-                    "mmproj_path": str(data.get("mmproj_path", "")).strip(),
-                }
-        except (OSError, ValueError):
-            pass
-        return {"model_path": "", "mmproj_path": ""}
-
-    def _read_gemma_config(self) -> dict:
-        return self._read_pair_json(self._gemma_config_path())
-
-    def _read_gemma_candidate(self) -> dict:
-        return self._read_pair_json(self._gemma_candidate_path())
-
-    def _gemma_status_payload(self) -> dict:
-        cfg = self._read_gemma_config()
-        cand = self._read_gemma_candidate()
-        status = find_local_gemma_status(
-            model_path=cfg["model_path"],
-            mmproj_path=cfg["mmproj_path"],
-            data_dir=self.library.directory,
-        )
-        dl = self.gemma_downloader.status(llama_server_bin=status.get("server_binary", ""))
-        managed_paths = self.gemma_downloader.managed_paths()
-        if dl["installed"] and managed_paths.get("model") and managed_paths.get("mmproj"):
-            m_status = find_local_gemma_status(
-                model_path=managed_paths["model"],
-                mmproj_path=managed_paths["mmproj"],
-                llama_server_bin=status.get("server_binary", ""),
-                data_dir=self.library.directory,
+            account = self.vault.get_account(str(message.get("account_id", "")))
+            if not account or account.provider not in ("chatgpt_plan", "claude_api"):
+                raise ValueError("Connect ChatGPT plan or Claude first.")
+            preview = prepare_sample_test(account)
+            estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
+            short = f"worst case ${estimate['worst_case_usd']:.2f}" if estimate["billable"] else "no separate bill"
+            self.notify(
+                "sample_test_preview",
+                {"account_id": account.id, "sha256": preview.sha256, "estimated_cost_short": short},
             )
-            dl["verified"] = m_status["verified"]
-            dl["verification_state"] = m_status["verification_state"]
-            dl["verification_message"] = m_status["verification_message"]
-            dl["verification_device"] = m_status["verification_device"]
-            dl["model_label"] = m_status["model_label"]
-        else:
-            dl["verified"] = False
-            dl["verification_state"] = "untested"
-            dl["verification_message"] = ""
-            dl["verification_device"] = "auto"
-            dl["model_label"] = ""
-
-        manual_cand = None
-        if cand["model_path"] or cand["mmproj_path"]:
-            mc_status = find_local_gemma_status(
-                model_path=cand["model_path"],
-                mmproj_path=cand["mmproj_path"],
-                llama_server_bin=status.get("server_binary", ""),
-                data_dir=self.library.directory,
-            )
-            manual_cand = {
-                "model_path": cand["model_path"],
-                "mmproj_path": cand["mmproj_path"],
-                "files_present": mc_status["files_present"],
-                "missing": mc_status["missing"],
-                "verified": mc_status["verified"],
-                "verification_state": mc_status["verification_state"],
-                "verification_message": mc_status["verification_message"],
-                "verification_device": mc_status["verification_device"],
-                "model_label": mc_status["model_label"],
-            }
-
-        active_source = ""
-        if cfg["model_path"] and cfg["model_path"] == managed_paths.get("model") and cfg["mmproj_path"] == managed_paths.get("mmproj"):
-            active_source = "managed"
-        elif cfg["model_path"]:
-            active_source = "manual"
-        status["configured_model_path"] = cfg["model_path"]
-        status["configured_mmproj_path"] = cfg["mmproj_path"]
-        status["active_source"] = active_source
-        status["checking"] = self._gemma_verify_busy
-        status["checking_target"] = getattr(self, "_gemma_verify_target", "")
-        status["manual_candidate"] = manual_cand
-        status["download"] = dl
-        return status
-
-    def _save_gemma_config_and_select(
-        self,
-        mp: str,
-        mm: str,
-        *,
-        start_epoch: int,
-    ) -> tuple[dict, bool]:
-        if _is_managed_pair_path(self.library.directory, mp, mm):
-            ok_int, reason = self.gemma_downloader.verify_installed_integrity(cancel_event=self._gemma_verify_cancel)
-            if not ok_int:
-                msg = reason or "Managed Gemma 4 E4B files failed integrity check."
-                self.gemma_downloader.record_integrity_failure(msg)
-                raise AudioNotesError(msg)
-        status = find_local_gemma_status(
-            model_path=mp,
-            mmproj_path=mm,
-            data_dir=self.library.directory,
-        )
-        if not status["ready"]:
-            raise AudioNotesError(
-                status["verification_message"]
-                or "Run Test offline and pass before activating this pair."
-            )
-        cfg_path = self._gemma_config_path()
-        new_cfg = json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2)
-        from .vault import _atomic_write_private
-
-        def _commit() -> bool:
-            if self.selection_epoch != start_epoch:
-                return False
-            prev_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
-            _atomic_write_private(cfg_path, new_cfg)
-            try:
-                info = provider_info("local_gemma")
-                label = pair_model_label(mp, mm)
-                self.selection_epoch += 1
-                self.vault.upsert_account(
-                    AccountMeta(
-                        id="local_gemma",
-                        provider="local_gemma",
-                        label=label,
-                        status="connected",
-                        billing_note=info["billing_note"],
-                        usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
-                        model=label,
-                    ),
-                    select=True,
-                )
-                return True
-            except Exception:
-                if prev_bytes is None:
-                    cfg_path.unlink(missing_ok=True)
-                else:
-                    _atomic_write_private(cfg_path, prev_bytes.decode("utf-8"))
-                raise
-
-        activated = self._account_executor.submit(_commit).result()
-        if activated:
-            self._idle_notify_accounts()
-        return self._gemma_status_payload(), activated
-
-    def _handle_configure_gemma(self, model_path: str, mmproj_path: str):
-        try:
-            mp = model_path.strip()
-            mm = mmproj_path.strip()
-            if not mp or not mm:
-                raise AudioNotesError("Enter both the Gemma 4 E4B GGUF path and matching mmproj path.")
-            is_managed = _is_managed_pair_path(self.library.directory, mp, mm)
-            for label, raw in (("Model", mp), ("Audio projector", mm)):
-                p = Path(raw)
-                if is_managed and p.is_symlink():
-                    raise AudioNotesError(f"Refusing symlinked reserved managed {label.lower()} path.")
-                # Follow explicit user symlinks (e.g. local Hub snapshot caches) to a regular file.
-                if not p.resolve().is_file():
-                    raise AudioNotesError(f"{label} path does not resolve to a readable regular file.")
-            from .vault import _atomic_write_private
-
-            _atomic_write_private(
-                self._gemma_candidate_path(),
-                json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2),
-            )
-            status = self._gemma_status_payload()
-            self.notify("gemma_status", status)
-            mc = status.get("manual_candidate") or {}
-            if mc.get("verified"):
-                self.notify("account_notice", "Manual pair staged and verified. Choose Use this pair to activate it.")
-            else:
-                self.notify("account_notice", "Manual paths staged. Run Test offline, then choose Use this pair to activate.")
-        except (ValueError, OSError, AudioNotesError) as error:
+        except (ValueError, TypeError, sqlite3.Error, OSError) as error:
             self.notify("account_error", scrub_secrets(str(error)))
+            self._idle_notify_accounts()
 
-    def _handle_download_gemma(self):
-        if self._gemma_download_busy:
-            self.notify("account_error", "A Gemma 4 E4B download is already in progress.")
-            return
-        self._gemma_download_busy = True
-        self._gemma_download_cancel = Event()
-
-        def _worker():
-            try:
-                def _on_progress(prog: dict):
-                    self._idle_notify("gemma_download_progress", prog)
-
-                self.gemma_downloader.download(
-                    cancel_event=self._gemma_download_cancel,
-                    progress_callback=_on_progress,
-                )
-                status = self._gemma_status_payload()
-                self._idle_notify("gemma_status", status)
-                if status["download"]["state"] == "downloaded":
-                    self._idle_notify(
-                        "account_notice",
-                        "Gemma 4 E4B files downloaded and verified. Run Test offline, then choose Use this pair.",
-                    )
-                elif status["download"]["state"] == "paused":
-                    self._idle_notify(
-                        "account_notice",
-                        "Download paused. Partial files are saved for resume.",
-                    )
-            except (GemmaDownloadError, ValueError, OSError) as error:
-                self._idle_notify("account_error", scrub_download_error(error))
-                self._idle_notify("gemma_status", self._gemma_status_payload())
-            finally:
-                self._gemma_download_busy = False
-
-        self._start_critical_thread(_worker)
-
-    def _handle_discard_gemma_partials(self):
+    def _handle_run_sample_test(self, message: dict):
         try:
-            self.gemma_downloader.discard_partials()
-            self.notify("gemma_status", self._gemma_status_payload())
-            self.notify("account_notice", "Discarded partial download files.")
-        except (GemmaDownloadError, OSError) as error:
-            self.notify("account_error", scrub_download_error(error))
-
-    def _handle_verify_gemma(
-        self,
-        *,
-        target: str = "active",
-        device_mode: str = "auto",
-        expected_model_path: str = "",
-        expected_mmproj_path: str = "",
-    ):
-        if self._gemma_verify_busy or (self.notes_busy and self._notes_mode == "notes"):
-            self.notify("account_error", "Another joint study notes or offline verification operation is already running.")
-            return
-        if target == "managed":
-            paths = self.gemma_downloader.managed_paths()
-            mp = paths.get("model", "")
-            mm = paths.get("mmproj", "")
-        elif target == "manual":
-            cand = self._read_gemma_candidate()
-            mp = cand["model_path"]
-            mm = cand["mmproj_path"]
-            if (expected_model_path and expected_model_path.strip() != mp) or (
-                expected_mmproj_path and expected_mmproj_path.strip() != mm
-            ):
-                self.notify("account_error", "Staged manual paths changed in another window. Review and test again.")
-                self.notify("gemma_status", self._gemma_status_payload())
-                return
-        else:
-            cfg = self._read_gemma_config()
-            mp = cfg["model_path"]
-            mm = cfg["mmproj_path"]
-        self._gemma_verify_busy = True
-        self._gemma_verify_target = target
-        self._gemma_verify_cancel = Event()
-        self.notify("gemma_status", self._gemma_status_payload())
-
-        def _worker():
-            try:
-                record = verify_local_gemma_readiness(
-                    data_dir=self.library.directory,
-                    model_path=mp,
-                    mmproj_path=mm,
-                    device_mode="cpu" if device_mode == "cpu" else "auto",
-                    cancel_event=self._gemma_verify_cancel,
-                )
-                self._idle_notify("account_notice", record["message"])
-            except (AudioNotesError, ValueError, OSError) as error:
-                self._idle_notify("account_error", scrub_secrets(str(error)))
-            finally:
-                self._gemma_verify_busy = False
-                self._gemma_verify_target = ""
-                self._idle_notify("gemma_status", self._gemma_status_payload())
-
-        self._start_critical_thread(_worker)
-
-    def _handle_activate_gemma_pair(
-        self,
-        *,
-        target: str = "managed",
-        expected_model_path: str = "",
-        expected_mmproj_path: str = "",
-    ):
-        if self._gemma_verify_busy or (self.notes_busy and self._notes_mode == "notes"):
-            self.notify("account_error", "Wait for the running verification or study notes pass to finish first.")
-            return
-        start_epoch = self.selection_epoch
-        if target == "manual":
-            cand = self._read_gemma_candidate()
-            if (expected_model_path and expected_model_path.strip() != cand["model_path"]) or (
-                expected_mmproj_path and expected_mmproj_path.strip() != cand["mmproj_path"]
-            ):
-                self.notify("account_error", "Staged manual paths changed in another window. Review and activate again.")
-                self.notify("gemma_status", self._gemma_status_payload())
-                return
-        self._gemma_verify_busy = True
-        self._gemma_verify_target = target
-        self._gemma_verify_cancel = Event()
-        self.notify("gemma_status", self._gemma_status_payload())
-
-        def _worker():
-            try:
-                if target == "managed":
-                    paths = self.gemma_downloader.managed_paths()
-                    mp, mm = paths.get("model", ""), paths.get("mmproj", "")
-                    if not mp or not mm:
-                        raise AudioNotesError("Download and verify the managed Gemma 4 E4B pair first.")
-                    status, activated = self._save_gemma_config_and_select(
-                        mp, mm, start_epoch=start_epoch
-                    )
-                elif target == "manual":
-                    cand = self._read_gemma_candidate()
-                    mp, mm = cand["model_path"], cand["mmproj_path"]
-                    if (expected_model_path and expected_model_path.strip() != mp) or (
-                        expected_mmproj_path and expected_mmproj_path.strip() != mm
-                    ):
-                        raise AudioNotesError("Staged manual paths changed while checking. Review and activate again.")
-                    status, activated = self._save_gemma_config_and_select(mp, mm, start_epoch=start_epoch)
-                else:
-                    cfg = self._read_gemma_config()
-                    mp, mm = cfg["model_path"], cfg["mmproj_path"]
-                    status, activated = self._save_gemma_config_and_select(mp, mm, start_epoch=start_epoch)
-                if activated:
-                    self._idle_notify("account_notice", f"Activated {status['model_label']}.")
-                else:
-                    self._idle_notify("account_notice", "Account selection changed during activation; kept your newer selection.")
-            except (ValueError, OSError, AudioNotesError, GemmaDownloadError) as error:
-                self._idle_notify("account_error", scrub_secrets(str(error)))
-            finally:
-                self._gemma_verify_busy = False
-                self._gemma_verify_target = ""
-                self._idle_notify("gemma_status", self._gemma_status_payload())
-
-        self._start_critical_thread(_worker)
+            result = run_sample_test(
+                self.vault,
+                str(message.get("account_id", "")),
+                approved_sha256=str(message.get("approved_sha256", "")),
+                max_cost_usd=message.get("max_cost_usd"),
+                chatgpt_config=self.chatgpt_config,
+                claude_base_url=self.claude_base_url,
+                cancel_event=self._notes_cancel,
+            )
+            self._idle_notify(
+                "account_notice",
+                f"Sample test passed: {result['topics']} topics and {result['timeline']} timeline rows. No lecture of yours was read or changed.",
+            )
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
+            self._idle_notify("account_error", scrub_secrets(str(error)))
+        finally:
+            self.notes_busy = False
+            self._idle_notify_accounts()
 
     def _handle_preview_notes_consent(self, message: dict):
         try:
-            lecture_id = int(message["lecture"])
-            mode = str(message.get("mode", "notes"))
-            preview = prepare_notes_consent_preview(
+            preview = prepare_cloud_notes_preview(
                 self.library,
-                lecture_id,
+                int(message["lecture"]),
                 message.get("options"),
-                mode=mode,
                 account_id=str(message.get("account_id", "")),
                 provider=str(message.get("provider", "")),
-                endpoint=str(message.get("endpoint", "")),
                 model=str(message.get("model", "")),
-                manual_exclusions=message.get("manual_exclusions"),
                 include_reconstruction=bool(message.get("include_reconstruction", False)),
-                compute_hashes=True,
+                max_cost_usd=message.get("max_cost_usd"),
             )
             payload = preview.to_dict()
             payload["request_id"] = message.get("request_id")
-            payload["gemma_status"] = self._gemma_status_payload()
             self.notify("notes_consent_preview", payload)
-        except (AudioNotesError, ValueError, TypeError, sqlite3.Error, OSError) as error:
+        except (ValueError, TypeError, sqlite3.Error, OSError) as error:
             self.notify("notes_consent_error", scrub_secrets(str(error)))
 
     def _handle_run_study_notes(self, message: dict):
@@ -1618,40 +1310,24 @@ class Desktop:
         req_id = message.get("request_id")
         try:
             lecture_id = int(message["lecture"])
-            mode = str(message.get("mode", "notes"))
-            cfg = self._read_gemma_config()
 
-            def on_progress(done, total, clip):
-                self._idle_notify(
-                    "notes_progress",
-                    {
-                        "status": "running",
-                        "done": done,
-                        "total": total,
-                        "clip_id": clip.get("clip_id", ""),
-                        "message": f"Analyzing clip {min(done + 1, total)} of {total} ({clip.get('clip_id', '')})…",
-                    },
-                    lecture=lecture_id,
-                    request_id=req_id,
-                )
+            def on_progress(info):
+                self._idle_notify("notes_progress", info, lecture=lecture_id, request_id=req_id)
 
-            saved = run_study_notes(
+            saved = run_cloud_notes(
                 self.library,
                 self.vault,
                 lecture_id,
-                mode=mode,
                 account_id=message.get("account_id"),
                 redaction_options=message.get("options"),
-                manual_exclusions=message.get("manual_exclusions"),
                 approved_sha256=str(message.get("approved_sha256", "")),
                 expected_provider=str(message.get("expected_provider", "")),
-                expected_endpoint=str(message.get("expected_endpoint", "")),
                 expected_model=str(message.get("expected_model", "")),
-                voice_permission_confirmed=bool(message.get("voice_permission_confirmed", False)),
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
                 include_reconstruction=bool(message.get("include_reconstruction", False)),
-                gemma_model_path=cfg["model_path"],
-                gemma_mmproj_path=cfg["mmproj_path"],
+                max_cost_usd=message.get("max_cost_usd"),
+                chatgpt_config=self.chatgpt_config,
+                claude_base_url=self.claude_base_url,
                 cancel_event=self._notes_cancel,
                 progress_callback=on_progress,
             )
@@ -1662,16 +1338,16 @@ class Desktop:
                 lecture=lecture_id,
                 request_id=req_id,
             )
-        except (AudioNotesError, ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
+        except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:
             self._idle_notify(
                 "notes_error",
                 scrub_secrets(str(error)),
                 lecture=lecture_id,
                 request_id=req_id,
             )
+            self._idle_notify_accounts()
         finally:
             self.notes_busy = False
-            self._notes_mode = ""
 
     def _handle_toggle_checklist(self, lecture_id, item_id: str, checked: bool):
         try:
@@ -1852,12 +1528,6 @@ class Desktop:
         notes_cancel = getattr(self, "_notes_cancel", None)
         if notes_cancel is not None:
             notes_cancel.set()
-        dl_cancel = getattr(self, "_gemma_download_cancel", None)
-        if dl_cancel is not None:
-            dl_cancel.set()
-        verify_cancel = getattr(self, "_gemma_verify_cancel", None)
-        if verify_cancel is not None:
-            verify_cancel.set()
         if self.import_thread and self.import_thread.is_alive():
             self.import_thread.join(timeout=5.0)
         self._account_executor.shutdown(wait=True, cancel_futures=False)

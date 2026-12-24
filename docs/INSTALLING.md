@@ -63,8 +63,7 @@ system package. Saved sign-ins stay until you disconnect them in the app.
   verified by size and SHA-256. Installed copies keep this environment under
   `$XDG_DATA_HOME/lecture-atlas/speech/`, outside the replaceable code, so updates and rollbacks do not
   touch it. FFmpeg with `fd` input is needed for audio import.
-- **Gemma 4 E4B notes:** unchanged. The in-app card keeps its own consent, 6.15 GB download plus 1 GiB
-  free-space reserve, manual paths and offline paired-input test. The installer never downloads models.
+- **Study notes:** use the cloud provider you select in the app; the installer downloads no models and sends nothing. Downloaded Gemma files from older releases are never touched by the installer.
 
 ## Checking the installer on clean systems
 

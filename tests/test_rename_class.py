@@ -1,17 +1,16 @@
 """Tests for open-class Rename class (LEA-38) and Desktop mutual-exclusion guards."""
 
-import json
 import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
 
 from lecture_atlas import asr
 from lecture_atlas.__main__ import Desktop
+from lecture_atlas.cloud_notes import prepare_cloud_notes_preview
 from lecture_atlas.library import MAX_TITLE_UTF16, SAMPLES, Library
-from lecture_atlas.mapper import prepare_consent_preview, prepare_notes_consent_preview
+from lecture_atlas.mapper import prepare_consent_preview
 
 
 class RenameClassTests(unittest.TestCase):
@@ -79,8 +78,8 @@ class RenameClassTests(unittest.TestCase):
         prompt_before = prepare_consent_preview(
             self.library, hist["id"], None, provider="prompt_pack", account_id="prompt_pack"
         )
-        notes_preview_before = prepare_notes_consent_preview(
-            self.library, hist["id"], None, mode="notes_offline", provider="offline", account_id="offline"
+        notes_preview_before = prepare_cloud_notes_preview(
+            self.library, hist["id"], None, provider="chatgpt_plan", account_id="chatgpt_plan", model="gpt-5"
         )
 
         new_title = "  Railways   and regional freight tariffs  "
@@ -122,8 +121,8 @@ class RenameClassTests(unittest.TestCase):
         prompt_after = prepare_consent_preview(
             reopened, hist["id"], None, provider="prompt_pack", account_id="prompt_pack"
         )
-        notes_preview_after = prepare_notes_consent_preview(
-            reopened, hist["id"], None, mode="notes_offline", provider="offline", account_id="offline"
+        notes_preview_after = prepare_cloud_notes_preview(
+            reopened, hist["id"], None, provider="chatgpt_plan", account_id="chatgpt_plan", model="gpt-5"
         )
         self.assertEqual(prompt_after.sha256, prompt_before.sha256)
         self.assertEqual(prompt_after.outgoing_text, prompt_before.outgoing_text)

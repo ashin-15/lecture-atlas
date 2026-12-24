@@ -706,7 +706,7 @@ def install(layout: Layout, python: str, args, release_info: dict | None = None)
         if backup:
             say(f"Library backup: {backup}")
     say("Optional, only if you choose: `lecture-atlas --setup-asr` (English transcription; shows sizes first). "
-        "Gemma notes stay a separate opt-in inside the app. Nothing was downloaded beyond the app itself.")
+        "Study notes use the cloud provider you select in the app. Nothing was downloaded beyond the app itself.")
     return 0
 
 

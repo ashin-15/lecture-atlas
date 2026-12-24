@@ -27,7 +27,7 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 PREREQUISITES = (
     "Linux x86-64 desktop with Python 3.12 or newer, PyGObject, GTK 3, WebKitGTK 4.1, GStreamer "
     "(WAV playback), FFmpeg and SQLite with FTS5. Optional: NumPy and cryptography for the "
-    "ChatGPT sign-in; the speech environment and Gemma model are separate, explicit downloads."
+    "ChatGPT sign-in; the speech environment is a separate, explicit download."
 )
 
 
