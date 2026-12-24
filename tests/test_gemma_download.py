@@ -562,8 +562,6 @@ class GemmaDownloadTests(unittest.TestCase):
             self.assertFalse((dl_good.dest_dir / manifest[1].filename).exists())
             self.assertTrue((dl_good.staging_dir / f"{name}.part").is_file())
 
-            # Observe a real failing integrity check on a complete installed pair, then ensure
-            # interrupted repair, discard_partials, and a fresh instance keep repair visible.
             good_dl = GemmaDownloader(
                 self.data_dir / "repair",
                 manifest=manifest,
@@ -592,14 +590,37 @@ class GemmaDownloadTests(unittest.TestCase):
             self.assertEqual(st_after["state"], "failed")
 
             cancel_repair = Event()
-            cancel_repair.set()
-            paused_repair = good_dl.download(
-                llama_server_bin=str(self.launcher), cancel_event=cancel_repair
-            )
-            self.assertFalse(paused_repair["installed"])
-            self.assertTrue(paused_repair["integrity_failed"])
 
-            after_discard = good_dl.discard_partials()
+            def pause_repair(prog):
+                if prog["state"] == "downloading" and prog["file_downloaded"] >= 256:
+                    cancel_repair.set()
+
+            paused_repair = good_dl.download(
+                llama_server_bin=str(self.launcher),
+                cancel_event=cancel_repair,
+                progress_callback=pause_repair,
+            )
+            # Check persisted failure state from a fresh instance after a partial chunk and before discard.
+            self.assertFalse(paused_repair["installed"])
+            self.assertTrue(paused_repair["has_partials"])
+            self.assertTrue(paused_repair["integrity_failed"])
+            self.assertEqual(paused_repair["state"], "paused")
+
+            mid_dl = GemmaDownloader(
+                self.data_dir / "repair",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            st_mid = mid_dl.status(llama_server_bin=str(self.launcher))
+            self.assertFalse(st_mid["installed"])
+            self.assertTrue(st_mid["integrity_failed"])
+            self.assertTrue(st_mid["has_partials"])
+
+            after_discard = mid_dl.discard_partials()
             self.assertFalse(after_discard["installed"])
             self.assertTrue(after_discard["integrity_failed"])
             self.assertEqual(after_discard["state"], "failed")
@@ -616,7 +637,11 @@ class GemmaDownloadTests(unittest.TestCase):
             self.assertFalse(fresh_dl.status(llama_server_bin=str(self.launcher))["installed"])
             self.assertTrue(fresh_dl.status(llama_server_bin=str(self.launcher))["integrity_failed"])
 
-            # Replacing a manifest filename with a directory must fail without deleting nested contents.
+            corrupt_path.write_bytes(payloads[name])
+            cleared = fresh_dl.download(llama_server_bin=str(self.launcher))
+            self.assertTrue(cleared["installed"])
+            self.assertFalse(cleared["integrity_failed"])
+
             dir_dl = GemmaDownloader(
                 self.data_dir / "dir_clash",
                 manifest=manifest,
@@ -634,7 +659,6 @@ class GemmaDownloadTests(unittest.TestCase):
                 dir_dl.download(llama_server_bin=str(self.launcher))
             self.assertTrue(nested.is_file())
 
-            # Malformed nested file metadata in download_state.json must not crash with TypeError.
             meta_dl = GemmaDownloader(
                 self.data_dir / "bad_meta",
                 manifest=manifest,
@@ -651,6 +675,7 @@ class GemmaDownloadTests(unittest.TestCase):
             )
             self.assertTrue(meta_dl.download(llama_server_bin=str(self.launcher))["installed"])
 
+            corrupt_path.write_bytes(b"Z" * len(payloads[name]))
             repaired = fresh_dl.download(llama_server_bin=str(self.launcher))
             self.assertTrue(repaired["installed"])
             self.assertFalse(repaired["integrity_failed"])
@@ -864,7 +889,6 @@ class GemmaDownloadTests(unittest.TestCase):
             )
             self.assertTrue(st_link["files_present"])
 
-            # A reserved managed path replaced by an external symlink is still rejected as managed.
             managed_dir = self.data_dir / "models" / "gemma-4" / GEMMA_E4B_REVISION
             managed_dir.mkdir(parents=True, exist_ok=True)
             ext_link = managed_dir / "gemma-4-E4B_q4_0-it.gguf"

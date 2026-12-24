@@ -670,6 +670,27 @@ class GemmaDownloader:
             except OSError:
                 pass
 
+    def _clear_integrity_failure(self) -> None:
+        if not self.state_path.exists():
+            return
+        state = _read_state(self.state_path, stop_at=self.data_dir)
+        if not state or not state.get("integrity_failed"):
+            return
+        state.pop("integrity_failed", None)
+        state.pop("integrity_error", None)
+        if state.get("state") == "failed":
+            state["state"] = "paused" if state.get("files") else ""
+            state["error"] = ""
+        if not state.get("files"):
+            if self.state_path.exists() and not self.state_path.is_symlink():
+                self.state_path.unlink(missing_ok=True)
+            try:
+                self.staging_dir.rmdir()
+            except OSError:
+                pass
+        else:
+            _write_state_atomic(self.state_path, state)
+
     def download(
         self,
         *,
@@ -697,6 +718,7 @@ class GemmaDownloader:
                         return self.status(llama_server_bin=server_bin)
                     raise
                 if ok:
+                    self._clear_integrity_failure()
                     with self._mem_lock:
                         self._active_state = "downloaded"
                         self._active_error = ""

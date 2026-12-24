@@ -23,6 +23,7 @@ from .asr import FasterWhisper
 from .audio_notes import (
     GEMMA_MODEL_LABEL,
     AudioNotesError,
+    _is_managed_pair_path,
     find_local_gemma_status,
     pair_model_label,
     verify_local_gemma_readiness,
@@ -1347,9 +1348,8 @@ class Desktop:
         mm: str,
         *,
         start_epoch: int,
-        verify_managed_integrity: bool = False,
     ) -> tuple[dict, bool]:
-        if verify_managed_integrity:
+        if _is_managed_pair_path(self.library.directory, mp, mm):
             ok_int, reason = self.gemma_downloader.verify_installed_integrity(cancel_event=self._gemma_verify_cancel)
             if not ok_int:
                 msg = reason or "Managed Gemma 4 E4B files failed integrity check."
@@ -1409,8 +1409,11 @@ class Desktop:
             mm = mmproj_path.strip()
             if not mp or not mm:
                 raise AudioNotesError("Enter both the Gemma 4 E4B GGUF path and matching mmproj path.")
+            is_managed = _is_managed_pair_path(self.library.directory, mp, mm)
             for label, raw in (("Model", mp), ("Audio projector", mm)):
                 p = Path(raw)
+                if is_managed and p.is_symlink():
+                    raise AudioNotesError(f"Refusing symlinked reserved managed {label.lower()} path.")
                 # Follow explicit user symlinks (e.g. local Hub snapshot caches) to a regular file.
                 if not p.resolve().is_file():
                     raise AudioNotesError(f"{label} path does not resolve to a readable regular file.")
@@ -1559,7 +1562,7 @@ class Desktop:
                     if not mp or not mm:
                         raise AudioNotesError("Download and verify the managed Gemma 4 E4B pair first.")
                     status, activated = self._save_gemma_config_and_select(
-                        mp, mm, start_epoch=start_epoch, verify_managed_integrity=True
+                        mp, mm, start_epoch=start_epoch
                     )
                 elif target == "manual":
                     cand = self._read_gemma_candidate()
