@@ -231,9 +231,10 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             desktop.url = url
             desktop.view.get_uri.return_value = url
             profile = root / "profile"
+            browser_log = root / "browser.log"
             browser = subprocess.Popen(
                 ["chromium", "--headless=new", "--disable-gpu", f"--user-data-dir={profile}", url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=browser_log.open("wb"),
             )
             try:
                 deadline = time.monotonic() + 90
@@ -243,7 +244,8 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                         # gate's user namespace makes every test process.
                         if os.geteuid() == 0:
                             self.skipTest("Chromium will not start with its sandbox as uid 0")
-                        self.fail(f"the browser exited before the page finished; it reported {logged}")
+                        self.fail(f"the browser exited ({browser.returncode}) before the page finished; it reported {logged}; "
+                                  f"stderr: {browser_log.read_text(errors='replace')[-1500:]}")
                     if time.monotonic() > deadline:
                         self.fail(f"the page never finished; it reported {logged}")
             finally:
