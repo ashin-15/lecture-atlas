@@ -8,6 +8,7 @@ disposable loopback stand-in; the page runs headless Chromium with a stub for th
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -235,7 +236,16 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                self.assertTrue(finished.wait(90), f"the page never finished; it reported {logged}")
+                deadline = time.monotonic() + 90
+                while not finished.wait(0.5):
+                    if browser.poll() is not None and not finished.is_set():
+                        # Chromium refuses to start as uid 0 without --no-sandbox, which the isolated
+                        # gate's user namespace makes every test process.
+                        if os.geteuid() == 0:
+                            self.skipTest("Chromium will not start with its sandbox as uid 0")
+                        self.fail(f"the browser exited before the page finished; it reported {logged}")
+                    if time.monotonic() > deadline:
+                        self.fail(f"the page never finished; it reported {logged}")
             finally:
                 browser.kill()
                 browser.wait()
