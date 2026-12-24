@@ -15,6 +15,19 @@ approved.
 - Reproducible model-free Linux release archive with a manifest and SHA256SUMS, continuous checks
   for pull requests and the main branch, and an approval-only release process
   (see docs/RELEASING.md).
+- One selected cloud provider (ChatGPT plan or a Claude API key) writes the whole study document and
+  concept map from the approved transcript text in a single request, with a per-lecture spending cap
+  for Claude and a bundled sample test.
+
+### Changed
+
+- Study notes and the concept map no longer use local models, offline grouping or audio listening;
+  transcription stays local and audio is never sent.
+
+### Removed
+
+- Local Gemma audio notes and the in-app Gemma download. Downloaded Gemma files are never removed
+  automatically; a Delete downloaded Gemma files button removes them on request.
 
 ## [0.1.0] - Unreleased
 

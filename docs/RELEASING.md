@@ -18,7 +18,7 @@ already be installed; the gate downloads nothing. The gate checks:
 2. Python compilation, `node --check`, `sh -n` and shellcheck;
 3. capability probes: GTK 3, WebKit 4.1, GStreamer, SQLite FTS5 search, WAV playback to the end,
    FFmpeg decoding through a file descriptor, NumPy and cryptography;
-4. every unit test, including the Gemma tests (`python3 -m unittest discover -s tests`);
+4. every unit test (`python3 -m unittest discover -s tests`);
 5. the model-free archive `lecture-atlas-X.Y.Z-linux-x86_64.tar.gz`: built twice and compared byte for
    byte, verified against its manifest and `SHA256SUMS`, extracted with link and path checks,
    probed again, and launched as a real window that must show the bundled lectures;

@@ -25,7 +25,7 @@ elif [ -n "${CI:-}" ]; then
     exit 1
 fi
 step "system capabilities" gui env PYTHONPATH="$root:$guard" python3 tools/probe_env.py
-step "unit tests (all, including Gemma)" gui python3 -m unittest discover -s tests
+step "unit tests (all)" gui python3 -m unittest discover -s tests
 
 step "build archive" release build --out "$dist"
 step "build again into another folder" release build --out "$work/again"
