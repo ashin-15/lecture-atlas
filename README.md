@@ -72,3 +72,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 Running the full suite requires the Python `cryptography` package (used by `tests/test_mapper.py` to test RS256/ES256 ID-token verification). Tests use disposable libraries, mock RSA/EC-signed OAuth/JWKS and Responses SSE servers over loopback, a loopback local model stand-in, bundled audio, FFmpeg and a stand-in speech model. They make no external requests, use no real credentials and incur no spending.
+
+## Checks and releases
+
+`tools/check.sh` runs the full local gate that CI also runs. Release procedure, versioning and approval rules are in [docs/RELEASING.md](docs/RELEASING.md); changes are listed in [CHANGELOG.md](CHANGELOG.md).

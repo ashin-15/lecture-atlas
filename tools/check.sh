@@ -11,6 +11,8 @@ export XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR
 export PYTHONPYCACHEPREFIX="$work/pycache" PYTHONDONTWRITEBYTECODE=1
 unset GH_TOKEN GITHUB_TOKEN OPENAI_API_KEY ANTHROPIC_API_KEY HF_TOKEN
 dist=${CHECK_DIST_DIR:-"$work/dist"}
+version=$(cd "$root" && python3 -c 'import lecture_atlas as a;print(a.__version__)')
+archive="lecture-atlas-$version.tar.gz"
 tool="python3 $root/tools/release.py"
 
 step() { printf '\n== %s\n' "$1"; shift; "$@"; }
@@ -32,10 +34,9 @@ step "system capabilities" gui env PYTHONPATH="$root" python3 tools/probe_env.py
 step "unit tests (all, including Gemma)" gui python3 -m unittest discover -s tests
 
 step "build archive" $tool build --out "$dist"
-step "archive is reproducible" sh -c "$tool build --out '$work/again' >/dev/null && cmp '$dist/lecture-atlas-$(python3 -c 'import lecture_atlas as a;print(a.__version__)').tar.gz' '$work/again/lecture-atlas-$(python3 -c 'import lecture_atlas as a;print(a.__version__)').tar.gz'"
+step "archive is reproducible" sh -c "$tool build --out '$work/again' >/dev/null && cmp '$dist/$archive' '$work/again/$archive'"
 step "verify assets" $tool verify-assets --assets "$dist"
 tree=$($tool extract --assets "$dist" --dest "$work/extracted")
-version=$(python3 -c 'import lecture_atlas as a;print(a.__version__)')
 step "extracted tree capabilities" gui env PYTHONPATH="$tree" python3 "$root/tools/probe_env.py"
 step "extracted desktop launch" gui timeout 90 python3 "$root/tools/smoke_launch.py" "$tree" "$version"
 
