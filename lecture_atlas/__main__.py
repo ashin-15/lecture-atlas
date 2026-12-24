@@ -304,9 +304,15 @@ class Desktop:
             self._handle_verify_gemma(
                 target=str(message.get("target", "active")),
                 device_mode=str(message.get("device_mode", "auto")),
+                expected_model_path=str(message.get("expected_model_path", "")),
+                expected_mmproj_path=str(message.get("expected_mmproj_path", "")),
             )
         elif action == "activate_gemma_pair":
-            self._handle_activate_gemma_pair(target=str(message.get("target", "managed")))
+            self._handle_activate_gemma_pair(
+                target=str(message.get("target", "managed")),
+                expected_model_path=str(message.get("expected_model_path", "")),
+                expected_mmproj_path=str(message.get("expected_mmproj_path", "")),
+            )
         elif action == "preview_notes_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("notes_consent_error", "Wait for the current class change to finish before creating study notes.")
@@ -1335,7 +1341,14 @@ class Desktop:
         status["download"] = dl
         return status
 
-    def _save_gemma_config_and_select(self, mp: str, mm: str, *, verify_managed_integrity: bool = False) -> dict:
+    def _save_gemma_config_and_select(
+        self,
+        mp: str,
+        mm: str,
+        *,
+        start_epoch: int,
+        verify_managed_integrity: bool = False,
+    ) -> tuple[dict, bool]:
         if verify_managed_integrity:
             ok_int, reason = self.gemma_downloader.verify_installed_integrity(cancel_event=self._gemma_verify_cancel)
             if not ok_int:
@@ -1353,35 +1366,42 @@ class Desktop:
                 or "Run Test offline and pass before activating this pair."
             )
         cfg_path = self._gemma_config_path()
-        prev_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
         new_cfg = json.dumps({"model_path": mp, "mmproj_path": mm}, indent=2)
         from .vault import _atomic_write_private
 
-        _atomic_write_private(cfg_path, new_cfg)
-        try:
-            info = provider_info("local_gemma")
-            label = pair_model_label(mp, mm)
-            self.selection_epoch += 1
-            self.vault.upsert_account(
-                AccountMeta(
-                    id="local_gemma",
-                    provider="local_gemma",
-                    label=label,
-                    status="connected",
-                    billing_note=info["billing_note"],
-                    usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
-                    model=label,
-                ),
-                select=True,
-            )
+        def _commit() -> bool:
+            if self.selection_epoch != start_epoch:
+                return False
+            prev_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
+            _atomic_write_private(cfg_path, new_cfg)
+            try:
+                info = provider_info("local_gemma")
+                label = pair_model_label(mp, mm)
+                self.selection_epoch += 1
+                self.vault.upsert_account(
+                    AccountMeta(
+                        id="local_gemma",
+                        provider="local_gemma",
+                        label=label,
+                        status="connected",
+                        billing_note=info["billing_note"],
+                        usage_note=f"{status['total_bytes'] / (1024 ** 2):.0f} MiB local · verified offline",
+                        model=label,
+                    ),
+                    select=True,
+                )
+                return True
+            except Exception:
+                if prev_bytes is None:
+                    cfg_path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_private(cfg_path, prev_bytes.decode("utf-8"))
+                raise
+
+        activated = self._account_executor.submit(_commit).result()
+        if activated:
             self._idle_notify_accounts()
-        except Exception:
-            if prev_bytes is None:
-                cfg_path.unlink(missing_ok=True)
-            else:
-                _atomic_write_private(cfg_path, prev_bytes.decode("utf-8"))
-            raise
-        return self._gemma_status_payload()
+        return self._gemma_status_payload(), activated
 
     def _handle_configure_gemma(self, model_path: str, mmproj_path: str):
         try:
@@ -1444,7 +1464,7 @@ class Desktop:
             finally:
                 self._gemma_download_busy = False
 
-        Thread(target=_worker, daemon=True).start()
+        self._start_critical_thread(_worker)
 
     def _handle_discard_gemma_partials(self):
         try:
@@ -1454,7 +1474,14 @@ class Desktop:
         except (GemmaDownloadError, OSError) as error:
             self.notify("account_error", scrub_download_error(error))
 
-    def _handle_verify_gemma(self, *, target: str = "active", device_mode: str = "auto"):
+    def _handle_verify_gemma(
+        self,
+        *,
+        target: str = "active",
+        device_mode: str = "auto",
+        expected_model_path: str = "",
+        expected_mmproj_path: str = "",
+    ):
         if self._gemma_verify_busy or (self.notes_busy and self._notes_mode == "notes"):
             self.notify("account_error", "Another joint study notes or offline verification operation is already running.")
             return
@@ -1466,6 +1493,12 @@ class Desktop:
             cand = self._read_gemma_candidate()
             mp = cand["model_path"]
             mm = cand["mmproj_path"]
+            if (expected_model_path and expected_model_path.strip() != mp) or (
+                expected_mmproj_path and expected_mmproj_path.strip() != mm
+            ):
+                self.notify("account_error", "Staged manual paths changed in another window. Review and test again.")
+                self.notify("gemma_status", self._gemma_status_payload())
+                return
         else:
             cfg = self._read_gemma_config()
             mp = cfg["model_path"]
@@ -1494,13 +1527,29 @@ class Desktop:
 
         self._start_critical_thread(_worker)
 
-    def _handle_activate_gemma_pair(self, *, target: str = "managed"):
+    def _handle_activate_gemma_pair(
+        self,
+        *,
+        target: str = "managed",
+        expected_model_path: str = "",
+        expected_mmproj_path: str = "",
+    ):
         if self._gemma_verify_busy or (self.notes_busy and self._notes_mode == "notes"):
             self.notify("account_error", "Wait for the running verification or study notes pass to finish first.")
             return
+        start_epoch = self.selection_epoch
+        if target == "manual":
+            cand = self._read_gemma_candidate()
+            if (expected_model_path and expected_model_path.strip() != cand["model_path"]) or (
+                expected_mmproj_path and expected_mmproj_path.strip() != cand["mmproj_path"]
+            ):
+                self.notify("account_error", "Staged manual paths changed in another window. Review and activate again.")
+                self.notify("gemma_status", self._gemma_status_payload())
+                return
         self._gemma_verify_busy = True
         self._gemma_verify_target = target
         self._gemma_verify_cancel = Event()
+        self.notify("gemma_status", self._gemma_status_payload())
 
         def _worker():
             try:
@@ -1509,23 +1558,31 @@ class Desktop:
                     mp, mm = paths.get("model", ""), paths.get("mmproj", "")
                     if not mp or not mm:
                         raise AudioNotesError("Download and verify the managed Gemma 4 E4B pair first.")
-                    status = self._save_gemma_config_and_select(mp, mm, verify_managed_integrity=True)
+                    status, activated = self._save_gemma_config_and_select(
+                        mp, mm, start_epoch=start_epoch, verify_managed_integrity=True
+                    )
                 elif target == "manual":
                     cand = self._read_gemma_candidate()
                     mp, mm = cand["model_path"], cand["mmproj_path"]
-                    status = self._save_gemma_config_and_select(mp, mm)
+                    if (expected_model_path and expected_model_path.strip() != mp) or (
+                        expected_mmproj_path and expected_mmproj_path.strip() != mm
+                    ):
+                        raise AudioNotesError("Staged manual paths changed while checking. Review and activate again.")
+                    status, activated = self._save_gemma_config_and_select(mp, mm, start_epoch=start_epoch)
                 else:
                     cfg = self._read_gemma_config()
                     mp, mm = cfg["model_path"], cfg["mmproj_path"]
-                    status = self._save_gemma_config_and_select(mp, mm)
-                self._idle_notify("gemma_status", status)
-                self._idle_notify("account_notice", f"Activated {status['model_label']}.")
+                    status, activated = self._save_gemma_config_and_select(mp, mm, start_epoch=start_epoch)
+                if activated:
+                    self._idle_notify("account_notice", f"Activated {status['model_label']}.")
+                else:
+                    self._idle_notify("account_notice", "Account selection changed during activation; kept your newer selection.")
             except (ValueError, OSError, AudioNotesError, GemmaDownloadError) as error:
                 self._idle_notify("account_error", scrub_secrets(str(error)))
-                self._idle_notify("gemma_status", self._gemma_status_payload())
             finally:
                 self._gemma_verify_busy = False
                 self._gemma_verify_target = ""
+                self._idle_notify("gemma_status", self._gemma_status_payload())
 
         self._start_critical_thread(_worker)
 

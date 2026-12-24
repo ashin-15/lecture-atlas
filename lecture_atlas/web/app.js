@@ -221,10 +221,13 @@ function updateGemmaProgressInPlace(prog) {
   const msg = document.getElementById('gemma-progress-msg');
   const cancelBtn = document.getElementById('gemma-cancel-btn');
   const total = Number(prog.total_bytes || gemmaStatus.download?.total_bytes || 0);
-  const got = Number(prog.downloaded_bytes || 0);
+  const got = prog.downloaded_bytes != null
+    ? Number(prog.downloaded_bytes)
+    : Number(gemmaDownloadLive?.downloaded_bytes ?? gemmaStatus.download?.downloaded_bytes ?? 0);
   const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : 0;
   if (fill) fill.style.width = `${pct}%`;
-  if (msg) msg.textContent = prog.message || `${prog.state} · ${pct}% (${formatBytes(got)} / ${formatBytes(total)})`;
+  const overall = `${pct}% (${formatBytes(got)} / ${formatBytes(total)})`;
+  if (msg) msg.textContent = prog.message ? `${prog.message} · ${overall}` : `${prog.state} · ${overall}`;
   if (prog.current_file) {
     const fSpan = document.querySelector(`[data-gemma-file="${prog.current_file}"]`);
     if (fSpan) {
@@ -287,7 +290,10 @@ function renderGemmaCard(card, entry) {
     fill.id = 'gemma-progress-fill';
     fill.style.width = `${pct}%`;
     bar.append(fill);
-    const progMsg = gemmaDownloadLive?.message || `${dlState} · ${pct}% (${formatBytes(dlGot)} / ${formatBytes(dlTotal)})`;
+    const overallTxt = `${pct}% (${formatBytes(dlGot)} / ${formatBytes(dlTotal)})`;
+    const progMsg = gemmaDownloadLive?.message
+      ? `${gemmaDownloadLive.message} · ${overallTxt}`
+      : `${dlState} · ${overallTxt}`;
     const msgEl = element('small', progMsg, 'muted-small');
     msgEl.id = 'gemma-progress-msg';
     wrap.append(bar, msgEl);
@@ -436,18 +442,35 @@ function renderGemmaCard(card, entry) {
   if (testManualBtn) {
     testManualBtn.id = 'gemma-verify-manual-btn';
     testManualBtn.type = 'button';
-    testManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'manual', device_mode: 'auto' });
+    testManualBtn.onclick = () => send({
+      action: 'verify_gemma',
+      target: 'manual',
+      device_mode: 'auto',
+      expected_model_path: mc.model_path,
+      expected_mmproj_path: mc.mmproj_path,
+    });
     mActions.append(testManualBtn);
   }
   if (cpuManualBtn) {
     cpuManualBtn.type = 'button';
-    cpuManualBtn.onclick = () => send({ action: 'verify_gemma', target: 'manual', device_mode: 'cpu' });
+    cpuManualBtn.onclick = () => send({
+      action: 'verify_gemma',
+      target: 'manual',
+      device_mode: 'cpu',
+      expected_model_path: mc.model_path,
+      expected_mmproj_path: mc.mmproj_path,
+    });
     mActions.append(cpuManualBtn);
   }
   if (useManualBtn) {
     useManualBtn.id = 'gemma-activate-manual-btn';
     useManualBtn.type = 'button';
-    useManualBtn.onclick = () => send({ action: 'activate_gemma_pair', target: 'manual' });
+    useManualBtn.onclick = () => send({
+      action: 'activate_gemma_pair',
+      target: 'manual',
+      expected_model_path: mc.model_path,
+      expected_mmproj_path: mc.mmproj_path,
+    });
     mActions.append(useManualBtn);
   }
   syncManualCandidateButtons();
@@ -2670,7 +2693,12 @@ window.receive = message => {
     $('#choose').disabled = false;
     notice(message.value, true);
   } else if (message.event === 'gemma_download_progress') {
-    gemmaDownloadLive = message.value || null;
+    const prevGot = gemmaDownloadLive?.downloaded_bytes ?? gemmaStatus.download?.downloaded_bytes ?? 0;
+    const incoming = message.value || {};
+    gemmaDownloadLive = {
+      ...incoming,
+      downloaded_bytes: incoming.downloaded_bytes != null ? incoming.downloaded_bytes : prevGot,
+    };
     if (accountsDialog.open) {
       if (document.getElementById('gemma-progress-fill')) {
         updateGemmaProgressInPlace(gemmaDownloadLive);
@@ -2699,8 +2727,19 @@ window.receive = message => {
     }
   } else if (message.event === 'notes_consent_preview') {
     if (message.value.request_id !== notesPreviewRequest || message.value.lecture_id !== chapter?.id) return;
+    if (message.value.gemma_status) {
+      const fresh = message.value.gemma_status;
+      gemmaStatus = fresh;
+      if (
+        selectedNotesMode() === 'notes'
+        && notesBinding
+        && (fresh.model_label || 'Gemma 4 E4B (local offline)') !== notesBinding.model
+      ) {
+        requestNotesPreview();
+        return;
+      }
+    }
     notesPreview = message.value;
-    if (message.value.gemma_status) gemmaStatus = message.value.gemma_status;
     const gs = $('#notes-gemma-status');
     if (selectedNotesMode() === 'notes') {
       const bar = element('div', null, 'notes-gemma-bar');

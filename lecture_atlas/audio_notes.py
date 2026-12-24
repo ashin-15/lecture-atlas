@@ -807,15 +807,24 @@ def _reply_has_spoken_values(reply: dict) -> bool:
 
 
 def _is_managed_pair_path(data_dir: Path, model_path: str, mmproj_path: str) -> bool:
+    """Recognize reserved managed paths before following symlinks, and also after resolving."""
+    reserved_names = ("gemma-4-E4B_q4_0-it.gguf", "gemma-4-E4B-it-mmproj.gguf")
+    dest_raw = Path(os.path.abspath(str(Path(data_dir) / "models" / "gemma-4" / GEMMA_E4B_REVISION)))
+    for raw in (model_path, mmproj_path):
+        if not raw:
+            continue
+        p_raw = Path(os.path.abspath(raw))
+        if p_raw.parent == dest_raw and p_raw.name in reserved_names:
+            return True
     try:
-        dest = (Path(data_dir) / "models" / "gemma-4" / GEMMA_E4B_REVISION).resolve()
+        dest = dest_raw.resolve()
         mp = Path(model_path).resolve()
         mm = Path(mmproj_path).resolve()
         return (
             mp.parent == dest
             and mm.parent == dest
-            and mp.name == "gemma-4-E4B_q4_0-it.gguf"
-            and mm.name == "gemma-4-E4B-it-mmproj.gguf"
+            and mp.name == reserved_names[0]
+            and mm.name == reserved_names[1]
         )
     except OSError:
         return False

@@ -470,9 +470,9 @@ class GemmaDownloader:
         saved_files = raw_files if isinstance(raw_files, dict) else {}
         integrity_failed = (
             saved_state.get("revision") == self.revision
-            and saved_state.get("state") == "failed"
             and bool(saved_state.get("integrity_failed"))
         )
+        integrity_error = str(saved_state.get("integrity_error", "")) if integrity_failed else ""
         if integrity_failed:
             installed = False
 
@@ -518,10 +518,13 @@ class GemmaDownloader:
         with self._mem_lock:
             if self._busy and self._active_state:
                 state = self._active_state
-                error = ""
+                error = integrity_error
             elif self._active_state == "failed":
                 state = "failed"
-                error = self._active_error
+                error = self._active_error or integrity_error
+            elif integrity_failed:
+                state = "paused" if has_partials else "failed"
+                error = integrity_error or str(saved_state.get("error", ""))
             elif installed:
                 state = "downloaded"
                 error = ""
@@ -566,6 +569,7 @@ class GemmaDownloader:
             "server_binary": server_bin if launcher_ok else "",
             "state": state,
             "error": error,
+            "integrity_failed": integrity_failed,
             "installed": installed,
             "has_partials": has_partials,
             "downloaded_bytes": downloaded_bytes,
@@ -602,6 +606,7 @@ class GemmaDownloader:
         )
 
     def record_integrity_failure(self, reason: str) -> None:
+        clean = scrub_download_error(reason)
         try:
             _ensure_private_dir(self.staging_dir, base=self.data_dir)
             state = _read_state(self.state_path, stop_at=self.data_dir)
@@ -610,7 +615,8 @@ class GemmaDownloader:
                     "revision": self.revision,
                     "state": "failed",
                     "integrity_failed": True,
-                    "error": scrub_download_error(reason),
+                    "integrity_error": clean,
+                    "error": clean,
                 }
             )
             if not isinstance(state.get("files"), dict):
@@ -620,20 +626,26 @@ class GemmaDownloader:
             pass
         with self._mem_lock:
             self._active_state = "failed"
-            self._active_error = scrub_download_error(reason)
+            self._active_error = clean
 
     def _publish_staged_pair(self, ready_dir: Path) -> None:
         """Atomically swap the complete verified pair directory into dest_dir."""
         backup_dir = None
+        allowed_names = {item.filename for item in self.manifest}
+        existing_entries: list[Path] = []
         if self.dest_dir.exists() or self.dest_dir.is_symlink():
             _check_no_symlink_components(self.dest_dir, stop_at=self.data_dir)
-            if self.dest_dir.is_dir():
-                allowed_names = {item.filename for item in self.manifest}
-                unexpected = [p.name for p in self.dest_dir.iterdir() if p.name not in allowed_names]
-                if unexpected:
+            if not self.dest_dir.is_dir():
+                raise GemmaDownloadError(
+                    f"Refusing to replace {self.dest_dir.name}: destination is not a directory."
+                )
+            for entry in self.dest_dir.iterdir():
+                if entry.name not in allowed_names:
                     raise GemmaDownloadError(
-                        f"Refusing to replace {self.dest_dir.name}: contains unexpected entry '{unexpected[0]}'."
+                        f"Refusing to replace {self.dest_dir.name}: contains unexpected entry '{entry.name}'."
                     )
+                _validate_regular_single_link(entry, label=entry.name)
+                existing_entries.append(entry)
             backup_dir = self.root_dir / f".replaced-{self.revision}-{uuid4().hex[:8]}"
             os.replace(self.dest_dir, backup_dir)
         try:
@@ -646,7 +658,17 @@ class GemmaDownloader:
                     pass
             raise
         if backup_dir is not None:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            for item in self.manifest:
+                old_file = backup_dir / _validate_filename(item.filename)
+                if old_file.exists() and not old_file.is_symlink():
+                    try:
+                        old_file.unlink()
+                    except OSError:
+                        pass
+            try:
+                backup_dir.rmdir()
+            except OSError:
+                pass
 
     def download(
         self,
@@ -665,8 +687,15 @@ class GemmaDownloader:
             raise GemmaDownloadError("App data folder is not writable. Cannot save Gemma 4 E4B files.")
 
         with self._install_lock():
+            if cancel_event and cancel_event.is_set():
+                return self.status(llama_server_bin=server_bin)
             if self.dest_dir.exists():
-                ok, _reason = self.verify_installed_integrity(cancel_event=cancel_event)
+                try:
+                    ok, _reason = self.verify_installed_integrity(cancel_event=cancel_event)
+                except GemmaDownloadError:
+                    if cancel_event and cancel_event.is_set():
+                        return self.status(llama_server_bin=server_bin)
+                    raise
                 if ok:
                     with self._mem_lock:
                         self._active_state = "downloaded"
@@ -721,6 +750,9 @@ class GemmaDownloader:
                 "files": saved_files,
                 "error": "",
             }
+            if saved_state.get("revision") == self.revision and saved_state.get("integrity_failed"):
+                state_payload["integrity_failed"] = True
+                state_payload["integrity_error"] = str(saved_state.get("integrity_error", ""))
             _write_state_atomic(self.state_path, state_payload)
 
             completed_before = 0
@@ -780,6 +812,14 @@ class GemmaDownloader:
                         raise GemmaDownloadError(
                             f"Integrity check failed for {item.filename}: SHA-256 did not match the pinned manifest."
                         )
+
+                if cancel_event and cancel_event.is_set():
+                    state_payload["state"] = "paused"
+                    state_payload["error"] = ""
+                    _write_state_atomic(self.state_path, state_payload)
+                    with self._mem_lock:
+                        self._active_state = "paused"
+                    return self.status(llama_server_bin=server_bin)
 
                 _ensure_private_dir(ready_dir, base=self.data_dir)
                 moved_to_ready: list[tuple[Path, Path]] = []
@@ -855,7 +895,8 @@ class GemmaDownloader:
         part_path = self._part_path(item)
         _check_no_symlink_components(part_path, stop_at=self.data_dir)
         files_meta = state_payload.setdefault("files", {})
-        meta = dict(files_meta.get(item.filename) or {})
+        raw_meta = files_meta.get(item.filename)
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         saved_validator = str(meta.get("validator", "")).strip()
         if part_path.exists():
             info = _validate_regular_single_link(part_path, label=item.filename)
@@ -1024,16 +1065,33 @@ class GemmaDownloader:
         with self._install_lock():
             if self.staging_dir.exists():
                 _check_no_symlink_components(self.staging_dir, stop_at=self.data_dir)
+                saved = _read_state(self.state_path, stop_at=self.data_dir)
+                keep_integrity_flag = (
+                    saved.get("revision") == self.revision and bool(saved.get("integrity_failed"))
+                )
                 for item in self.manifest:
                     part = self._part_path(item)
                     if part.exists() and not part.is_symlink():
                         part.unlink(missing_ok=True)
-                if self.state_path.exists() and not self.state_path.is_symlink():
-                    self.state_path.unlink(missing_ok=True)
-                try:
-                    self.staging_dir.rmdir()
-                except OSError:
-                    pass
+                if keep_integrity_flag:
+                    _write_state_atomic(
+                        self.state_path,
+                        {
+                            "revision": self.revision,
+                            "state": "failed",
+                            "integrity_failed": True,
+                            "integrity_error": str(saved.get("integrity_error", "")),
+                            "error": str(saved.get("integrity_error", "")),
+                            "files": {},
+                        },
+                    )
+                else:
+                    if self.state_path.exists() and not self.state_path.is_symlink():
+                        self.state_path.unlink(missing_ok=True)
+                    try:
+                        self.staging_dir.rmdir()
+                    except OSError:
+                        pass
             with self._mem_lock:
                 self._active_state = ""
                 self._active_error = ""

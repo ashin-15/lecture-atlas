@@ -396,7 +396,6 @@ class GemmaDownloadTests(unittest.TestCase):
         self.assertEqual(len(resume_reqs), 1)
         self.assertEqual(resume_reqs[0]["if_range"], '"etag-abc"')
 
-        # Missing validator on 206.
         noval_srv, noval_url, _ = _start_file_server(payloads, etag=None)
         dl_nv = GemmaDownloader(
             self.data_dir / "nv",
@@ -563,14 +562,99 @@ class GemmaDownloadTests(unittest.TestCase):
             self.assertFalse((dl_good.dest_dir / manifest[1].filename).exists())
             self.assertTrue((dl_good.staging_dir / f"{name}.part").is_file())
 
-            dl_good.record_integrity_failure("SHA-256 mismatch")
-            st_fail = dl_good.status(llama_server_bin=str(self.launcher))
-            self.assertFalse(st_fail["installed"])
-            self.assertEqual(st_fail["state"], "failed")
+            # Observe a real failing integrity check on a complete installed pair, then ensure
+            # interrupted repair, discard_partials, and a fresh instance keep repair visible.
+            good_dl = GemmaDownloader(
+                self.data_dir / "repair",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                chunk_bytes=256,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            good_dl.download(llama_server_bin=str(self.launcher))
+            corrupt_path = good_dl.dest_dir / name
+            corrupt_path.write_bytes(b"Z" * len(payloads[name]))
+            with patch("lecture_atlas.audio_notes.GemmaDownloader") as dl_cls:
+                dl_cls.side_effect = lambda d, **kw: GemmaDownloader(d, manifest=manifest, **kw)
+                with self.assertRaisesRegex(AudioNotesError, "SHA-256"):
+                    verify_local_gemma_readiness(
+                        data_dir=self.data_dir / "repair",
+                        model_path=str(corrupt_path),
+                        mmproj_path=str(good_dl.dest_dir / manifest[1].filename),
+                        llama_server_bin=str(self.launcher),
+                    )
+            st_after = good_dl.status(llama_server_bin=str(self.launcher))
+            self.assertFalse(st_after["installed"])
+            self.assertTrue(st_after["integrity_failed"])
+            self.assertEqual(st_after["state"], "failed")
 
-            repaired = dl_good.download(llama_server_bin=str(self.launcher))
+            cancel_repair = Event()
+            cancel_repair.set()
+            paused_repair = good_dl.download(
+                llama_server_bin=str(self.launcher), cancel_event=cancel_repair
+            )
+            self.assertFalse(paused_repair["installed"])
+            self.assertTrue(paused_repair["integrity_failed"])
+
+            after_discard = good_dl.discard_partials()
+            self.assertFalse(after_discard["installed"])
+            self.assertTrue(after_discard["integrity_failed"])
+            self.assertEqual(after_discard["state"], "failed")
+
+            fresh_dl = GemmaDownloader(
+                self.data_dir / "repair",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            self.assertFalse(fresh_dl.status(llama_server_bin=str(self.launcher))["installed"])
+            self.assertTrue(fresh_dl.status(llama_server_bin=str(self.launcher))["integrity_failed"])
+
+            # Replacing a manifest filename with a directory must fail without deleting nested contents.
+            dir_dl = GemmaDownloader(
+                self.data_dir / "dir_clash",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            clash_dir = dir_dl.dest_dir / name
+            clash_dir.mkdir(parents=True, exist_ok=True)
+            nested = clash_dir / "keep.txt"
+            nested.write_text("do-not-delete")
+            with self.assertRaisesRegex(GemmaDownloadError, "non-regular"):
+                dir_dl.download(llama_server_bin=str(self.launcher))
+            self.assertTrue(nested.is_file())
+
+            # Malformed nested file metadata in download_state.json must not crash with TypeError.
+            meta_dl = GemmaDownloader(
+                self.data_dir / "bad_meta",
+                manifest=manifest,
+                base_url=good_url,
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_http_loopback=True,
+                buffer_bytes=1024,
+                free_space_fn=lambda _p: 100 * 1024,
+            )
+            meta_dl.staging_dir.mkdir(parents=True, exist_ok=True)
+            meta_dl.state_path.write_text(
+                json.dumps({"revision": GEMMA_E4B_REVISION, "state": "paused", "files": {name: 123}}),
+                encoding="utf-8",
+            )
+            self.assertTrue(meta_dl.download(llama_server_bin=str(self.launcher))["installed"])
+
+            repaired = fresh_dl.download(llama_server_bin=str(self.launcher))
             self.assertTrue(repaired["installed"])
-            ok2, _ = dl_good.verify_installed_integrity()
+            self.assertFalse(repaired["integrity_failed"])
+            ok2, _ = fresh_dl.verify_installed_integrity()
             self.assertTrue(ok2)
         finally:
             good_srv.shutdown()
@@ -682,7 +766,6 @@ class GemmaDownloadTests(unittest.TestCase):
             self.assertFalse(captured[0]["chat_template_kwargs"]["enable_thinking"])
             self.assertEqual(captured[0]["messages"][0]["content"][1]["type"], "input_audio")
 
-            # Same-size replacement with restored mtime invalidates readiness.
             orig_st = model.stat()
             repl = self.root / "replacement_model.gguf"
             repl.write_bytes(b"X" * len(b"MODEL-BYTES"))
@@ -771,7 +854,6 @@ class GemmaDownloadTests(unittest.TestCase):
             )
             self.assertTrue(all(w.stopped for w in wrappers))
 
-            # Explicit manual symlink resolving to a regular file is supported.
             link_model = self.root / "linked_model.gguf"
             link_model.symlink_to(model)
             st_link = find_local_gemma_status(
@@ -781,6 +863,19 @@ class GemmaDownloadTests(unittest.TestCase):
                 data_dir=self.data_dir,
             )
             self.assertTrue(st_link["files_present"])
+
+            # A reserved managed path replaced by an external symlink is still rejected as managed.
+            managed_dir = self.data_dir / "models" / "gemma-4" / GEMMA_E4B_REVISION
+            managed_dir.mkdir(parents=True, exist_ok=True)
+            ext_link = managed_dir / "gemma-4-E4B_q4_0-it.gguf"
+            ext_link.symlink_to(model)
+            with self.assertRaisesRegex(AudioNotesError, "symlink"):
+                verify_local_gemma_readiness(
+                    data_dir=self.data_dir,
+                    model_path=str(ext_link),
+                    mmproj_path=str(mmproj),
+                    llama_server_bin=str(self.launcher),
+                )
         finally:
             ok_srv.shutdown()
             ok_srv.server_close()
