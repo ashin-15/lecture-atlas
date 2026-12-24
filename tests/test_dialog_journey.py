@@ -1,8 +1,9 @@
 """The real account and consent dialogs, driven in a browser against the app's own message handlers.
 
 Intent: the spending cap a person sees and edits is the one that reaches the app, an unusable cap sends
-nothing, and each selected provider's route can finish. Everything is synthetic and every provider is a
-disposable loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
+nothing, the cap's label and field sit on their own line below the redaction field (a layout bug fix),
+and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
+loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
 
 from __future__ import annotations
@@ -84,6 +85,14 @@ DRIVER = """
     await reopenConsent();
     expect(!$('#notes-cap-row').hidden, 'the cap row for Claude');
     await note('default_cap', $('#notes-cap').value);
+    const box = selector => $(selector).getBoundingClientRect();
+    await note('cap_row_below_redaction', box('#notes-cap-row').top >= box('#nred-custom').bottom);
+    await note('cap_field_beside_label', (() => {
+      const label = document.createRange();
+      label.selectNodeContents($('#notes-cap-row').firstChild);
+      const text = label.getBoundingClientRect();
+      return box('#notes-cap').left >= text.right && box('#notes-cap').top < text.bottom;
+    })());
 
     for (const bad of ['', '-1']) {
       type($('#notes-cap'), bad);
@@ -258,6 +267,8 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertNotIn("failed", logged, logged.get("failed"))
             self.assertIs(logged.get("finished"), True)
             self.assertEqual(logged["default_cap"], "3")
+            self.assertIs(logged["cap_row_below_redaction"], True)
+            self.assertIs(logged["cap_field_beside_label"], True)
             self.assertIs(logged['approve_disabled_for_""'], True)
             self.assertIs(logged['approve_disabled_for_"-1"'], True)
             self.assertIs(logged["chatgpt_cap_row_hidden"], True)

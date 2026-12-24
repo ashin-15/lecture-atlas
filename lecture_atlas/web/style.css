@@ -349,5 +349,5 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .nv2-withheld summary { cursor: pointer; }
 
 /* Its own line: inline, its long label runs on from the redaction field beside it. */
-#map-cap-row:not([hidden]) { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-#map-cap { width: 7em; flex: none; }
+#map-cap-row:not([hidden]), #notes-cap-row:not([hidden]) { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#map-cap, #notes-cap { width: 7em; flex: none; }

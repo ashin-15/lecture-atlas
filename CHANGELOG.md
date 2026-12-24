@@ -34,6 +34,11 @@ approved.
 - A refused ChatGPT plan request says why where OpenAI gives a reason, and keeps only the error code.
   Free and other plans are not ruled out in advance; OpenAI decides which accounts may share their plan.
 
+### Fixed
+
+- In the study notes review, the spending cap label and its field have their own line instead of running
+  on from the redaction field.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
