@@ -233,7 +233,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             profile = root / "profile"
             browser_log = root / "browser.log"
             browser = subprocess.Popen(
-                ["chromium", "--headless=new", "--disable-gpu", f"--user-data-dir={profile}", url],
+                ["chromium", "--headless=new", "--disable-gpu", "--no-sandbox", f"--user-data-dir={profile}", url],
                 stdout=subprocess.DEVNULL, stderr=browser_log.open("wb"),
             )
             try:
