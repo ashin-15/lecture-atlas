@@ -23,11 +23,19 @@ set -- "$env_bin" -i PATH="$PATH" LANG=C.UTF-8 \
 if "$unshare_bin" --net --map-root-user true 2>/dev/null; then
     exec "$unshare_bin" --net --map-root-user "$sh_bin" -c '"$1" link set lo up && shift && exec "$@"' isolate "$ip_bin" "$@"
 fi
-if sudo -n true 2>/dev/null; then
+sudo_bin=$(PATH=$trusted command -v sudo || true)
+if [ -n "$sudo_bin" ] && "$sudo_bin" -n true 2>/dev/null; then
     setpriv_bin=$(tool setpriv)
-    exec sudo -n "$env_bin" -i PATH="$trusted" "$unshare_bin" --net "$sh_bin" -c \
+    id_bin=$(tool id)
+    uid=$("$id_bin" -u)
+    gid=$("$id_bin" -g)
+    # A zero or non-numeric identity would leave the test command privileged.
+    case $uid:$gid in
+        0:* | *:0 | *[!0-9:]* | "" | :* | *:) echo "refusing to run the checks as an invalid or root identity" >&2; exit 1 ;;
+    esac
+    exec "$sudo_bin" -n "$env_bin" -i PATH="$trusted" "$unshare_bin" --net "$sh_bin" -c \
         '"$1" link set lo up && setpriv=$2 && uid=$3 && gid=$4 && shift 4 && exec "$setpriv" --reuid="$uid" --regid="$gid" --clear-groups "$@"' \
-        isolate "$ip_bin" "$setpriv_bin" "$(id -u)" "$(id -g)" "$@"
+        isolate "$ip_bin" "$setpriv_bin" "$uid" "$gid" "$@"
 fi
 echo "cannot create a loopback-only network namespace" >&2
 exit 1
