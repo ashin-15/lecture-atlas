@@ -409,7 +409,7 @@ class FakeGh:
         self.tags = {t: commit for t in tags}
         self.releases = list(releases)  # {"id", "tag", "draft", "target", "assets", "notes"}
         self.calls = []
-        self.next_id = 7
+        self.next_id = 40
 
     @property
     def writes(self):
@@ -505,7 +505,7 @@ class ReleaseTests(TempCase):
 
     def publish(self, gh, release_id=None, **override):
         if release_id is None:
-            release_id = str(gh.release(f"v{FIXVER}")["id"]) if gh.releases else "8"
+            release_id = str(gh.release(f"v{FIXVER}")["id"]) if gh.releases else "99"
         return release.publish(**{**self.args, **self.approval, **override}, release_id=release_id, gh=gh)
 
     def test_rehearsal_passes_guards_and_never_writes(self):
@@ -669,6 +669,13 @@ class ReleaseTests(TempCase):
                 with self.assertRaisesRegex(release.Refused, pattern):
                     self.publish(gh)
                 self.assertEqual([c for c in gh.calls if "PATCH" in c], [])
+        # A different release's id, even a draft, is not the staged draft for this tag.
+        gh = self.gh()
+        self.stage(gh)
+        gh.releases.append(dict(id=77, tag="v9.9.9", draft=True, target=self.commit, assets={}, notes=""))
+        with self.assertRaisesRegex(release.Refused, "not the staged draft"):
+            self.publish(gh, "77")
+        self.assertEqual([c for c in gh.calls if "PATCH" in c], [])
         # A draft recreated after approval has a new id and is not the one that was approved.
         gh = self.gh()
         approved = self.stage(gh)["release_id"]

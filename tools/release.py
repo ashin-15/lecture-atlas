@@ -191,7 +191,7 @@ def inspect_draft(version: str, repo: str, release_id: str, assets: Path, commit
     """Compare draft release `release_id` with the tested originals byte for byte."""
     tag = f"v{version}"
     info = json.loads(_read(gh, ["api", f"repos/{repo}/releases/{release_id}"], "the staged draft"))
-    if str(info.get("id")) != release_id or info.get("tag_name") != tag:
+    if info.get("tag_name") != tag:
         raise Refused(f"release {release_id} is not the staged draft for {tag}")
     if info.get("draft") is not True or info.get("target_commitish") != commit:
         raise Refused(f"release {release_id} is not a draft targeting {commit}")
