@@ -105,6 +105,13 @@ def main():
         print(window.stdout + window.stderr)
         check(window.returncode == 0, "installed tree opens a window that shows the bundled lectures")
 
+        # A student's session on the installed copy: import text and replay, close, reopen.
+        for phase in ("first", "again"):
+            use = subprocess.run([sys.executable, str(ROOT / "tools/installed_use.py"), str(tree.resolve()), phase],
+                                 env={**env, "PYTHONPATH": str(tree)}, capture_output=True, text=True, timeout=180)
+            print(use.stdout + use.stderr)
+            check(use.returncode == 0, f"installed copy: {'import, search and replay' if phase == 'first' else 'reopen keeps the data'}")
+
         again = installer()
         check(again.returncode == 0 and "already installed" in again.stdout, "running the installer again is a no-op")
         removed = installer("--uninstall")
