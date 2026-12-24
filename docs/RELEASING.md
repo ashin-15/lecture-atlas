@@ -5,11 +5,14 @@ Releases are manual and approval-gated. Nothing publishes on a commit, tag push 
 ## What runs on every change
 
 `tools/check.sh` is the one gate, locally and in `.github/workflows/ci.yml` (Ubuntu 24.04, system
-Python, contents: read, no secrets, 20-minute timeout, actions pinned to full commits). Every step
-runs in a clean environment (`env -i` plus a short allowlist) with a disposable HOME and XDG tree
-and a private D-Bus session, so no inherited token, keyring or account is reachable. Python
-processes also load `tools/netguard`, which refuses any socket beyond loopback. Child programs such
-as FFmpeg and the WebKit network process are not covered by that guard. The gate checks:
+Python, contents: read, no secrets, 20-minute timeout, actions pinned to full commits). The whole
+run starts inside a network namespace that holds only loopback (`tools/isolate.sh`), so every child
+process, FFmpeg and WebKit included, is cut off from the network; if the kernel forbids an
+unprivileged namespace the script uses passwordless `sudo` and drops back to the caller. Inside it,
+every step runs in a clean environment (`env -i` plus a short allowlist) with a disposable HOME and
+XDG tree and a private D-Bus session, so no inherited token, keyring or account is reachable.
+`tools/netguard` additionally makes Python processes refuse non-loopback sockets. Dependencies must
+already be installed; the gate downloads nothing. The gate checks:
 
 1. version guard and workflow policy (`tools/release.py check-version`, `check-workflows`);
 2. Python compilation, `node --check`, `sh -n` and shellcheck;
@@ -53,11 +56,13 @@ and are never copied into a release. Tags are never moved or reused.
    `release-assets` artifact and the job log. Nothing is written.
 3. Review the rehearsal's archive and manifest.
 4. Run **Release** again with the same version and `approved_sha256` set to that digest. After a
-   reviewer approves the `release` environment, `stage` creates a **draft** from exactly those bytes,
-   targeting the tested commit, then re-downloads it and prints the fingerprints (release id,
-   target, sha256 of each asset).
-5. A different approval, of the `release-publish` environment, runs `publish`. It rechecks the same
-   draft (same bytes, same target, tag still unused) and only then publishes it.
+   reviewer approves the `release` environment, `stage` first reads the current immutable-release and
+   reviewer settings, then creates a **draft** from exactly those bytes, targeting the tested
+   commit, re-downloads it, compares every attachment with the tested originals and prints the
+   release id and fingerprints.
+5. A different approval, of the `release-publish` environment, runs `publish` for that release id.
+   It reads the settings again, compares the draft with the originals once more (same id, same
+   target, byte-identical attachments, tag still unused) and only then publishes that id.
 6. `verify-published` uses a read-only token to confirm the repository is private, the release is
    immutable and its tag is at the tested commit, to verify GitHub's signature of the release and of
    each asset, and to re-download every attachment and compare it with `SHA256SUMS`, the approved
@@ -74,12 +79,15 @@ arranges each, separately authorized by the captain:
 
 - Create the `release` and `release-publish` environments, each with required reviewers and a
   deployment rule limited to `main`.
-- Enable immutable releases. Then set the repository variables `RELEASE_IMMUTABILITY_CONFIRMED` and
-  `RELEASE_ENVIRONMENTS_PROTECTED` to `true`. The write jobs do not start without the second, and
-  publication refuses without the first.
+- Enable immutable releases and set the repository variable `RELEASE_ENVIRONMENTS_PROTECTED` to
+  `true`; the write jobs do not start without it.
+- Add `RELEASE_LOCK_CHECK_TOKEN` to both environments: a fine-grained, read-only administration token
+  for this repository. The default workflow token cannot read these settings, so only the settings
+  check uses this one. Every write re-reads whether immutable releases are on and whether both
+  environments require reviewers, and refuses if the answer is false or unreadable.
 - Keep the default workflow token read-only and pull requests from forks without secrets.
 
-Until the environments are protected the write jobs stay skipped. The read-only fallback is to run
+Until the environments are protected, or while the settings cannot be read, the write jobs stay skipped or refuse. The read-only fallback is to run
 the rehearsal and have an approved operator create the draft by hand from the rehearsal's assets.
 
 ## Rules the policy checker enforces

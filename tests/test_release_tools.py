@@ -359,6 +359,21 @@ class WorkflowTests(unittest.TestCase):
             "writer without a digest and protection gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].pop("if"))),
             "writer without a digest in its gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"))),
             "writer without the protection variable": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", "inputs.approved_sha256 != ''"))),
+            **{
+                f"writer condition without {name}": ("release.yml", mutate(rel, lambda d, a=part: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace(a, "true"))))
+                for job in ("stage", "publish")
+                for name, part in (
+                    ("a digest", "inputs.approved_sha256 != ''"),
+                    ("manual dispatch", "github.event_name == 'workflow_dispatch'"),
+                    ("main only", "github.ref == 'refs/heads/main'"),
+                    ("protection confirmation", "vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"),
+                )
+            },
+            **{
+                f"writer condition with an empty digest allowed in {job}": ("release.yml", mutate(rel, lambda d, job=job: d["jobs"][job].__setitem__("if", d["jobs"][job]["if"].replace("inputs.approved_sha256 != ''", "inputs.approved_sha256 == ''"))))
+                for job in ("stage", "publish")
+            },
+            "writer condition joined with or": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("if", d["jobs"]["stage"]["if"].replace("&& github.ref", "|| github.ref")))),
             "verify job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify"].__setitem__("permissions", {"contents": "write"}))),
             "post-publication job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify-published"].__setitem__("permissions", {"contents": "write"}))),
         }
@@ -386,19 +401,19 @@ class WorkflowTests(unittest.TestCase):
 class FakeGh:
     """GitHub stand-in with release state; records every call so tests can prove no write happened."""
 
-    WRITES = ("release create", "release edit")
-
     def __init__(self, commit, tags=(), private=True, mutable=False, tamper=False, tag_error=None,
-                 main="identical", signed=True, releases=()):
+                 main="identical", signed=True, releases=(), locked=True, reviewers=True, lock_error=None):
         self.commit, self.private, self.mutable, self.tamper = commit, private, mutable, tamper
         self.tag_error, self.main, self.signed = tag_error, main, signed
+        self.locked, self.reviewers, self.lock_error = locked, reviewers, lock_error
         self.tags = {t: commit for t in tags}
-        self.releases = list(releases)  # {"tag", "draft", "target", "assets", "notes"}
+        self.releases = list(releases)  # {"id", "tag", "draft", "target", "assets", "notes"}
         self.calls = []
+        self.next_id = 7
 
     @property
     def writes(self):
-        return [c for c in self.calls if " ".join(c[:2]) in self.WRITES]
+        return [c for c in self.calls if c[:2] == ["release", "create"] or "PATCH" in c]
 
     def release(self, tag):
         return next(r for r in self.releases if r["tag"] == tag)
@@ -408,6 +423,12 @@ class FakeGh:
         verb = args[:2]
         if args[0] == "api" and args[1] == f"repos/{REPO}":
             return 0, json.dumps({"private": self.private}), ""
+        if args[0] == "api" and args[1] in (f"repos/{REPO}/immutable-releases", f"repos/{REPO}/environments/release", f"repos/{REPO}/environments/release-publish"):
+            if self.lock_error:
+                return 1, "", self.lock_error
+            if args[1].endswith("immutable-releases"):
+                return 0, str(self.locked).lower() + "\n", ""
+            return 0, ("required_reviewers,branch_policy" if self.reviewers else "branch_policy") + "\n", ""
         if args[0] == "api" and "/git/ref/tags/" in args[1]:
             tag = args[1].rsplit("/", 1)[1]
             if self.tag_error:
@@ -418,26 +439,33 @@ class FakeGh:
         if args[:2] == ["api", "--paginate"]:
             tag = re.search(r'tag_name == "([^"]+)"', args[4]).group(1)
             found = [r for r in self.releases if r["tag"] == tag]
-            if "@tsv" in args[4]:
-                return 0, "".join(f"7\t{str(r['draft']).lower()}\t{r['target']}\n" for r in found), ""
+            if "| .id" in args[4]:
+                return 0, "".join(f"{r['id']}\n" for r in found), ""
             return 0, "".join(("draft" if r["draft"] else "published") + "\n" for r in found), ""
         if args[0] == "api" and "/compare/" in args[1]:
             return 0, self.main + "\n", ""
         if args[0] == "api" and "/releases/tags/" in args[1]:
             r = self.release(args[1].rsplit("/", 1)[1])
             return 0, json.dumps({"draft": r["draft"], "immutable": not self.mutable}), ""
+        if args[0] == "api" and re.fullmatch(rf"repos/{REPO}/releases/\d+", args[1]):
+            found = [r for r in self.releases if str(r["id"]) == args[1].rsplit("/", 1)[1]]
+            if not found:
+                return 1, "", "gh: Not Found (HTTP 404)"
+            r = found[0]
+            return 0, json.dumps({"id": r["id"], "tag_name": r["tag"], "draft": r["draft"], "target_commitish": r["target"]}), ""
+        if args[:3] == ["api", "--method", "PATCH"]:
+            r = next(r for r in self.releases if str(r["id"]) == args[3].rsplit("/", 1)[1])
+            r["draft"] = False
+            self.tags[r["tag"]] = r["target"]
+            return 0, "", ""
         if verb == ["release", "create"]:
             assets = {Path(a).name: Path(a).read_bytes() for a in args[3 : args.index("--repo")]}
+            self.next_id += 1
             self.releases.append({
-                "tag": args[2], "draft": True, "assets": assets,
+                "id": self.next_id, "tag": args[2], "draft": True, "assets": assets,
                 "target": args[args.index("--target") + 1],
                 "notes": Path(args[args.index("--notes-file") + 1]).read_text(),
             })
-            return 0, "", ""
-        if verb == ["release", "edit"]:
-            r = self.release(args[2])
-            r["draft"] = False
-            self.tags[args[2]] = r["target"]
             return 0, "", ""
         if verb == ["release", "download"]:
             directory = Path(args[args.index("--dir") + 1])
@@ -467,7 +495,7 @@ class ReleaseTests(TempCase):
             root=self.repo, version=FIXVER, assets=self.assets, event="workflow_dispatch",
             ref="refs/heads/main", repo=REPO, commit=self.commit,
         )
-        self.approval = dict(approved_sha256=self.digest, immutability_confirmed=True)
+        self.approval = dict(approved_sha256=self.digest)
 
     def gh(self, **kwargs):
         return FakeGh(self.commit, **kwargs)
@@ -475,8 +503,10 @@ class ReleaseTests(TempCase):
     def stage(self, gh, **override):
         return release.stage(**{**self.args, **self.approval, **override}, gh=gh)
 
-    def publish(self, gh, **override):
-        return release.publish(**{**self.args, **self.approval, **override}, gh=gh)
+    def publish(self, gh, release_id=None, **override):
+        if release_id is None:
+            release_id = str(gh.release(f"v{FIXVER}")["id"]) if gh.releases else "8"
+        return release.publish(**{**self.args, **self.approval, **override}, release_id=release_id, gh=gh)
 
     def test_rehearsal_passes_guards_and_never_writes(self):
         gh = self.gh()
@@ -489,7 +519,6 @@ class ReleaseTests(TempCase):
             "no approval": dict(approved_sha256=""),
             "malformed approval": dict(approved_sha256="abc"),
             "approval for other bytes": dict(approved_sha256="0" * 64),
-            "immutability unconfirmed": dict(immutability_confirmed=False),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -520,7 +549,7 @@ class ReleaseTests(TempCase):
     def test_incorrect_version_is_refused(self):
         for version in ("9.9.9", "0.3", "v0.3.0"):
             with self.subTest(version):
-                with self.assertRaises(release.Refused):
+                with self.assertRaisesRegex(release.Refused, "does not match version|not a stable"):
                     release.preflight(gh=self.gh(), **{**self.args, "version": version})
 
     def test_metadata_that_no_longer_agrees_with_the_tag_is_refused(self):
@@ -573,6 +602,7 @@ class ReleaseTests(TempCase):
         gh = self.gh()
         fingerprints = self.stage(gh)
         self.assertEqual([c[1] for c in gh.writes], ["create"])
+        self.assertEqual(fingerprints["release_id"], str(gh.release(f"v{FIXVER}")["id"]))
         create = gh.writes[0]
         self.assertIn("--draft", create)
         self.assertEqual(create[create.index("--target") + 1], self.commit)
@@ -585,24 +615,51 @@ class ReleaseTests(TempCase):
             self.assertIn(fact, draft["notes"])
         self.assertNotIn("Pending work", draft["notes"])
 
-    def test_publishing_needs_the_staged_draft_and_locks_exactly_it(self):
+    def test_writing_needs_current_locking_and_reviewer_protection(self):
+        cases = {
+            "immutable releases off": dict(locked=False),
+            "environment without reviewers": dict(reviewers=False),
+            "settings unreadable": dict(lock_error="gh: HTTP 403"),
+        }
+        for name, state in cases.items():
+            with self.subTest(name):
+                gh = self.gh(**state)
+                with self.assertRaisesRegex(release.Refused, "operator fallback"):
+                    self.stage(gh)
+                self.assertEqual(gh.writes, [])
+        gh = self.gh()
+        self.stage(gh)
+        gh.locked = False  # disabled after staging: publication must notice
+        with self.assertRaisesRegex(release.Refused, "operator fallback"):
+            self.publish(gh)
+        self.assertEqual([c for c in gh.calls if "PATCH" in c], [])
+
+    def test_publishing_needs_the_staged_draft_and_locks_exactly_that_id(self):
         gh = self.gh()
         with self.assertRaisesRegex(release.Refused, "existing releases"):
             self.publish(gh)  # nothing staged
         self.assertEqual(gh.writes, [])
-        self.stage(gh)
-        before = len(gh.calls)
-        self.publish(gh)
-        self.assertEqual([c[1] for c in gh.calls[before:] if c[0] == "release" and c[1] == "edit"], ["edit"])
+        fingerprints = self.stage(gh)
+        self.publish(gh, fingerprints["release_id"])
+        patch = [c for c in gh.calls if "PATCH" in c]
+        self.assertEqual(len(patch), 1)
+        self.assertIn(f"repos/{REPO}/releases/{fingerprints['release_id']}", patch[0])
         self.assertFalse(gh.release(f"v{FIXVER}")["draft"])
         self.assertEqual(gh.tags[f"v{FIXVER}"], self.commit)
         with self.assertRaisesRegex(release.Refused, "already exists"):
-            self.publish(gh)
+            self.publish(gh, fingerprints["release_id"])
 
-    def test_publishing_refuses_a_draft_that_changed_after_staging(self):
+    def test_publishing_refuses_a_draft_that_is_not_the_staged_one(self):
+        other = self.tmp / "other"
+        other_repo = make_repo(self.tmp / "other-repo")
+        (other_repo / "README.md").write_text("another build\n")
+        commit_all(other_repo)
+        archive.build(other_repo, other, FIXVER)  # internally consistent, but not the tested bytes
+        replacement = {p.name: p.read_bytes() for p in other.iterdir()}
         for name, change, pattern in (
-            ("tampered asset", lambda r: r["assets"].__setitem__(ARCHIVE, r["assets"][ARCHIVE] + b"x"), "not the approved release"),
-            ("extra asset", lambda r: r["assets"].__setitem__("extra.bin", b"x"), "unexpected assets"),
+            ("tampered asset", lambda r: r["assets"].__setitem__(ARCHIVE, r["assets"][ARCHIVE] + b"x"), "byte-identical"),
+            ("extra asset", lambda r: r["assets"].__setitem__("extra.bin", b"x"), "byte-identical"),
+            ("self-consistent replacement bytes", lambda r: r.__setitem__("assets", replacement), "byte-identical"),
             ("other target", lambda r: r.__setitem__("target", "e" * 40), "not a draft targeting"),
         ):
             with self.subTest(name):
@@ -611,12 +668,20 @@ class ReleaseTests(TempCase):
                 change(gh.release(f"v{FIXVER}"))
                 with self.assertRaisesRegex(release.Refused, pattern):
                     self.publish(gh)
-                self.assertEqual([c for c in gh.calls if c[:2] == ["release", "edit"]], [])
+                self.assertEqual([c for c in gh.calls if "PATCH" in c], [])
+        # A draft recreated after approval has a new id and is not the one that was approved.
+        gh = self.gh()
+        approved = self.stage(gh)["release_id"]
+        gh.releases.clear()
+        self.stage(gh)
+        with self.assertRaisesRegex(release.Refused, "not the staged draft|cannot verify the staged draft"):
+            self.publish(gh, approved)
+        self.assertEqual([c for c in gh.calls if "PATCH" in c], [])
 
     def published(self, **kwargs):
         gh = self.gh(**kwargs)
-        self.stage(gh)
-        self.publish(gh)
+        staged = self.stage(gh)
+        self.publish(gh, staged["release_id"])
         gh.calls.clear()
         return gh
 
@@ -672,37 +737,49 @@ class ReleaseTests(TempCase):
         self.assertIn("already exists", reused.stderr)
         self.assertNotRegex(log.read_text(), r"(?m)^release ")
 
-    def test_release_notes_carry_details_and_exclude_pending_changes(self):
-        notes = release.compose_notes(self.repo, FIXVER, self.manifest)
-        self.assertIn("Fixture feature", notes)
-        self.assertIn(self.manifest["archive"]["sha256"], notes)
-        self.assertNotIn("Pending work", notes)
-
 
 class NetGuardTests(unittest.TestCase):
-    # Intent: the approved loopback-only gate for tests.
-    def run_python(self, code):
-        env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT / "tools/netguard")}
-        return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    # Intent: the approved loopback-only gate for tests. The real socket calls are replaced by
+    # recorders beneath the guard, so a broken guard records a call instead of reaching a network.
+    PRELUDE = (
+        "import socket, runpy, sys\n"
+        "seen = []\n"
+        "socket.socket.connect = lambda self, address: seen.append(('connect', address))\n"
+        "socket.socket.connect_ex = lambda self, address: seen.append(('connect_ex', address)) or 0\n"
+        "socket.socket.sendto = lambda self, data, address: seen.append(('sendto', address))\n"
+        "socket.getaddrinfo = lambda host, *a, **k: seen.append(('resolve', host)) or []\n"
+        f"runpy.run_path({str(ROOT / 'tools/netguard/sitecustomize.py')!r})\n"
+    )
 
-    def test_outside_addresses_and_names_are_refused_loopback_works(self):
-        for target in ("('192.0.2.1', 80)", "('203.0.113.9', 443)", "('example.com', 80)"):
-            with self.subTest(target):
-                result = self.run_python(
-                    f"import socket\ntry:\n socket.create_connection({target}, 1)\nexcept (OSError, ConnectionRefusedError) as e:\n print(e)\n raise SystemExit(0)\nraise SystemExit(3)"
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("netguard", result.stdout)
-        result = self.run_python(
-            "import socket\ns=socket.socket()\ntry:\n s.connect(('192.0.2.1', 80))\nexcept OSError as e:\n print(e)\n raise SystemExit(0)\nraise SystemExit(3)"
+    def attempt(self, call):
+        code = self.PRELUDE + (
+            "try:\n"
+            f" {call}\n"
+            "except OSError as e:\n"
+            " print('refused', e)\n"
+            "print('seen', seen)\n"
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("netguard", result.stdout)
-        result = self.run_python(
-            "import socket\ns=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
-            "c=socket.create_connection(s.getsockname(),2);print('connected')"
-        )
-        self.assertIn("connected", result.stdout, result.stderr)
+        result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_outside_addresses_and_names_are_refused_before_reaching_the_socket(self):
+        for call in (
+            "socket.socket().connect(('192.0.2.1', 80))",
+            "socket.socket().connect_ex(('203.0.113.9', 443))",
+            "socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('198.51.100.7', 53))",
+            "socket.getaddrinfo('example.com', 80)",
+            "socket.socket(socket.AF_INET6).connect(('2001:db8::1', 80, 0, 0))",
+        ):
+            with self.subTest(call):
+                out = self.attempt(call)
+                self.assertIn("netguard", out)
+                self.assertIn("seen []", out)
+
+    def test_loopback_and_local_names_pass_through(self):
+        out = self.attempt("socket.socket().connect(('127.0.0.1', 8080)); socket.socket().connect(('localhost', 80)); socket.socket(socket.AF_INET6).connect(('::1', 80, 0, 0))")
+        self.assertNotIn("refused", out)
+        self.assertEqual(out.count("connect"), 3)
 
 
 if __name__ == "__main__":

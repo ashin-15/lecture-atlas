@@ -3,8 +3,9 @@ name: Release
 # Manual only. A run without approved_sha256 is a rehearsal: it checks and builds, writes nothing.
 # With the digest a rehearsal reported, `stage` creates a draft from exactly those bytes after a
 # reviewer approves the `release` environment, and `publish` locks that same draft only after a
-# second approval of `release-publish`. Write jobs do not start unless the owner has confirmed the
-# environments are protected and the run is a manual dispatch on main.
+# second approval of `release-publish`, by release id. Write jobs do not start unless the owner has
+# confirmed the environments are protected and the run is a manual dispatch on main, and they refuse
+# unless the immutable-release and reviewer settings read as enabled at that moment.
 on:
   workflow_dispatch:
     inputs:
@@ -72,6 +73,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
     permissions:
       contents: write
     steps:
@@ -83,6 +86,7 @@ jobs:
           name: release-assets
           path: dist
       - name: Create the draft from the tested bytes and show its fingerprints
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -91,13 +95,14 @@ jobs:
           REF: ${{ github.ref }}
           REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
-          IMMUTABLE: ${{ vars.RELEASE_IMMUTABILITY_CONFIRMED }}
+          # Fine-grained read-only administration token, an environment secret; only the settings check uses it.
+          GH_LOCK_TOKEN: ${{ secrets.RELEASE_LOCK_CHECK_TOKEN }}
         run: |
-          flag=""
-          [ "$IMMUTABLE" = "true" ] && flag="--immutability-confirmed"
           python3 tools/release.py stage --version "$VERSION" --repo "$REPO" \
             --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
-            --approved-sha256 "$APPROVED" $flag
+            --approved-sha256 "$APPROVED" > stage.txt
+          cat stage.txt
+          grep '^release_id=' stage.txt >> "$GITHUB_OUTPUT"
 
   publish:
     if: inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'
@@ -120,17 +125,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           APPROVED: ${{ inputs.approved_sha256 }}
+          RELEASE_ID: ${{ needs.stage.outputs.release_id }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
-          IMMUTABLE: ${{ vars.RELEASE_IMMUTABILITY_CONFIRMED }}
+          # Fine-grained read-only administration token, an environment secret; only the settings check uses it.
+          GH_LOCK_TOKEN: ${{ secrets.RELEASE_LOCK_CHECK_TOKEN }}
         run: |
-          flag=""
-          [ "$IMMUTABLE" = "true" ] && flag="--immutability-confirmed"
           python3 tools/release.py publish --version "$VERSION" --repo "$REPO" \
             --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
-            --approved-sha256 "$APPROVED" $flag
+            --approved-sha256 "$APPROVED" --release-id "$RELEASE_ID"
 
   verify-published:
     needs: publish

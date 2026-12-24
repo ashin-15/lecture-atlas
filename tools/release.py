@@ -10,6 +10,7 @@ Every GitHub call goes through `gh`, so tests substitute a recording stand-in.
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,9 +35,20 @@ class Refused(Exception):
     pass
 
 
-def real_gh(args, cwd=None):
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, cwd=cwd)
+def real_gh(args, cwd=None, token=None):
+    env = None
+    if token is not None:
+        env = {**os.environ, "GH_TOKEN": token}
+    result = subprocess.run(["gh", *args], capture_output=True, text=True, cwd=cwd, env=env)
     return result.returncode, result.stdout, result.stderr
+
+
+def lock_check_gh(args):
+    """gh with the separate lock-check token; without one the settings cannot be read."""
+    token = os.environ.get("GH_LOCK_TOKEN")
+    if not token:
+        return 1, "", "no lock-check token is available"
+    return real_gh(args, token=token)
 
 
 def _read(gh, args, what):
@@ -112,13 +124,36 @@ def preflight(root: Path, version: str, assets: Path, event: str, ref: str, repo
     return digest, manifest
 
 
-def _approved(root, version, digest, approved_sha256, immutability_confirmed):
+def lock_guards(lock_gh, repo: str) -> None:
+    """Read today's immutable-release and reviewer settings; an unreadable answer is a refusal.
+
+    The default workflow token cannot read these settings, so the lock-check token is separate and
+    only this function uses it. Refusing here leaves the read-only operator fallback in
+    docs/RELEASING.md.
+    """
+    try:
+        enabled = _read(lock_gh, ["api", f"repos/{repo}/immutable-releases", "--jq", ".enabled"],
+                        "the current immutable-release setting").strip()
+        if enabled != "true":
+            raise Refused("immutable releases are not currently enabled")
+        for name in ("release", "release-publish"):
+            kinds = _read(
+                lock_gh,
+                ["api", f"repos/{repo}/environments/{name}", "--jq",
+                 '[.protection_rules[].type] | join(",")'],
+                f"the protection of environment {name}",
+            ).strip().split(",")
+            if "required_reviewers" not in kinds:
+                raise Refused(f"environment {name} does not currently require reviewers")
+    except Refused as error:
+        raise Refused(f"{error}; use the read-only operator fallback") from error
+
+
+def _approved(root, version, digest, approved_sha256):
     if not SHA256.fullmatch(approved_sha256 or ""):
         raise Refused("publication needs the approved archive sha256 from a rehearsal run")
     if approved_sha256 != digest:
         raise Refused(f"approved sha256 {approved_sha256} is not the tested archive {digest}")
-    if not immutability_confirmed:
-        raise Refused("immutable releases have not been confirmed as enabled for this repository")
     if versions.release_date(root, version) == "Unreleased":
         raise Refused("the CHANGELOG.md entry still says Unreleased")
 
@@ -140,39 +175,45 @@ def compose_notes(root: Path, version: str, manifest: dict) -> str:
     )
 
 
-def inspect_draft(version: str, repo: str, digest: str, commit: str, gh) -> dict:
-    """Re-download the staged draft and return the fingerprints a reviewer approves."""
-    tag = f"v{version}"
+def find_release_id(version: str, repo: str, gh) -> str:
     rows = _read(
         gh,
         ["api", "--paginate", f"repos/{repo}/releases", "--jq",
-         f'.[] | select(.tag_name == "{tag}") | [.id, .draft, .target_commitish] | @tsv'],
+         f'.[] | select(.tag_name == "v{version}") | .id'],
         "the staged draft",
-    ).splitlines()
+    ).split()
     if len(rows) != 1:
-        raise Refused(f"expected exactly one release for {tag}, found {len(rows)}")
-    release_id, draft, target = rows[0].split("\t")
-    if draft != "true" or target != commit:
-        raise Refused(f"the staged release is not a draft targeting {commit}")
+        raise Refused(f"expected exactly one release for v{version}, found {len(rows)}")
+    return rows[0]
+
+
+def inspect_draft(version: str, repo: str, release_id: str, assets: Path, commit: str, gh) -> dict:
+    """Compare draft release `release_id` with the tested originals byte for byte."""
+    tag = f"v{version}"
+    info = json.loads(_read(gh, ["api", f"repos/{repo}/releases/{release_id}"], "the staged draft"))
+    if str(info.get("id")) != release_id or info.get("tag_name") != tag:
+        raise Refused(f"release {release_id} is not the staged draft for {tag}")
+    if info.get("draft") is not True or info.get("target_commitish") != commit:
+        raise Refused(f"release {release_id} is not a draft targeting {commit}")
+    originals = {p.name: p.read_bytes() for p in assets.iterdir()}
+    if sorted(originals) != sorted([archive.archive_name(version), "MANIFEST.json", "SHA256SUMS"]):
+        raise Refused(f"the tested assets are not exactly the three release files: {sorted(originals)}")
     with tempfile.TemporaryDirectory() as tmp:
         _read(gh, ["release", "download", tag, "--repo", repo, "--dir", tmp], "the draft's assets")
-        try:
-            got, manifest = archive.verify_assets(Path(tmp), version)
-        except (archive.ArchiveError, ValueError, KeyError) as error:
-            raise Refused(f"the draft's assets are not the approved release: {error}") from error
-        if got != digest or manifest["commit"] != commit:
-            raise Refused("the draft's archive is not the approved bytes at the approved commit")
-        names = sorted(p.name for p in Path(tmp).iterdir())
-        if names != sorted([archive.archive_name(version), "MANIFEST.json", "SHA256SUMS"]):
-            raise Refused(f"the draft holds unexpected assets {names}")
-        fingerprints = {n: hashlib.sha256((Path(tmp) / n).read_bytes()).hexdigest() for n in names}
-    return {"release_id": release_id, "target": target, **fingerprints}
+        downloaded = {p.name: p.read_bytes() for p in Path(tmp).iterdir()}
+    if downloaded != originals:
+        raise Refused("the draft's attachments are not byte-identical to the tested originals")
+    return {
+        "release_id": release_id,
+        "target": commit,
+        **{n: hashlib.sha256(d).hexdigest() for n, d in sorted(originals.items())},
+    }
 
 
-def stage(root, version, assets, event, ref, repo, commit, approved_sha256,
-          immutability_confirmed, gh) -> dict:
+def stage(root, version, assets, event, ref, repo, commit, approved_sha256, gh, lock_gh=None) -> dict:
     digest, manifest = preflight(root, version, assets, event, ref, repo, commit, gh)
-    _approved(root, version, digest, approved_sha256, immutability_confirmed)
+    _approved(root, version, digest, approved_sha256)
+    lock_guards(lock_gh or gh, repo)
     tag = f"v{version}"
     names = [str(assets / n) for n in (archive.archive_name(version), "MANIFEST.json", "SHA256SUMS")]
     with tempfile.TemporaryDirectory() as tmp:
@@ -181,16 +222,18 @@ def stage(root, version, assets, event, ref, repo, commit, approved_sha256,
         # A draft holds the assets without creating the tag; publishing later locks both.
         _read(gh, ["release", "create", tag, *names, "--repo", repo, "--draft", "--title", tag,
                    "--target", commit, "--notes-file", str(notes)], "draft creation")
-    return inspect_draft(version, repo, digest, commit, gh)
+    return inspect_draft(version, repo, find_release_id(version, repo, gh), assets, commit, gh)
 
 
-def publish(root, version, assets, event, ref, repo, commit, approved_sha256,
-            immutability_confirmed, gh) -> dict:
-    """Second approval: recheck the same draft and an unused tag, then lock it by publishing."""
+def publish(root, version, assets, event, ref, repo, commit, approved_sha256, release_id, gh,
+            lock_gh=None) -> dict:
+    """Second approval: recheck that exact draft against the originals, then publish that id."""
     digest, _manifest = preflight(root, version, assets, event, ref, repo, commit, gh, staged_draft=True)
-    _approved(root, version, digest, approved_sha256, immutability_confirmed)
-    fingerprints = inspect_draft(version, repo, digest, commit, gh)
-    _read(gh, ["release", "edit", f"v{version}", "--repo", repo, "--draft=false"], "publication")
+    _approved(root, version, digest, approved_sha256)
+    lock_guards(lock_gh or gh, repo)
+    fingerprints = inspect_draft(version, repo, release_id, assets, commit, gh)
+    _read(gh, ["api", "--method", "PATCH", f"repos/{repo}/releases/{release_id}", "-F", "draft=false"],
+          "publication")
     return fingerprints
 
 
@@ -230,6 +273,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check-version").add_argument("--tag")
     sub.add_parser("check-workflows")
+    sub.add_parser("version")
+    sub.add_parser("archive-name")
     sub.add_parser("build").add_argument("--out", required=True)
     verify = sub.add_parser("verify-assets")
     verify.add_argument("--assets", required=True)
@@ -245,7 +290,7 @@ def main(argv=None):
         p.add_argument("--event", default="")
         p.add_argument("--ref", default="")
         p.add_argument("--approved-sha256", default="")
-        p.add_argument("--immutability-confirmed", action="store_true")
+        p.add_argument("--release-id", default="")
         p.add_argument("--download-to")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
@@ -255,6 +300,10 @@ def main(argv=None):
             if errors:
                 raise Refused("; ".join(errors))
             print("versions agree:", versions.read_versions(root)["pyproject.toml"])
+        elif args.cmd == "version":
+            print(versions.read_versions(root)["pyproject.toml"])
+        elif args.cmd == "archive-name":
+            print(archive.archive_name(versions.read_versions(root)["pyproject.toml"]))
         elif args.cmd == "check-workflows":
             errors = workflows.check_all(root)
             if errors:
@@ -282,10 +331,13 @@ def main(argv=None):
                 mode = "approved publication" if args.approved_sha256 else "rehearsal; nothing is published"
                 print(f"preflight ok ({mode}); archive sha256 {digest}")
             else:
-                action = stage if args.cmd == "stage" else publish
-                prints = action(*common, args.approved_sha256, args.immutability_confirmed, real_gh)
+                if args.cmd == "stage":
+                    prints = stage(*common, args.approved_sha256, real_gh, lock_check_gh)
+                else:
+                    prints = publish(*common, args.approved_sha256, args.release_id, real_gh, lock_check_gh)
                 print(f"{args.cmd} v{args.version} ok; fingerprints:")
                 print(json.dumps(prints, indent=2, sort_keys=True))
+                print(f"release_id={prints['release_id']}")
     except (Refused, ValueError, archive.ArchiveError) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

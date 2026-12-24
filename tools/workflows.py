@@ -12,6 +12,10 @@ MAX_TIMEOUT = 30
 MAX_RETENTION = 7
 RELEASE_FILE = "release.yml"
 # job -> (environment that gates it, job it must depend on)
+WRITER_IF = (
+    "inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' "
+    "&& github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'"
+)
 WRITERS = {"stage": ("release", "verify"), "publish": ("release-publish", "stage")}
 
 
@@ -53,8 +57,8 @@ def check_workflow(name: str, doc: dict) -> list[str]:
                 err(f"{where} writes releases and needs the {environment} approval environment")
             if needs not in ([job.get("needs")] if isinstance(job.get("needs"), str) else job.get("needs") or []):
                 err(f"{where} must depend on {needs}")
-            if "inputs.approved_sha256" not in str(job.get("if", "")) or "vars." not in str(job.get("if", "")):
-                err(f"{where} must run only with an approved digest and confirmed environment protection")
+            if " ".join(str(job.get("if", "")).split()) != WRITER_IF:
+                err(f"{where} must run exactly when: {WRITER_IF}")
         elif "environment" in job:
             err(f"{where} may not use an environment")
         for step in job.get("steps") or []:
