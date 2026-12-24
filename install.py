@@ -786,6 +786,9 @@ def remove_tree(tree: Path) -> list[str]:
         elif path.exists() or path.is_symlink():
             kept.append(str(path))
     (tree / "MANIFEST.json").unlink(missing_ok=True)
+    # Bytecode caches are generated files, not user data.
+    for cache in tree.rglob("__pycache__"):
+        shutil.rmtree(cache, ignore_errors=True)
     for root, _dirs, _files in os.walk(tree, topdown=False):
         try:
             Path(root).rmdir()

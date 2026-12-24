@@ -463,9 +463,12 @@ class UninstallTests(InstallerCase):
         launcher.write_text(launcher.read_text() + "# my edit\n")
         readme = self.opt / "versions/0.1.0/README.md"
         readme.write_text("changed by hand")
+        (self.opt / "versions/0.1.0/lecture_atlas/__pycache__").mkdir()
+        (self.opt / "versions/0.1.0/lecture_atlas/__pycache__/x.pyc").write_bytes(b"cache")
         result = self.install("--uninstall")
         self.assertTrue(launcher.exists())
         self.assertEqual(readme.read_text(), "changed by hand")
+        self.assertFalse((self.opt / "versions/0.1.0/lecture_atlas/__pycache__").exists())
         self.assertIn(str(launcher), result.stdout)
         self.assertIn(str(readme), result.stdout)
 
