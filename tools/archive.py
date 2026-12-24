@@ -8,8 +8,20 @@ import subprocess
 import tarfile
 from pathlib import Path, PurePosixPath
 
+TARGET = "linux-x86_64"
 ROOT_FILES = ("CHANGELOG.md", "README.md", "pyproject.toml", "setup-asr")
-APP_SUFFIXES = {".py", ".json", ".wav", ".html", ".js", ".css"}
+EXECUTABLE = ("setup-asr",)
+# Data is limited to the named samples and web assets: a stray credential or personal recording
+# under lecture_atlas must fail the build rather than ship.
+DATA_FILES = (
+    "lecture_atlas/samples/history.json",
+    "lecture_atlas/samples/history.wav",
+    "lecture_atlas/samples/math.json",
+    "lecture_atlas/samples/math.wav",
+    "lecture_atlas/web/app.js",
+    "lecture_atlas/web/index.html",
+    "lecture_atlas/web/style.css",
+)
 REQUIRED = (
     "CHANGELOG.md",
     "README.md",
@@ -42,7 +54,7 @@ def _git(root: Path, *args: str) -> bytes:
 
 
 def archive_name(version: str) -> str:
-    return f"lecture-atlas-{version}.tar.gz"
+    return f"lecture-atlas-{version}-{TARGET}.tar.gz"
 
 
 def select_files(root: Path) -> list[str]:
@@ -50,11 +62,11 @@ def select_files(root: Path) -> list[str]:
     chosen = []
     for path in tracked:
         pure = PurePosixPath(path)
-        if path in ROOT_FILES:
+        if path in ROOT_FILES or path in DATA_FILES:
             chosen.append(path)
         elif pure.parts[0] == "lecture_atlas":
-            if pure.suffix not in APP_SUFFIXES or "__pycache__" in pure.parts:
-                raise ArchiveError(f"{path} is under lecture_atlas but not an allowed file type")
+            if len(pure.parts) != 2 or pure.suffix != ".py":
+                raise ArchiveError(f"{path} is under lecture_atlas but is not an allowed file")
             chosen.append(path)
     missing = [p for p in REQUIRED if p not in chosen]
     if missing:
@@ -76,8 +88,8 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
     files, total = [], 0
     for rel in select_files(root):
         path = root / rel
-        if modes[rel] not in ("100644", "100755") or path.is_symlink():
-            raise ArchiveError(f"{rel} is not a regular file")
+        if modes[rel] != ("100755" if rel in EXECUTABLE else "100644") or path.is_symlink():
+            raise ArchiveError(f"{rel} must be a regular file with mode {'755' if rel in EXECUTABLE else '644'}")
         data = path.read_bytes()
         if len(data) > MAX_FILE:
             raise ArchiveError(f"{rel} is {len(data)} bytes; the limit is {MAX_FILE}")
@@ -93,37 +105,54 @@ def build(root: Path, out_dir: Path, version: str) -> dict:
         )
     if total > MAX_TOTAL or len(files) > MAX_MEMBERS:
         raise ArchiveError("the archive would exceed its size or member limit")
-    manifest = {
+    inventory = {
         "name": "lecture-atlas",
         "version": version,
         "commit": commit,
         "source_date_epoch": epoch,
         "files": [{k: v for k, v in f.items() if k != "_data"} for f in files],
     }
-    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    inventory_bytes = _json(inventory)
     top = f"lecture-atlas-{version}"
     members = [(f"{top}/{f['path']}", f["_data"], int(f["mode"], 8)) for f in files]
-    members.append((f"{top}/MANIFEST.json", manifest_bytes, 0o644))
+    members.append((f"{top}/MANIFEST.json", inventory_bytes, 0o644))
     members.sort()
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / archive_name(version)
+    name = archive_name(version)
+    target = out_dir / name
     with target.open("wb") as raw:
         # mtime=0 and an empty filename keep the gzip header free of build-time facts.
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar:
-                for name, data, mode in members:
-                    info = tarfile.TarInfo(name)
+                for member, data, mode in members:
+                    info = tarfile.TarInfo(member)
                     info.size, info.mtime, info.mode = len(data), epoch, mode
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     tar.addfile(info, io.BytesIO(data))
-    (out_dir / "MANIFEST.json").write_bytes(manifest_bytes)
+    blob = target.read_bytes()
+    # The archive cannot hold its own digest, so the external manifest describes the finished
+    # archive and pins the inside inventory for the installer.
+    manifest = {
+        "name": "lecture-atlas",
+        "version": version,
+        "commit": commit,
+        "target": TARGET,
+        "archive": {"name": name, "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()},
+        "inventory_sha256": hashlib.sha256(inventory_bytes).hexdigest(),
+        "files": inventory["files"],
+    }
+    (out_dir / "MANIFEST.json").write_bytes(_json(manifest))
     sums = "".join(
         f"{hashlib.sha256((out_dir / n).read_bytes()).hexdigest()}  {n}\n"
-        for n in (archive_name(version), "MANIFEST.json")
+        for n in (name, "MANIFEST.json")
     )
     (out_dir / "SHA256SUMS").write_text(sums)
     return manifest
+
+
+def _json(value) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
 
 
 def extract(archive: Path, dest: Path) -> Path:
@@ -143,36 +172,47 @@ def extract(archive: Path, dest: Path) -> Path:
 
 
 def verify_assets(assets: Path, version: str) -> tuple[str, dict]:
-    """Check the three release assets agree; returns the archive sha256 and manifest."""
-    names = (archive_name(version), "MANIFEST.json", "SHA256SUMS")
-    for name in names:
-        if not (assets / name).is_file():
-            raise ArchiveError(f"missing release asset {name}")
+    """Check the three release assets agree; returns the archive sha256 and external manifest."""
+    name = archive_name(version)
+    names = (name, "MANIFEST.json", "SHA256SUMS")
+    for each in names:
+        if not (assets / each).is_file():
+            raise ArchiveError(f"missing release asset {each}")
     listed = {}
     for line in (assets / "SHA256SUMS").read_text().splitlines():
-        digest, _, name = line.partition("  ")
-        listed[name] = digest
+        digest, _, entry = line.partition("  ")
+        listed[entry] = digest
     if set(listed) != set(names[:2]):
         raise ArchiveError("SHA256SUMS must list exactly the archive and MANIFEST.json")
-    for name in names[:2]:
-        if hashlib.sha256((assets / name).read_bytes()).hexdigest() != listed[name]:
-            raise ArchiveError(f"{name} does not match SHA256SUMS")
+    blob = (assets / name).read_bytes()
+    for each in names[:2]:
+        if hashlib.sha256((assets / each).read_bytes()).hexdigest() != listed[each]:
+            raise ArchiveError(f"{each} does not match SHA256SUMS")
     manifest = json.loads((assets / "MANIFEST.json").read_text())
-    if manifest.get("version") != version:
-        raise ArchiveError("MANIFEST.json names a different version")
-    with tarfile.open(assets / names[0], "r:gz") as tar:
-        top = f"lecture-atlas-{version}"
-        seen = {}
+    if manifest.get("version") != version or manifest.get("target") != TARGET:
+        raise ArchiveError("MANIFEST.json names a different version or target")
+    if manifest["archive"] != {"name": name, "size": len(blob), "sha256": listed[name]}:
+        raise ArchiveError("MANIFEST.json does not describe this archive")
+    top = f"lecture-atlas-{version}"
+    seen, modes = {}, {}
+    with tarfile.open(assets / name, "r:gz") as tar:
         for m in tar.getmembers():
             if not m.isreg() or not m.name.startswith(top + "/") or ".." in m.name.split("/"):
                 raise ArchiveError(f"unexpected archive member {m.name!r}")
             seen[m.name[len(top) + 1 :]] = tar.extractfile(m).read()
-    if seen.pop("MANIFEST.json", None) != (assets / "MANIFEST.json").read_bytes():
-        raise ArchiveError("the archive's MANIFEST.json differs from the release asset")
+            modes[m.name[len(top) + 1 :]] = f"{m.mode & 0o777:04o}"
+    inner = seen.pop("MANIFEST.json", b"")
+    modes.pop("MANIFEST.json", None)
+    if hashlib.sha256(inner).hexdigest() != manifest["inventory_sha256"]:
+        raise ArchiveError("the archive's inventory differs from the external manifest")
+    if json.loads(inner)["files"] != manifest["files"]:
+        raise ArchiveError("the archive's file list differs from the external manifest")
     if set(seen) != {f["path"] for f in manifest["files"]}:
         raise ArchiveError("archive files differ from the manifest")
     for entry in manifest["files"]:
         data = seen[entry["path"]]
         if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise ArchiveError(f"{entry['path']} does not match the manifest")
-    return listed[names[0]], manifest
+        if not modes[entry["path"]] == entry["mode"] == ("0755" if entry["path"] in EXECUTABLE else "0644"):
+            raise ArchiveError(f"{entry['path']} has the wrong file mode")
+    return listed[name], manifest

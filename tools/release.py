@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Release tooling: guard, publish and verify the exact archive bytes that were tested.
+"""Release tooling: guard, stage, publish and verify the exact archive bytes that were tested.
 
-Nothing here publishes unless `publish` is given the sha256 of the tested archive,
-every guard passes and the caller is an approved manual run. Every GitHub call goes
-through `gh`, so tests substitute a recording stand-in.
+Nothing here writes to GitHub unless a manual main-branch run supplies the sha256 of the tested
+archive and the full commit it was built from, and every guard passes. Publication is two steps: a
+draft is created and re-downloaded (stage), and a second approval publishes that same draft.
+Every GitHub call goes through `gh`, so tests substitute a recording stand-in.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -20,6 +22,12 @@ import versions  # noqa: E402
 import workflows  # noqa: E402
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+PREREQUISITES = (
+    "Linux x86-64 desktop with Python 3.12 or newer, PyGObject, GTK 3, WebKitGTK 4.1, GStreamer "
+    "(WAV playback), FFmpeg and SQLite with FTS5. Optional: NumPy and cryptography for the "
+    "ChatGPT sign-in; the speech environment and Gemma model are separate, explicit downloads."
+)
 
 
 class Refused(Exception):
@@ -29,6 +37,13 @@ class Refused(Exception):
 def real_gh(args, cwd=None):
     result = subprocess.run(["gh", *args], capture_output=True, text=True, cwd=cwd)
     return result.returncode, result.stdout, result.stderr
+
+
+def _read(gh, args, what):
+    code, out, err = gh(args)
+    if code:
+        raise Refused(f"cannot verify {what}: {err.strip() or 'gh failed'}")
+    return out
 
 
 def tag_exists(gh, repo: str, tag: str) -> bool:
@@ -41,29 +56,63 @@ def tag_exists(gh, repo: str, tag: str) -> bool:
     raise Refused(f"cannot verify that {tag} is unused: {err.strip() or 'gh failed'}")
 
 
-def preflight(root: Path, version: str, assets: Path, event: str, ref: str, repo: str, gh) -> tuple[str, dict]:
-    """Read-only guards, in order; returns the archive sha256 and manifest."""
+def release_states(gh, repo: str, tag: str) -> list[str]:
+    """'draft' or 'published' for each release already using the tag name."""
+    # The tag is a validated vX.Y.Z, so it is safe inside the jq program.
+    out = _read(
+        gh,
+        ["api", "--paginate", f"repos/{repo}/releases", "--jq",
+         f'.[] | select(.tag_name == "{tag}") | if .draft then "draft" else "published" end'],
+        "existing releases",
+    )
+    return out.split()
+
+
+def remote_guards(gh, repo: str, tag: str, commit: str, staged_draft: bool) -> None:
+    info = json.loads(_read(gh, ["api", f"repos/{repo}"], "repository visibility"))
+    if info.get("private") is not True:
+        raise Refused(f"{repo} is not confirmed private")
+    if tag_exists(gh, repo, tag):
+        raise Refused(f"tag {tag} already exists and tags are never moved or reused")
+    states = release_states(gh, repo, tag)
+    if states != (["draft"] if staged_draft else []):
+        raise Refused(f"existing releases for {tag}: {states or 'none'}; expected "
+                      f"{'exactly the staged draft' if staged_draft else 'none'}")
+    status = _read(gh, ["api", f"repos/{repo}/compare/{commit}...main", "--jq", ".status"],
+                   "main ancestry").strip()
+    if status not in ("identical", "ahead"):
+        raise Refused(f"commit {commit} is not on main (compare status {status!r})")
+
+
+def preflight(root: Path, version: str, assets: Path, event: str, ref: str, repo: str,
+              commit: str, gh, staged_draft: bool = False) -> tuple[str, dict]:
+    """Guards in order; every GitHub call is a read. Returns the archive sha256 and manifest."""
     if event != "workflow_dispatch":
         raise Refused(f"event {event!r} is not a manual release run")
     if ref != "refs/heads/main":
         raise Refused(f"ref {ref!r} is not refs/heads/main")
+    if not COMMIT.fullmatch(commit):
+        raise Refused("a full 40-character commit sha is required")
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if head.stdout.strip() != commit:
+        raise Refused("the checkout is not the commit being released")
     errors = versions.check_versions(root, tag=f"v{version}")
     if errors:
         raise Refused("; ".join(errors))
     try:
         digest, manifest = archive.verify_assets(assets, version)
-    except (archive.ArchiveError, OSError, ValueError) as error:
+    except (archive.ArchiveError, OSError, ValueError, KeyError) as error:
         raise Refused(f"release assets are not publishable: {error}") from error
+    if manifest["commit"] != commit:
+        raise Refused("the archive was built from a different commit")
     errors = workflows.check_all(root)
     if errors:
         raise Refused("workflow policy: " + "; ".join(errors))
-    if tag_exists(gh, repo, f"v{version}"):
-        raise Refused(f"tag v{version} already exists and tags are never moved or reused")
+    remote_guards(gh, repo, f"v{version}", commit, staged_draft)
     return digest, manifest
 
 
-def publish(root, version, assets, event, ref, repo, approved_sha256, immutability_confirmed, gh):
-    digest, manifest = preflight(root, version, assets, event, ref, repo, gh)
+def _approved(root, version, digest, approved_sha256, immutability_confirmed):
     if not SHA256.fullmatch(approved_sha256 or ""):
         raise Refused("publication needs the approved archive sha256 from a rehearsal run")
     if approved_sha256 != digest:
@@ -72,74 +121,134 @@ def publish(root, version, assets, event, ref, repo, approved_sha256, immutabili
         raise Refused("immutable releases have not been confirmed as enabled for this repository")
     if versions.release_date(root, version) == "Unreleased":
         raise Refused("the CHANGELOG.md entry still says Unreleased")
+
+
+def compose_notes(root: Path, version: str, manifest: dict) -> str:
+    return (
+        versions.release_notes(root, version)
+        + "\n### Release details\n\n"
+        f"- Commit: `{manifest['commit']}`\n"
+        f"- Archive: `{manifest['archive']['name']}`, {manifest['archive']['size']} bytes, "
+        f"sha256 `{manifest['archive']['sha256']}`\n"
+        "- Checks: the full `tools/check.sh` gate passed on this commit in the same workflow run "
+        "(tests, probes, reproducible archive, extracted desktop launch) before staging.\n"
+        f"- Prerequisites: {PREREQUISITES}\n"
+        "- Migration: none. The library lives in the user's data folder and is untouched by "
+        "replacing the program files.\n"
+        "- Rollback: install the previous release archive; back up the lecture-atlas data folder "
+        "first if a release changes the library format.\n"
+    )
+
+
+def inspect_draft(version: str, repo: str, digest: str, commit: str, gh) -> dict:
+    """Re-download the staged draft and return the fingerprints a reviewer approves."""
+    tag = f"v{version}"
+    rows = _read(
+        gh,
+        ["api", "--paginate", f"repos/{repo}/releases", "--jq",
+         f'.[] | select(.tag_name == "{tag}") | [.id, .draft, .target_commitish] | @tsv'],
+        "the staged draft",
+    ).splitlines()
+    if len(rows) != 1:
+        raise Refused(f"expected exactly one release for {tag}, found {len(rows)}")
+    release_id, draft, target = rows[0].split("\t")
+    if draft != "true" or target != commit:
+        raise Refused(f"the staged release is not a draft targeting {commit}")
+    with tempfile.TemporaryDirectory() as tmp:
+        _read(gh, ["release", "download", tag, "--repo", repo, "--dir", tmp], "the draft's assets")
+        try:
+            got, manifest = archive.verify_assets(Path(tmp), version)
+        except (archive.ArchiveError, ValueError, KeyError) as error:
+            raise Refused(f"the draft's assets are not the approved release: {error}") from error
+        if got != digest or manifest["commit"] != commit:
+            raise Refused("the draft's archive is not the approved bytes at the approved commit")
+        names = sorted(p.name for p in Path(tmp).iterdir())
+        if names != sorted([archive.archive_name(version), "MANIFEST.json", "SHA256SUMS"]):
+            raise Refused(f"the draft holds unexpected assets {names}")
+        fingerprints = {n: hashlib.sha256((Path(tmp) / n).read_bytes()).hexdigest() for n in names}
+    return {"release_id": release_id, "target": target, **fingerprints}
+
+
+def stage(root, version, assets, event, ref, repo, commit, approved_sha256,
+          immutability_confirmed, gh) -> dict:
+    digest, manifest = preflight(root, version, assets, event, ref, repo, commit, gh)
+    _approved(root, version, digest, approved_sha256, immutability_confirmed)
     tag = f"v{version}"
     names = [str(assets / n) for n in (archive.archive_name(version), "MANIFEST.json", "SHA256SUMS")]
     with tempfile.TemporaryDirectory() as tmp:
         notes = Path(tmp) / "notes.md"
-        notes.write_text(versions.release_notes(root, version))
-        # Draft first: assets attach while the tag does not exist, then publishing locks both.
-        steps = [
-            ["release", "create", tag, *names, "--repo", repo, "--draft", "--title", tag,
-             "--target", manifest["commit"], "--notes-file", str(notes)],
-            ["release", "edit", tag, "--repo", repo, "--draft=false"],
-        ]
-        for step in steps:
-            code, _out, err = gh(step)
-            if code:
-                raise Refused(f"gh {step[0]} {step[1]} failed: {err.strip()}")
-    verify_published(version, repo, digest, manifest["commit"], gh)
-    return digest
+        notes.write_text(compose_notes(root, version, manifest))
+        # A draft holds the assets without creating the tag; publishing later locks both.
+        _read(gh, ["release", "create", tag, *names, "--repo", repo, "--draft", "--title", tag,
+                   "--target", commit, "--notes-file", str(notes)], "draft creation")
+    return inspect_draft(version, repo, digest, commit, gh)
 
 
-def verify_published(version: str, repo: str, approved_sha256: str, commit: str, gh) -> None:
-    """Re-download every attachment and compare with SHA256SUMS, the approval and the commit."""
+def publish(root, version, assets, event, ref, repo, commit, approved_sha256,
+            immutability_confirmed, gh) -> dict:
+    """Second approval: recheck the same draft and an unused tag, then lock it by publishing."""
+    digest, _manifest = preflight(root, version, assets, event, ref, repo, commit, gh, staged_draft=True)
+    _approved(root, version, digest, approved_sha256, immutability_confirmed)
+    fingerprints = inspect_draft(version, repo, digest, commit, gh)
+    _read(gh, ["release", "edit", f"v{version}", "--repo", repo, "--draft=false"], "publication")
+    return fingerprints
+
+
+def verify_published(version: str, repo: str, approved_sha256: str, commit: str, gh,
+                     keep: Path | None = None) -> None:
+    """Private, immutable, signed, at the approved commit, with every attachment re-downloaded."""
     tag = f"v{version}"
-    code, out, err = gh(["api", f"repos/{repo}/releases/tags/{tag}"])
-    if code:
-        raise Refused(f"cannot read published release {tag}: {err.strip()}")
-    release = json.loads(out)
+    info = json.loads(_read(gh, ["api", f"repos/{repo}"], "repository visibility"))
+    if info.get("private") is not True:
+        raise Refused(f"{repo} is not confirmed private")
+    release = json.loads(_read(gh, ["api", f"repos/{repo}/releases/tags/{tag}"], f"release {tag}"))
     if release.get("draft") or not release.get("immutable"):
         raise Refused(f"{tag} is not a published immutable release")
-    code, out, err = gh(["api", f"repos/{repo}/git/ref/tags/{tag}"])
-    if code or json.loads(out)["object"]["sha"] != commit:
+    ref = json.loads(_read(gh, ["api", f"repos/{repo}/git/ref/tags/{tag}"], f"tag {tag}"))
+    if ref["object"]["sha"] != commit:
         raise Refused(f"tag {tag} does not point at the tested commit {commit}")
     with tempfile.TemporaryDirectory() as tmp:
-        code, _out, err = gh(["release", "download", tag, "--repo", repo, "--dir", tmp])
-        if code:
-            raise Refused(f"cannot download {tag}: {err.strip()}")
-        got = sorted(p.name for p in Path(tmp).iterdir())
+        folder = keep or Path(tmp)
+        folder.mkdir(parents=True, exist_ok=True)
+        _read(gh, ["release", "download", tag, "--repo", repo, "--dir", str(folder)], f"{tag} assets")
         want = sorted([archive.archive_name(version), "MANIFEST.json", "SHA256SUMS"])
+        got = sorted(p.name for p in folder.iterdir())
         if got != want:
             raise Refused(f"published assets {got} differ from {want}")
-        digest, _manifest = archive.verify_assets(Path(tmp), version)
-        if digest != approved_sha256:
-            raise Refused("the published archive is not the approved bytes")
+        digest, manifest = archive.verify_assets(folder, version)
+        if digest != approved_sha256 or manifest["commit"] != commit:
+            raise Refused("the published archive is not the approved bytes at the approved commit")
+        _read(gh, ["release", "verify", tag, "--repo", repo], f"the signature of {tag}")
+        for name in want:
+            _read(gh, ["release", "verify-asset", tag, str(folder / name), "--repo", repo],
+                  f"the signature of {name}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check-version").add_argument("--tag")
     sub.add_parser("check-workflows")
-    build = sub.add_parser("build")
-    build.add_argument("--out", required=True)
+    sub.add_parser("build").add_argument("--out", required=True)
     verify = sub.add_parser("verify-assets")
     verify.add_argument("--assets", required=True)
     extract = sub.add_parser("extract")
     extract.add_argument("--assets", required=True)
     extract.add_argument("--dest", required=True)
-    for name in ("preflight", "publish", "verify-published"):
+    for name in ("preflight", "stage", "publish", "verify-published"):
         p = sub.add_parser(name)
         p.add_argument("--version", required=True)
         p.add_argument("--repo", required=True)
+        p.add_argument("--commit", required=True)
         p.add_argument("--assets")
         p.add_argument("--event", default="")
         p.add_argument("--ref", default="")
         p.add_argument("--approved-sha256", default="")
-        p.add_argument("--commit", default="")
         p.add_argument("--immutability-confirmed", action="store_true")
+        p.add_argument("--download-to")
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parent.parent
+    root = Path(args.root).resolve()
     try:
         if args.cmd == "check-version":
             errors = versions.check_versions(root, args.tag)
@@ -154,28 +263,29 @@ def main(argv=None):
         elif args.cmd == "build":
             version = versions.read_versions(root)["pyproject.toml"]
             manifest = archive.build(root, Path(args.out), version)
-            print(f"built {archive.archive_name(version)} from {manifest['commit']}")
+            print(f"built {manifest['archive']['name']} from {manifest['commit']}")
         elif args.cmd in ("verify-assets", "extract"):
             version = versions.read_versions(root)["pyproject.toml"]
             digest, _m = archive.verify_assets(Path(args.assets), version)
             if args.cmd == "extract":
-                top = archive.extract(Path(args.assets) / archive.archive_name(version), Path(args.dest))
-                print(top)
+                print(archive.extract(Path(args.assets) / archive.archive_name(version), Path(args.dest)))
             else:
                 print(f"assets verified; archive sha256 {digest}")
         elif args.cmd == "verify-published":
-            verify_published(args.version, args.repo, args.approved_sha256, args.commit, real_gh)
-            print(f"v{args.version} verified: approved bytes, immutable, tag at {args.commit}")
+            keep = Path(args.download_to) if args.download_to else None
+            verify_published(args.version, args.repo, args.approved_sha256, args.commit, real_gh, keep)
+            print(f"v{args.version} verified: approved bytes, private, immutable, signed, tag at {args.commit}")
         else:
-            assets = Path(args.assets)
+            common = (root, args.version, Path(args.assets), args.event, args.ref, args.repo, args.commit)
             if args.cmd == "preflight":
-                digest, _m = preflight(root, args.version, assets, args.event, args.ref, args.repo, real_gh)
+                digest, _m = preflight(*common, real_gh)
                 mode = "approved publication" if args.approved_sha256 else "rehearsal; nothing is published"
                 print(f"preflight ok ({mode}); archive sha256 {digest}")
             else:
-                digest = publish(root, args.version, assets, args.event, args.ref, args.repo,
-                                 args.approved_sha256, args.immutability_confirmed, real_gh)
-                print(f"published v{args.version}; sha256 {digest}")
+                action = stage if args.cmd == "stage" else publish
+                prints = action(*common, args.approved_sha256, args.immutability_confirmed, real_gh)
+                print(f"{args.cmd} v{args.version} ok; fingerprints:")
+                print(json.dumps(prints, indent=2, sort_keys=True))
     except (Refused, ValueError, archive.ArchiveError) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

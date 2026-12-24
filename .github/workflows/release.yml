@@ -1,8 +1,10 @@
 name: Release
 
-# Manual only. A run without approved_sha256 is a rehearsal and publishes nothing. A run with it
-# publishes exactly the archive whose sha256 a rehearsal reported, after a reviewer approves the
-# `release` environment. Nothing publishes on a commit, tag push or pull request.
+# Manual only. A run without approved_sha256 is a rehearsal: it checks and builds, writes nothing.
+# With the digest a rehearsal reported, `stage` creates a draft from exactly those bytes after a
+# reviewer approves the `release` environment, and `publish` locks that same draft only after a
+# second approval of `release-publish`. Write jobs do not start unless the owner has confirmed the
+# environments are protected and the run is a manual dispatch on main.
 on:
   workflow_dispatch:
     inputs:
@@ -27,8 +29,6 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      sha256: ${{ steps.preflight.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,17 +49,16 @@ jobs:
           WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
         run: tools/check.sh
       - name: Release guards (read-only)
-        id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
         run: |
           python3 tools/release.py preflight --version "$VERSION" --repo "$REPO" \
-            --assets dist --event "$EVENT" --ref "$REF" | tee preflight.txt
-          echo "sha256=$(sed -n 's/.*archive sha256 //p' preflight.txt)" >> "$GITHUB_OUTPUT"
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -67,8 +66,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  publish:
-    if: inputs.approved_sha256 != ''
+  stage:
+    if: inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -83,7 +82,7 @@ jobs:
         with:
           name: release-assets
           path: dist
-      - name: Publish the tested bytes
+      - name: Create the draft from the tested bytes and show its fingerprints
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -91,22 +90,66 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          IMMUTABLE: ${{ vars.RELEASE_IMMUTABILITY_CONFIRMED }}
+        run: |
+          flag=""
+          [ "$IMMUTABLE" = "true" ] && flag="--immutability-confirmed"
+          python3 tools/release.py stage --version "$VERSION" --repo "$REPO" \
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
+            --approved-sha256 "$APPROVED" $flag
+
+  publish:
+    if: inputs.approved_sha256 != '' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_ENVIRONMENTS_PROTECTED == 'true'
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Recheck the same draft and publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          APPROVED: ${{ inputs.approved_sha256 }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
           IMMUTABLE: ${{ vars.RELEASE_IMMUTABILITY_CONFIRMED }}
         run: |
           flag=""
           [ "$IMMUTABLE" = "true" ] && flag="--immutability-confirmed"
           python3 tools/release.py publish --version "$VERSION" --repo "$REPO" \
-            --assets dist --event "$EVENT" --ref "$REF" --approved-sha256 "$APPROVED" $flag
+            --assets dist --event "$EVENT" --ref "$REF" --commit "$COMMIT" \
+            --approved-sha256 "$APPROVED" $flag
 
   verify-published:
     needs: publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Re-download and verify the published release
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-yaml python3-numpy python3-cryptography \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-gstreamer-1.0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            ffmpeg xvfb dbus dbus-bin shellcheck
+          sudo apt-get check
+      - name: Verify signatures and re-download every attachment (read-only token)
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -115,4 +158,9 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           python3 tools/release.py verify-published --version "$VERSION" --repo "$REPO" \
-            --approved-sha256 "$APPROVED" --commit "$COMMIT"
+            --approved-sha256 "$APPROVED" --commit "$COMMIT" --download-to published
+      - name: Launch the published archive without credentials
+        env:
+          CI: "true"
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: tools/launch.sh published

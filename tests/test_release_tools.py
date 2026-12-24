@@ -37,16 +37,45 @@ GIT_ENV = {
     "GIT_AUTHOR_DATE": "2026-01-02T03:04:05+00:00",
     "GIT_COMMITTER_DATE": "2026-01-02T03:04:05+00:00",
 }
-COPIED = ("CHANGELOG.md", "README.md", "pyproject.toml", "setup-asr", "lecture_atlas", ".github")
+COPIED = ("README.md", "setup-asr", "lecture_atlas", ".github")
+# Real metadata for the checks of the repository itself; a fixed fixture version for everything
+# else, so a real release bump or dated changelog cannot change what these tests mean.
 VERSION = versions.read_versions(ROOT)["pyproject.toml"]
+FIXVER = "0.3.0"
+FIXTURE_CHANGELOG = """# Changelog
+
+## [Unreleased]
+
+- Pending work that belongs to no release.
+
+## [0.3.0] - 2026-01-03
+
+### Added
+
+- Fixture feature.
+
+## [0.2.0] - 2026-01-02
+
+### Added
+
+- Earlier fixture feature.
+"""
+REPO = "example/lecture-atlas"
+ARCHIVE = archive.archive_name(FIXVER)
 
 
 def git(root, *args):
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=GIT_ENV)
 
 
+def head(root) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
 def make_repo(dest: Path) -> Path:
-    """A throwaway git repository holding the real shipped files."""
+    """A throwaway git repository holding the real shipped files under fixed fixture metadata."""
     dest.mkdir()
     for name in COPIED:
         source = ROOT / name
@@ -55,6 +84,11 @@ def make_repo(dest: Path) -> Path:
         else:
             shutil.copy2(source, dest / name)
     shutil.copytree(ROOT / "tools", dest / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    (dest / "pyproject.toml").write_text(pyproject.replace(f'version = "{VERSION}"', f'version = "{FIXVER}"'))
+    init = (dest / "lecture_atlas/__init__.py")
+    init.write_text(init.read_text().replace(f'"{VERSION}"', f'"{FIXVER}"'))
+    (dest / "CHANGELOG.md").write_text(FIXTURE_CHANGELOG)
     git(dest, "init", "-q", "-b", "main")
     git(dest, "add", "-A")
     git(dest, "commit", "-q", "-m", "fixture")
@@ -75,58 +109,80 @@ class TempCase(unittest.TestCase):
 
 
 class ArchiveTests(TempCase):
-    # Intent: "reproducible Linux app archive" with an allowlist and no weights.
+    # Intent: "reproducible Linux app archive" with an allowlist and no weights; the approved
+    # linux-x86_64 asset contract with an external manifest describing the finished archive.
     def test_two_builds_are_byte_identical_and_complete(self):
         first = self.tmp / "a"
-        archive.build(self.repo, first, VERSION)
+        archive.build(self.repo, first, FIXVER)
         second_repo = self.tmp / "copy"
         shutil.copytree(self.repo, second_repo)
         os.utime(second_repo / "README.md", (1, 1))  # a different file clock must not matter
-        archive.build(second_repo, self.tmp / "b", VERSION)
-        for name in (archive.archive_name(VERSION), "MANIFEST.json", "SHA256SUMS"):
+        archive.build(second_repo, self.tmp / "b", FIXVER)
+        for name in (ARCHIVE, "MANIFEST.json", "SHA256SUMS"):
             self.assertEqual((first / name).read_bytes(), (self.tmp / "b" / name).read_bytes(), name)
-        archive.verify_assets(first, VERSION)
-        raw = (first / archive.archive_name(VERSION)).read_bytes()
+        self.assertEqual(ARCHIVE, "lecture-atlas-0.3.0-linux-x86_64.tar.gz")
+        digest, manifest = archive.verify_assets(first, FIXVER)
+        raw = (first / ARCHIVE).read_bytes()
         self.assertEqual(raw[4:8], b"\0\0\0\0", "the gzip header must not carry a build time")
-        with tarfile.open(first / archive.archive_name(VERSION)) as tar:
+        self.assertEqual(manifest["archive"], {"name": ARCHIVE, "size": len(raw), "sha256": digest})
+        self.assertEqual(manifest["target"], "linux-x86_64")
+        with tarfile.open(first / ARCHIVE) as tar:
             names = [m.name for m in tar.getmembers()]
             self.assertEqual({m.mtime for m in tar.getmembers()}, {1767323045})
             self.assertEqual({(m.uid, m.gid) for m in tar.getmembers()}, {(0, 0)})
-        top = f"lecture-atlas-{VERSION}/"
+        top = f"lecture-atlas-{FIXVER}/"
         self.assertEqual(names, sorted(names))
         self.assertIn(top + "lecture_atlas/samples/history.wav", names)
         self.assertIn(top + "MANIFEST.json", names)
         self.assertFalse([n for n in names if "/tests/" in n or "/.github/" in n or "/tools/" in n])
-        modes = {m["path"]: m["mode"] for m in json.loads((first / "MANIFEST.json").read_text())["files"]}
+        modes = {m["path"]: m["mode"] for m in manifest["files"]}
         self.assertEqual(modes["setup-asr"], "0755")
         self.assertEqual(modes["lecture_atlas/__main__.py"], "0644")
 
-    def test_refuses_dirty_tree_weights_oversize_and_missing_files(self):
+    def refused(self, pattern, **changes):
         out = self.tmp / "out"
+        with self.assertRaisesRegex(archive.ArchiveError, pattern):
+            archive.build(self.repo, out, FIXVER)
+        self.assertFalse((out / ARCHIVE).exists())
+
+    def test_refuses_dirty_tree(self):
         (self.repo / "README.md").write_text("changed\n")
-        with self.assertRaisesRegex(archive.ArchiveError, "not clean"):
-            archive.build(self.repo, out, VERSION)
-        git(self.repo, "checkout", "README.md")
+        self.refused("not clean")
 
-        weights = self.repo / "lecture_atlas/gemma.gguf"
-        weights.write_bytes(b"GGUF")
+    def test_refuses_unlisted_files_under_the_app_folder(self):
+        # A weight, a credential and a personal recording must not ride along.
+        for rel, data in (
+            ("lecture_atlas/gemma.gguf", b"GGUF"),
+            ("lecture_atlas/token.json", b"{}"),
+            ("lecture_atlas/samples/personal.wav", b"RIFF"),
+            ("lecture_atlas/web/secret.js", b"x"),
+            ("lecture_atlas/sub/extra.py", b"x"),
+        ):
+            with self.subTest(rel):
+                path = self.repo / rel
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(data)
+                commit_all(self.repo)
+                self.refused("not an allowed file")
+                git(self.repo, "rm", "-q", "-f", rel)
+                git(self.repo, "commit", "-q", "-m", "drop")
+
+    def test_refuses_oversize_missing_and_wrong_mode_files(self):
+        (self.repo / "lecture_atlas/big.py").write_bytes(b"#" * (archive.MAX_FILE + 1))
         commit_all(self.repo)
-        with self.assertRaisesRegex(archive.ArchiveError, "allowed file type"):
-            archive.build(self.repo, out, VERSION)
-        git(self.repo, "rm", "-q", "-f", "lecture_atlas/gemma.gguf")
-
-        big = self.repo / "lecture_atlas/samples/big.wav"
-        big.write_bytes(b"\0" * (archive.MAX_FILE + 1))
-        commit_all(self.repo)
-        with self.assertRaisesRegex(archive.ArchiveError, "limit"):
-            archive.build(self.repo, out, VERSION)
-        git(self.repo, "rm", "-q", "-f", "lecture_atlas/samples/big.wav")
-
+        self.refused("limit")
+        git(self.repo, "rm", "-q", "-f", "lecture_atlas/big.py")
+        git(self.repo, "commit", "-q", "-m", "drop")
+        os.chmod(self.repo / "setup-asr", 0o644)
+        git(self.repo, "update-index", "--chmod=-x", "setup-asr")
+        git(self.repo, "commit", "-q", "-m", "mode")
+        self.refused("setup-asr must be a regular file with mode 755")
+        os.chmod(self.repo / "setup-asr", 0o755)
+        git(self.repo, "update-index", "--chmod=+x", "setup-asr")
+        git(self.repo, "commit", "-q", "-m", "mode back")
         git(self.repo, "rm", "-q", "lecture_atlas/samples/math.wav")
         git(self.repo, "commit", "-q", "-m", "drop")
-        with self.assertRaisesRegex(archive.ArchiveError, "math.wav"):
-            archive.build(self.repo, out, VERSION)
-        self.assertFalse((out / archive.archive_name(VERSION)).exists())
+        self.refused("math.wav")
 
     def test_extract_refuses_escaping_paths_and_links(self):
         for member in ("../evil", "/abs", "top/../../evil", "other/file"):
@@ -150,21 +206,33 @@ class ArchiveTests(TempCase):
 
     def test_verify_assets_rejects_missing_and_altered_assets(self):
         assets = self.tmp / "dist"
-        archive.build(self.repo, assets, VERSION)
-        for name in (archive.archive_name(VERSION), "MANIFEST.json", "SHA256SUMS"):
+        archive.build(self.repo, assets, FIXVER)
+        for name in (ARCHIVE, "MANIFEST.json", "SHA256SUMS"):
             with self.subTest(missing=name):
                 broken = self.tmp / f"no-{name}"
                 shutil.copytree(assets, broken)
                 (broken / name).unlink()
                 with self.assertRaisesRegex(archive.ArchiveError, "missing release asset"):
-                    archive.verify_assets(broken, VERSION)
+                    archive.verify_assets(broken, FIXVER)
         altered = self.tmp / "altered"
         shutil.copytree(assets, altered)
-        (altered / archive.archive_name(VERSION)).write_bytes(b"not an archive")
+        (altered / ARCHIVE).write_bytes(b"not an archive")
         with self.assertRaisesRegex(archive.ArchiveError, "does not match SHA256SUMS"):
-            archive.verify_assets(altered, VERSION)
+            archive.verify_assets(altered, FIXVER)
         with self.assertRaisesRegex(archive.ArchiveError, "missing release asset"):
             archive.verify_assets(assets, "9.9.9")
+
+    def test_verify_assets_rejects_a_manifest_that_describes_other_bytes(self):
+        assets = self.tmp / "dist"
+        archive.build(self.repo, assets, FIXVER)
+        manifest = json.loads((assets / "MANIFEST.json").read_text())
+        manifest["archive"]["sha256"] = "0" * 64
+        (assets / "MANIFEST.json").write_text(json.dumps(manifest))
+        digest = hashlib.sha256((assets / "MANIFEST.json").read_bytes()).hexdigest()
+        lines = (assets / "SHA256SUMS").read_text().splitlines()
+        (assets / "SHA256SUMS").write_text(f"{lines[0]}\n{digest}  MANIFEST.json\n")
+        with self.assertRaisesRegex(archive.ArchiveError, "does not describe this archive"):
+            archive.verify_assets(assets, FIXVER)
 
 
 class VersionTests(TempCase):
@@ -183,22 +251,22 @@ class VersionTests(TempCase):
     def test_real_metadata_agrees_and_matching_tag_passes(self):
         self.assertEqual(versions.check_versions(ROOT), [])
         self.assertEqual(versions.check_versions(ROOT, f"v{VERSION}"), [])
+        self.assertEqual(versions.check_versions(self.repo, f"v{FIXVER}"), [])
 
     def test_rejects_incorrect_versions(self):
         cases = {
-            "pyproject differs": dict(pyproject="0.1.1"),
-            "package differs": dict(init="0.2.0"),
+            "pyproject differs": dict(pyproject="0.3.1"),
+            "package differs": dict(init="0.4.0"),
             "not semver": dict(pyproject="1.0", init="1.0"),
-            "no changelog entry": dict(pyproject="0.1.1", init="0.1.1"),
+            "no changelog entry": dict(pyproject="0.3.1", init="0.3.1"),
         }
         for name, kwargs in cases.items():
             with self.subTest(name):
-                shutil.rmtree(self.repo)
-                self.repo = make_repo(self.tmp / f"r-{name.replace(' ', '-')}")
                 self.set_versions(**kwargs)
                 self.assertTrue(versions.check_versions(self.repo), name)
-        self.assertTrue(versions.check_versions(ROOT, f"v{VERSION}.1"))
-        self.assertTrue(versions.check_versions(ROOT, VERSION))
+                git(self.repo, "checkout", "-q", ".")
+        self.assertTrue(versions.check_versions(self.repo, f"v{FIXVER}.1"))
+        self.assertTrue(versions.check_versions(self.repo, FIXVER))
 
     def changelog(self, new, new_body, old="0.1.0", old_body="### Added\n\n- First.\n"):
         return (
@@ -229,6 +297,11 @@ class VersionTests(TempCase):
         )
         self.assertIn("major", " ".join(versions.check_versions(self.repo)))
 
+    def test_pending_notes_are_not_a_release_entry(self):
+        sections = versions.changelog_sections((self.repo / "CHANGELOG.md").read_text())
+        self.assertEqual([s[0] for s in sections], [FIXVER, "0.2.0"])
+        self.assertNotIn("Pending work", versions.release_notes(self.repo, FIXVER))
+
 
 class WorkflowTests(unittest.TestCase):
     # Intent: pin actions, contents read, separate authorized publisher, timeouts, short retention,
@@ -239,13 +312,13 @@ class WorkflowTests(unittest.TestCase):
             for p in (ROOT / ".github/workflows").glob("*.yml")
         }
 
-    def test_real_workflows_pass_and_release_is_manual_with_a_gated_publisher(self):
+    def test_real_workflows_pass_and_release_is_manual_with_gated_writers(self):
         self.assertEqual(workflows.check_all(ROOT), [])
-        docs = self.docs()
-        self.assertEqual(set(docs["release.yml"]["on"] if "on" in docs["release.yml"] else docs["release.yml"][True]), {"workflow_dispatch"})
-        jobs = docs["release.yml"]["jobs"]
-        self.assertEqual([j for j, v in jobs.items() if v.get("permissions")], ["publish"])
-        self.assertEqual(jobs["publish"]["environment"], "release")
+        release_doc = self.docs()["release.yml"]
+        self.assertEqual(set(release_doc.get("on", release_doc.get(True))), {"workflow_dispatch"})
+        jobs = release_doc["jobs"]
+        self.assertEqual([j for j, v in jobs.items() if v.get("permissions")], ["stage", "publish"])
+        self.assertEqual((jobs["stage"]["environment"], jobs["publish"]["environment"]), ("release", "release-publish"))
 
     def test_rejects_unsafe_workflows(self):
         ci, rel = self.docs()["ci.yml"], self.docs()["release.yml"]
@@ -265,6 +338,7 @@ class WorkflowTests(unittest.TestCase):
             "workflow_run": ("ci.yml", mutate(ci, lambda d: d.__setitem__("on", {"workflow_run": {}}))),
             "broad permissions": ("ci.yml", mutate(ci, lambda d: d.__setitem__("permissions", "write-all"))),
             "write in a check job": ("ci.yml", mutate(ci, lambda d: d["jobs"]["checks"].__setitem__("permissions", {"contents": "write"}))),
+            "environment in a check job": ("ci.yml", mutate(ci, lambda d: d["jobs"]["checks"].__setitem__("environment", "release"))),
             "no timeout": ("ci.yml", mutate(ci, lambda d: d["jobs"]["checks"].pop("timeout-minutes"))),
             "floating runner": ("ci.yml", mutate(ci, lambda d: d["jobs"]["checks"].__setitem__("runs-on", "ubuntu-latest"))),
             "credentials persisted": ("ci.yml", mutate(ci, lambda d: step(d)["with"].__setitem__("persist-credentials", True))),
@@ -273,13 +347,34 @@ class WorkflowTests(unittest.TestCase):
             "secrets in checks": ("ci.yml", mutate(ci, lambda d: step(d, index=2)["env"].__setitem__("T", "${{ secrets.TOKEN }}"))),
             "release on push": ("release.yml", mutate(rel, lambda d: d.__setitem__("on", {"push": {"tags": ["v*"]}}))),
             "release on dispatch and push": ("release.yml", mutate(rel, lambda d: d.__setitem__("on", {"workflow_dispatch": None, "push": None}))),
-            "publisher without approval gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].pop("environment"))),
-            "publisher without needs": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].pop("needs"))),
+            "stage without environment": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].pop("environment"))),
+            "stage with a made-up environment": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].__setitem__("environment", "anything"))),
+            "publish reusing the stage approval": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].__setitem__("environment", "release"))),
+            "publish without needs": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].pop("needs"))),
+            "publish needing the wrong job": ("release.yml", mutate(rel, lambda d: d["jobs"]["publish"].__setitem__("needs", "verify"))),
+            "writer without a digest and protection gate": ("release.yml", mutate(rel, lambda d: d["jobs"]["stage"].pop("if"))),
             "verify job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify"].__setitem__("permissions", {"contents": "write"}))),
+            "post-publication job can write": ("release.yml", mutate(rel, lambda d: d["jobs"]["verify-published"].__setitem__("permissions", {"contents": "write"}))),
         }
         for name, (file, doc) in cases.items():
             with self.subTest(name):
                 self.assertTrue(workflows.check_workflow(file, doc), name)
+
+    def test_every_workflow_file_is_checked_and_only_release_yml_is_privileged(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / ".github/workflows"
+            folder.mkdir(parents=True)
+            shutil.copy(ROOT / ".github/workflows/ci.yml", folder / "ci.yml")
+            self.assertEqual(workflows.check_all(Path(tmp)), [])
+            rogue = (ROOT / ".github/workflows/release.yml").read_text()
+            for name in ("rogue.yaml", "my-release.yml"):
+                shutil.copy(ROOT / ".github/workflows/release.yml", folder / name)
+                self.assertTrue(workflows.check_all(Path(tmp)), name)
+                (folder / name).unlink()
+            (folder / "unpinned.yaml").write_text(
+                rogue.replace("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v4")
+            )
+            self.assertTrue(any("unpinned.yaml" in e for e in workflows.check_all(Path(tmp))))
 
 
 class FakeGh:
@@ -287,175 +382,309 @@ class FakeGh:
 
     WRITES = ("release create", "release edit")
 
-    def __init__(self, tags=(), mutable=False, tamper=False, tag_error=None, commit="c" * 40):
-        self.tags, self.calls, self.assets, self.draft = set(tags), [], {}, None
-        self.mutable, self.tamper, self.tag_error, self.commit = mutable, tamper, tag_error, commit
+    def __init__(self, commit, tags=(), private=True, mutable=False, tamper=False, tag_error=None,
+                 main="identical", signed=True, releases=()):
+        self.commit, self.private, self.mutable, self.tamper = commit, private, mutable, tamper
+        self.tag_error, self.main, self.signed = tag_error, main, signed
+        self.tags = {t: commit for t in tags}
+        self.releases = list(releases)  # {"tag", "draft", "target", "assets", "notes"}
+        self.calls = []
 
     @property
     def writes(self):
         return [c for c in self.calls if " ".join(c[:2]) in self.WRITES]
 
+    def release(self, tag):
+        return next(r for r in self.releases if r["tag"] == tag)
+
     def __call__(self, args):
         self.calls.append(args)
+        verb = args[:2]
+        if args[0] == "api" and args[1] == f"repos/{REPO}":
+            return 0, json.dumps({"private": self.private}), ""
         if args[0] == "api" and "/git/ref/tags/" in args[1]:
             tag = args[1].rsplit("/", 1)[1]
             if self.tag_error:
                 return 1, "", self.tag_error
             if tag in self.tags:
-                return 0, json.dumps({"object": {"sha": self.commit}}), ""
+                return 0, json.dumps({"object": {"sha": self.tags[tag]}}), ""
             return 1, "", "gh: Not Found (HTTP 404)"
-        if args[:2] == ["release", "create"]:
-            self.tag = args[2]
-            self.assets = {Path(a).name: Path(a).read_bytes() for a in args[3 : args.index("--repo")]}
-            self.draft = True
-            self.target = args[args.index("--target") + 1]
-            return 0, "", ""
-        if args[:2] == ["release", "edit"]:
-            self.draft = False
-            self.tags.add(self.tag)
-            self.commit = self.target
-            return 0, "", ""
+        if args[:2] == ["api", "--paginate"]:
+            tag = re.search(r'tag_name == "([^"]+)"', args[4]).group(1)
+            found = [r for r in self.releases if r["tag"] == tag]
+            if "@tsv" in args[4]:
+                return 0, "".join(f"7\t{str(r['draft']).lower()}\t{r['target']}\n" for r in found), ""
+            return 0, "".join(("draft" if r["draft"] else "published") + "\n" for r in found), ""
+        if args[0] == "api" and "/compare/" in args[1]:
+            return 0, self.main + "\n", ""
         if args[0] == "api" and "/releases/tags/" in args[1]:
-            return 0, json.dumps({"draft": bool(self.draft), "immutable": not self.mutable}), ""
-        if args[:2] == ["release", "download"]:
+            r = self.release(args[1].rsplit("/", 1)[1])
+            return 0, json.dumps({"draft": r["draft"], "immutable": not self.mutable}), ""
+        if verb == ["release", "create"]:
+            assets = {Path(a).name: Path(a).read_bytes() for a in args[3 : args.index("--repo")]}
+            self.releases.append({
+                "tag": args[2], "draft": True, "assets": assets,
+                "target": args[args.index("--target") + 1],
+                "notes": Path(args[args.index("--notes-file") + 1]).read_text(),
+            })
+            return 0, "", ""
+        if verb == ["release", "edit"]:
+            r = self.release(args[2])
+            r["draft"] = False
+            self.tags[args[2]] = r["target"]
+            return 0, "", ""
+        if verb == ["release", "download"]:
             directory = Path(args[args.index("--dir") + 1])
-            for name, data in self.assets.items():
+            for name, data in self.release(args[2])["assets"].items():
                 if self.tamper and name.endswith(".tar.gz"):
                     data = data + b"x"
                 (directory / name).write_bytes(data)
             return 0, "", ""
+        if verb[0] == "release" and verb[1] in ("verify", "verify-asset"):
+            return (0, "", "") if self.signed else (1, "", "no valid attestation")
         raise AssertionError(f"unexpected gh call {args}")
 
 
 class ReleaseTests(TempCase):
     # Intent: prove rejection of incorrect versions, missing assets, reused tags, untrusted writes
-    # and publication without approval; rehearse without publishing.
+    # and publication without approval; rehearse without publishing; draft checked before a second
+    # approval; verification after publication of privacy, signatures and the approved bytes.
     def setUp(self):
         super().setUp()
         changelog = self.repo / "CHANGELOG.md"
-        changelog.write_text(changelog.read_text().replace("- Unreleased", "- 2026-01-03"))
-        commit_all(self.repo)
+        self.assertIn("[0.3.0] - 2026-01-03", changelog.read_text())
         self.assets = self.tmp / "dist"
-        archive.build(self.repo, self.assets, VERSION)
-        self.digest = archive.verify_assets(self.assets, VERSION)[0]
+        archive.build(self.repo, self.assets, FIXVER)
+        self.digest, self.manifest = archive.verify_assets(self.assets, FIXVER)
+        self.commit = head(self.repo)
         self.args = dict(
-            root=self.repo, version=VERSION, assets=self.assets,
-            event="workflow_dispatch", ref="refs/heads/main", repo="example/lecture-atlas",
+            root=self.repo, version=FIXVER, assets=self.assets, event="workflow_dispatch",
+            ref="refs/heads/main", repo=REPO, commit=self.commit,
         )
+        self.approval = dict(approved_sha256=self.digest, immutability_confirmed=True)
 
-    def preflight(self, gh, **override):
-        return release.preflight(gh=gh, **{**self.args, **override})
+    def gh(self, **kwargs):
+        return FakeGh(self.commit, **kwargs)
+
+    def stage(self, gh, **override):
+        return release.stage(**{**self.args, **self.approval, **override}, gh=gh)
+
+    def publish(self, gh, **override):
+        return release.publish(**{**self.args, **self.approval, **override}, gh=gh)
 
     def test_rehearsal_passes_guards_and_never_writes(self):
-        gh = FakeGh()
-        digest, manifest = self.preflight(gh)
+        gh = self.gh()
+        digest, _manifest = release.preflight(gh=gh, **self.args)
         self.assertEqual(digest, self.digest)
         self.assertEqual(gh.writes, [])
 
-    def test_publication_is_refused_without_approval_and_writes_nothing(self):
+    def test_staging_is_refused_without_approval_and_writes_nothing(self):
         cases = {
-            "no approval": ("", True),
-            "malformed approval": ("abc", True),
-            "approval for other bytes": ("0" * 64, True),
-            "immutability unconfirmed": (self.digest, False),
+            "no approval": dict(approved_sha256=""),
+            "malformed approval": dict(approved_sha256="abc"),
+            "approval for other bytes": dict(approved_sha256="0" * 64),
+            "immutability unconfirmed": dict(immutability_confirmed=False),
         }
-        for name, (approved, immutable) in cases.items():
+        for name, change in cases.items():
             with self.subTest(name):
-                gh = FakeGh()
+                gh = self.gh()
                 with self.assertRaises(release.Refused):
-                    release.publish(approved_sha256=approved, immutability_confirmed=immutable, gh=gh, **self.args)
+                    self.stage(gh, **change)
                 self.assertEqual(gh.writes, [], name)
 
-    def test_unreleased_changelog_blocks_publication(self):
-        gh = FakeGh()
+    def test_unreleased_changelog_blocks_staging(self):
+        gh = self.gh()
         path = self.repo / "CHANGELOG.md"
-        path.write_text(path.read_text().replace("- 2026-01-03", "- Unreleased"))
+        path.write_text(path.read_text().replace("[0.3.0] - 2026-01-03", "[0.3.0] - Unreleased"))
         with self.assertRaisesRegex(release.Refused, "Unreleased"):
-            release.publish(approved_sha256=self.digest, immutability_confirmed=True, gh=gh, **self.args)
+            self.stage(gh)
         self.assertEqual(gh.writes, [])
 
-    def test_untrusted_events_and_refs_are_refused(self):
+    def test_untrusted_events_and_refs_are_refused_before_any_call(self):
         for override in (
             dict(event="pull_request"), dict(event="push"), dict(event="pull_request_target"),
-            dict(ref="refs/pull/7/merge"), dict(ref="refs/heads/feature"), dict(ref="refs/tags/v0.1.0"),
+            dict(ref="refs/pull/7/merge"), dict(ref="refs/heads/feature"), dict(ref="refs/tags/v0.3.0"),
         ):
             with self.subTest(override):
-                gh = FakeGh()
+                gh = self.gh()
                 with self.assertRaises(release.Refused):
-                    release.publish(approved_sha256=self.digest, immutability_confirmed=True, gh=gh, **{**self.args, **override})
+                    self.stage(gh, **override)
                 self.assertEqual(gh.calls, [])
 
     def test_incorrect_version_is_refused(self):
-        for version in ("9.9.9", "0.1", "v0.1.0"):
+        for version in ("9.9.9", "0.3", "v0.3.0"):
             with self.subTest(version):
                 with self.assertRaises(release.Refused):
-                    self.preflight(FakeGh(), version=version)
+                    release.preflight(gh=self.gh(), **{**self.args, "version": version})
 
     def test_missing_asset_is_refused(self):
         (self.assets / "SHA256SUMS").unlink()
         with self.assertRaisesRegex(release.Refused, "SHA256SUMS"):
-            self.preflight(FakeGh())
+            release.preflight(gh=self.gh(), **self.args)
 
-    def test_reused_or_unverifiable_tag_is_refused(self):
-        with self.assertRaisesRegex(release.Refused, "already exists"):
-            self.preflight(FakeGh(tags={f"v{VERSION}"}))
-        with self.assertRaisesRegex(release.Refused, "cannot verify"):
-            self.preflight(FakeGh(tag_error="gh: HTTP 502"))
-
-    def test_approved_publication_publishes_exactly_the_tested_bytes(self):
-        digest, manifest = archive.verify_assets(self.assets, VERSION)
-        gh = FakeGh()
-        got = release.publish(approved_sha256=digest, immutability_confirmed=True, gh=gh, **self.args)
-        self.assertEqual(got, digest)
-        self.assertEqual([c[1] for c in gh.writes], ["create", "edit"])
-        create = gh.writes[0]
-        self.assertIn("--draft", create)
-        self.assertEqual(create[create.index("--target") + 1], manifest["commit"])
-        self.assertEqual(hashlib.sha256(gh.assets[archive.archive_name(VERSION)]).hexdigest(), digest)
-        # A second attempt for the same version is a reused tag.
-        with self.assertRaisesRegex(release.Refused, "already exists"):
-            release.publish(approved_sha256=digest, immutability_confirmed=True, gh=gh, **self.args)
-
-    def test_post_publication_verification_rejects_tampering_and_mutable_releases(self):
-        gh = FakeGh(commit="d" * 40)
-        gh.tag, gh.target, gh.draft = f"v{VERSION}", "d" * 40, False
-        gh.tags.add(gh.tag)
-        gh.assets = {n.name: n.read_bytes() for n in self.assets.iterdir()}
-        release.verify_published(VERSION, "example/lecture-atlas", self.digest, "d" * 40, gh)
-        for name, bad, commit, digest in (
-            ("tampered", FakeGh(tamper=True), "d" * 40, self.digest),
-            ("mutable", FakeGh(mutable=True), "d" * 40, self.digest),
-            ("wrong commit", FakeGh(), "e" * 40, self.digest),
-            ("other bytes", FakeGh(), "d" * 40, "0" * 64),
+    def test_reused_tag_existing_release_and_unverifiable_state_are_refused(self):
+        draft = dict(tag=f"v{FIXVER}", draft=True, target=self.commit, assets={}, notes="")
+        for name, gh, pattern in (
+            ("tag exists", self.gh(tags={f"v{FIXVER}"}), "already exists"),
+            ("draft exists", self.gh(releases=[draft]), "existing releases"),
+            ("published release exists", self.gh(releases=[{**draft, "draft": False}]), "existing releases"),
+            ("tag lookup fails", self.gh(tag_error="gh: HTTP 502"), "cannot verify"),
         ):
             with self.subTest(name):
-                bad.tag, bad.target, bad.draft, bad.commit = f"v{VERSION}", "d" * 40, False, "d" * 40
-                bad.tags.add(bad.tag)
-                bad.assets = dict(gh.assets)
-                with self.assertRaises((release.Refused, archive.ArchiveError)):
-                    release.verify_published(VERSION, "example/lecture-atlas", digest, commit, bad)
+                with self.assertRaisesRegex(release.Refused, pattern):
+                    release.preflight(gh=gh, **self.args)
 
-    def test_rehearsal_script_end_to_end_with_recording_gh(self):
+    def test_remote_must_be_private_and_the_commit_on_main(self):
+        with self.assertRaisesRegex(release.Refused, "not confirmed private"):
+            release.preflight(gh=self.gh(private=False), **self.args)
+        for status in ("behind", "diverged"):
+            with self.subTest(status):
+                with self.assertRaisesRegex(release.Refused, "not on main"):
+                    release.preflight(gh=self.gh(main=status), **self.args)
+
+    def test_one_commit_is_bound_across_checkout_archive_and_target(self):
+        other = "f" * 40
+        for override, pattern in (
+            (dict(commit=other), "not the commit being released"),
+            (dict(commit="abc123"), "40-character"),
+        ):
+            with self.subTest(override):
+                with self.assertRaisesRegex(release.Refused, pattern):
+                    release.preflight(gh=self.gh(), **{**self.args, **override})
+        # A checkout that moved after the archive was built no longer matches the archive.
+        (self.repo / "README.md").write_text("later\n")
+        commit_all(self.repo)
+        with self.assertRaisesRegex(release.Refused, "different commit"):
+            release.preflight(gh=self.gh(), **{**self.args, "commit": head(self.repo)})
+
+    def test_staging_creates_only_a_draft_with_the_tested_bytes_and_full_notes(self):
+        gh = self.gh()
+        fingerprints = self.stage(gh)
+        self.assertEqual([c[1] for c in gh.writes], ["create"])
+        create = gh.writes[0]
+        self.assertIn("--draft", create)
+        self.assertEqual(create[create.index("--target") + 1], self.commit)
+        draft = gh.release(f"v{FIXVER}")
+        self.assertTrue(draft["draft"])
+        self.assertNotIn(f"v{FIXVER}", gh.tags)
+        self.assertEqual(fingerprints[ARCHIVE], self.digest)
+        self.assertEqual(fingerprints["target"], self.commit)
+        for fact in (self.commit, self.digest, "Prerequisites", "Rollback", "Migration", "tools/check.sh", "Fixture feature"):
+            self.assertIn(fact, draft["notes"])
+        self.assertNotIn("Pending work", draft["notes"])
+
+    def test_publishing_needs_the_staged_draft_and_locks_exactly_it(self):
+        gh = self.gh()
+        with self.assertRaisesRegex(release.Refused, "existing releases"):
+            self.publish(gh)  # nothing staged
+        self.assertEqual(gh.writes, [])
+        self.stage(gh)
+        before = len(gh.calls)
+        self.publish(gh)
+        self.assertEqual([c[1] for c in gh.calls[before:] if c[0] == "release" and c[1] == "edit"], ["edit"])
+        self.assertFalse(gh.release(f"v{FIXVER}")["draft"])
+        self.assertEqual(gh.tags[f"v{FIXVER}"], self.commit)
+        with self.assertRaisesRegex(release.Refused, "already exists"):
+            self.publish(gh)
+
+    def test_publishing_refuses_a_draft_that_changed_after_staging(self):
+        for name, change, pattern in (
+            ("tampered asset", lambda r: r["assets"].__setitem__(ARCHIVE, r["assets"][ARCHIVE] + b"x"), "not the approved release"),
+            ("extra asset", lambda r: r["assets"].__setitem__("extra.bin", b"x"), "unexpected assets"),
+            ("other target", lambda r: r.__setitem__("target", "e" * 40), "not a draft targeting"),
+        ):
+            with self.subTest(name):
+                gh = self.gh()
+                self.stage(gh)
+                change(gh.release(f"v{FIXVER}"))
+                with self.assertRaisesRegex(release.Refused, pattern):
+                    self.publish(gh)
+                self.assertEqual([c for c in gh.calls if c[:2] == ["release", "edit"]], [])
+
+    def published(self, **kwargs):
+        gh = self.gh(**kwargs)
+        self.stage(gh)
+        self.publish(gh)
+        gh.calls.clear()
+        return gh
+
+    def verify(self, gh, **override):
+        arguments = dict(version=FIXVER, repo=REPO, approved_sha256=self.digest, commit=self.commit)
+        release.verify_published(**{**arguments, **override}, gh=gh)
+
+    def test_post_publication_verification_accepts_the_approved_release(self):
+        gh = self.published()
+        keep = self.tmp / "kept"
+        self.verify(gh, keep=keep)
+        self.assertEqual(sorted(p.name for p in keep.iterdir()), sorted([ARCHIVE, "MANIFEST.json", "SHA256SUMS"]))
+        verified = [c for c in gh.calls if c[:2] == ["release", "verify-asset"]]
+        self.assertEqual(len(verified), 3)
+        self.assertIn(["release", "verify", f"v{FIXVER}", "--repo", REPO], gh.calls)
+
+    def test_post_publication_verification_rejects_untrusted_releases(self):
+        cases = {
+            "tampered download": (dict(tamper=True), {}),
+            "mutable release": (dict(mutable=True), {}),
+            "unsigned": (dict(signed=False), {}),
+            "public repository": (dict(private=False), {}),
+            "other approved bytes": ({}, dict(approved_sha256="0" * 64)),
+            "tag at another commit": ({}, dict(commit="e" * 40)),
+        }
+        for name, (state, override) in cases.items():
+            with self.subTest(name):
+                gh = self.published()
+                for key, value in state.items():
+                    setattr(gh, key, value)
+                with self.assertRaises((release.Refused, archive.ArchiveError)):
+                    self.verify(gh, **override)
+
+    def test_rehearsal_cli_end_to_end_with_recording_gh(self):
         log = self.tmp / "gh.log"
         env = {**os.environ, "FAKE_GH_LOG": str(log), "PATH": f"{ROOT / 'tests/standin'}:{os.environ['PATH']}"}
-        common = [
-            sys.executable, str(ROOT / "tools/release.py"), "--version", VERSION,
-        ]
-        argv = ["--repo", "example/lecture-atlas", "--assets", str(self.assets),
-                "--event", "workflow_dispatch", "--ref", "refs/heads/main"]
-        ok = subprocess.run([*common[:2], "preflight", *common[2:], *argv], env=env, capture_output=True, text=True)
+        tool = [sys.executable, str(self.repo / "tools/release.py")]
+        argv = ["--version", FIXVER, "--repo", REPO, "--assets", str(self.assets),
+                "--event", "workflow_dispatch", "--ref", "refs/heads/main", "--commit", self.commit]
+
+        def run(command, **extra):
+            return subprocess.run([*tool, command, *argv], env={**env, **extra}, capture_output=True, text=True)
+
+        ok = run("preflight")
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn(self.digest, ok.stdout)
-        refused = subprocess.run([*common[:2], "publish", *common[2:], *argv], env=env, capture_output=True, text=True)
+        refused = run("stage")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("approved archive sha256", refused.stderr)
-        reused = subprocess.run(
-            [*common[:2], "preflight", *common[2:], *argv],
-            env={**env, "FAKE_GH_TAGS": f"v{VERSION}"}, capture_output=True, text=True,
-        )
+        reused = run("preflight", FAKE_GH_TAGS=f"v{FIXVER}")
         self.assertEqual(reused.returncode, 1)
         self.assertIn("already exists", reused.stderr)
         self.assertNotRegex(log.read_text(), r"(?m)^release ")
+
+    def test_release_notes_carry_details_and_exclude_pending_changes(self):
+        notes = release.compose_notes(self.repo, FIXVER, self.manifest)
+        self.assertIn("Fixture feature", notes)
+        self.assertIn(self.manifest["archive"]["sha256"], notes)
+        self.assertNotIn("Pending work", notes)
+
+
+class NetGuardTests(unittest.TestCase):
+    # Intent: the approved loopback-only gate for tests.
+    def run_python(self, code):
+        env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT / "tools/netguard")}
+        return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+
+    def test_outside_addresses_and_names_are_refused_loopback_works(self):
+        for target in ("('192.0.2.1', 80)", "('203.0.113.9', 443)", "('example.com', 80)"):
+            with self.subTest(target):
+                result = self.run_python(
+                    f"import socket\ntry:\n socket.create_connection({target}, 1)\nexcept (OSError, ConnectionRefusedError) as e:\n print(e)\n raise SystemExit(0)\nraise SystemExit(3)"
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("netguard", result.stdout)
+        result = self.run_python(
+            "import socket\ns=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
+            "c=socket.create_connection(s.getsockname(),2);print('connected')"
+        )
+        self.assertIn("connected", result.stdout, result.stderr)
 
 
 if __name__ == "__main__":

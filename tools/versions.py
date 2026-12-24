@@ -5,6 +5,7 @@ import tomllib
 from pathlib import Path
 
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+PENDING = re.compile(r"^## \[Unreleased\]\s*$", re.MULTILINE)
 HEADING = re.compile(r"^## \[([^\]]+)\] - (Unreleased|\d{4}-\d{2}-\d{2})\s*$", re.MULTILINE)
 
 
@@ -15,7 +16,12 @@ def parse(version: str) -> tuple[int, int, int]:
 
 
 def changelog_sections(text: str) -> list[tuple[str, str, str]]:
-    """(version, date or 'Unreleased', body) from newest to oldest."""
+    """(version, date or 'Unreleased', body) from newest to oldest; pending notes are excluded."""
+    pending = PENDING.search(text)
+    if pending:
+        # Pending changes belong to no release; they must not leak into a release entry.
+        end = text.find("\n## [", pending.end())
+        text = text[: pending.start()] + (text[end + 1 :] if end != -1 else "")
     found = list(HEADING.finditer(text))
     return [
         (m.group(1), m.group(2), text[m.end() : found[i + 1].start() if i + 1 < len(found) else None])

@@ -10,7 +10,9 @@ INJECTION = re.compile(r"\$\{\{[^}]*\bgithub\.(event|head_ref)\b")
 SAFE_TRIGGERS = {"pull_request", "push", "workflow_dispatch"}
 MAX_TIMEOUT = 30
 MAX_RETENTION = 7
-PUBLISHER = "publish"
+RELEASE_FILE = "release.yml"
+# job -> (environment that gates it, job it must depend on)
+WRITERS = {"stage": ("release", "verify"), "publish": ("release-publish", "stage")}
 
 
 def check_workflow(name: str, doc: dict) -> list[str]:
@@ -21,7 +23,7 @@ def check_workflow(name: str, doc: dict) -> list[str]:
 
     triggers = doc.get("on", doc.get(True))
     triggers = set(triggers) if isinstance(triggers, (dict, list)) else {triggers}
-    release = name.endswith("release.yml")
+    release = name == RELEASE_FILE
     if release and triggers != {"workflow_dispatch"}:
         err("a release workflow must run only on manual workflow_dispatch")
     if not release and not triggers <= SAFE_TRIGGERS:
@@ -41,16 +43,20 @@ def check_workflow(name: str, doc: dict) -> list[str]:
         if job.get("runs-on") != "ubuntu-24.04":
             err(f"{where} must run on the pinned runner ubuntu-24.04")
         perms = job.get("permissions")
+        gate = WRITERS.get(job_id) if release else None
         if perms is not None and perms != {"contents": "read"}:
-            if not (release and job_id == PUBLISHER and perms == {"contents": "write"}):
-                err(f"{where} may not hold {perms}; only the release {PUBLISHER} job may write contents")
-        if release and job_id == PUBLISHER:
-            if not job.get("environment"):
-                err(f"{where} writes releases and needs an approval-gated environment")
-            if not job.get("needs"):
-                err(f"{where} must depend on the job that tested the bytes")
-        elif "environment" in job and not release:
-            err(f"{where} may not use an environment in a check workflow")
+            if not (gate and perms == {"contents": "write"}):
+                err(f"{where} may not hold {perms}; only the release stage and publish jobs may write")
+        if gate:
+            environment, needs = gate
+            if job.get("environment") != environment:
+                err(f"{where} writes releases and needs the {environment} approval environment")
+            if needs not in ([job.get("needs")] if isinstance(job.get("needs"), str) else job.get("needs") or []):
+                err(f"{where} must depend on {needs}")
+            if "inputs.approved_sha256" not in str(job.get("if", "")) or "vars." not in str(job.get("if", "")):
+                err(f"{where} must run only with an approved digest and confirmed environment protection")
+        elif "environment" in job:
+            err(f"{where} may not use an environment")
         for step in job.get("steps") or []:
             uses = step.get("uses")
             if uses and not uses.startswith("./") and not PINNED.fullmatch(uses):
@@ -68,7 +74,8 @@ def check_workflow(name: str, doc: dict) -> list[str]:
 
 
 def check_all(root: Path) -> list[str]:
-    files = sorted((root / ".github/workflows").glob("*.yml"))
+    folder = root / ".github/workflows"
+    files = sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")])
     if not files:
         return ["no workflows found"]
     errors = []
