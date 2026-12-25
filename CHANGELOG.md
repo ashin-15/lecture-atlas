@@ -27,6 +27,7 @@ approved.
   notes are saved or the app closes.
 - The first study notes request no longer lists clock times, which the app never read back, so it is
   shorter.
+- The player has 10 seconds back and forward, playback speed from 1× to 2×, and Space to play or pause.
 - The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
   the course you are reading starts open.
 - **Edit class…** replaces Rename class and also changes a lecture's course, moving it under that heading
@@ -48,6 +49,8 @@ approved.
 
 ### Changed
 
+- Search finds passages holding all the words in any order, with exact phrases first. Quoted text is still
+  matched exactly.
 - Study notes teach the lecture's material: the idea, main formula, meaning, derivation or example and
   underlying principle of each topic. The concept map follows what each idea depends on.
 - Study notes can add up to three related topics for ideas the lecture depends on but never explains,
@@ -63,6 +66,8 @@ approved.
 
 ### Fixed
 
+- Toolbar names no longer split mid-word in narrow windows. Below 1130 pixels wide the badge beside the app
+  name is hidden to make room.
 - In the study notes review, the spending cap label and its field have their own line instead of running
   on from the redaction field.
 

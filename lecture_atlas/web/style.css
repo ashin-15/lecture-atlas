@@ -32,11 +32,14 @@ header, #notice { justify-content: space-between; gap: 12px; padding: 14px 22px;
 .brand svg { width: 26px; height: 26px; color: var(--accent); fill: currentColor; stroke: none; stroke-linecap: butt; }
 .badge, .tag, #kicker { text-transform: uppercase; font: 600 11px/1.5 var(--mono); letter-spacing: .07em; }
 .badge { padding: 3px 8px; border-radius: 20px; font-size: 10px; background: var(--tint); color: var(--accent); white-space: nowrap; flex-shrink: 0; }
-.tools { gap: 8px; font-size: 13px; color: var(--muted); }
+.tools { gap: 8px; font-size: 13px; color: var(--muted); min-width: 0; }
+.tools button { white-space: nowrap; flex-shrink: 0; }
+/* A width limit rather than flex shrinking, which ellipsizes a short label over a fraction of a pixel. */
+#account-chip { max-width: 15em; overflow: hidden; text-overflow: ellipsis; }
 button[aria-pressed=true] { background: var(--tint); color: var(--accent); border-color: #285266; }
-.find { position: relative; margin: 0 4px; }
+.find { position: relative; margin: 0 4px; min-width: 120px; }
 .find svg { position: absolute; left: 11px; top: 10px; }
-.find input { background: var(--bg); padding-left: 35px; width: clamp(175px, 19vw, 300px); color: var(--ink); }
+.find input { background: var(--bg); padding-left: 35px; width: clamp(175px, 19vw, 300px); max-width: 100%; color: var(--ink); }
 input::placeholder { color: var(--muted); }
 .primary { color: #052132; background: var(--accent); border-color: var(--accent); }
 .primary:hover { background: #aff0ff; }
@@ -106,6 +109,8 @@ footer { padding-block: 14px; border-top: 1px solid var(--line); }
 #play svg { fill: currentColor; }
 #seek { min-width: 0; flex: 1; padding: 0; accent-color: var(--accent); cursor: pointer; }
 #duration { color: var(--muted); }
+#back, #forward { padding: 5px 7px; font-size: 12px; white-space: nowrap; }
+#speed { font: inherit; font-size: 12px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px; }
 #hint { margin: 8px 0 0; font-size: 12px; text-align: center; }
 .heading-actions { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
 button.secondary-ghost, button.danger-ghost { font-size: 13px; padding: 6px 12px; color: var(--body); background: var(--panel); border-color: var(--line); }
@@ -204,6 +209,17 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
   button.chapter-action { width: 24px; height: 24px; }
   .passage { font-size: 14px; padding: 12px; }
   .reader-tabs { min-width: 185px; }
+  /* The time slider takes its own line, or the buttons would squeeze it to nothing. */
+  #player { flex-wrap: wrap; gap: 8px; }
+  #seek { order: -1; flex-basis: 100%; }
+  #speed { margin-left: auto; }
+}
+@media (max-width: 1200px) {
+  #account-chip { max-width: 11em; }
+}
+/* Below this the badge and whole toolbar names do not fit on one line. */
+@media (max-width: 1130px) {
+  .brand .badge { display: none; }
 }
 
 /* Study notes and explanation: one column of text, no cards. Only a key result is boxed. */

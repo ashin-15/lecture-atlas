@@ -1808,7 +1808,7 @@ async function filter() {
   $('main h1').textContent = matches.length ? `Results for “${query}”` : 'No matching passages';
   $('#meta').textContent = matches.length ?
     `${matches.length === 100 ? 'Top ' : ''}${count(matches.length, 'match')} · Select a result to open in class order` :
-    'Try another phrase or clear the search.';
+    'Try other words or clear the search.';
   $('#passages').replaceChildren(...matches.map((p, i) => passage(p, i, true)));
 }
 
@@ -1887,6 +1887,29 @@ $('#play').onclick = () => {
   else audio.pause();
 };
 seek.oninput = () => seekTo(seek.valueAsNumber);
+function skip(seconds) {
+  const from = pendingSeek ?? audio.currentTime;
+  seekTo(Math.max(0, Math.min(from + seconds, chapter.seconds)));
+}
+$('#back').onclick = () => skip(-10);
+$('#forward').onclick = () => skip(10);
+// load() resets playbackRate to defaultPlaybackRate, so both are set for the speed to outlast a lecture change.
+$('#speed').onchange = event => { audio.defaultPlaybackRate = audio.playbackRate = Number(event.target.value); };
+
+// WebKitGTK leaves a clicked control focused. Space should then still play; a control reached with Tab keeps
+// its own Space.
+let tabbed = false;
+document.addEventListener('pointerdown', () => { tabbed = false; }, true);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Tab') tabbed = true;
+  if (event.key !== ' ' || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if ($('#player').hidden || document.querySelector('dialog[open]')) return;
+  const target = event.target;
+  if (target.matches('textarea, input:not([type=range], [type=checkbox])')) return;
+  if (tabbed && target.matches('button, summary, a, select, input[type=checkbox]')) return;
+  event.preventDefault();
+  if (!event.repeat) $('#play').click();
+});
 search.oninput = () => filter().catch(showError);
 for (const button of document.querySelectorAll('[aria-controls]')) {
   button.onclick = () => {

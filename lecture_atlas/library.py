@@ -783,8 +783,22 @@ class Library:
             return (SAMPLES if row["sample"] else self.directory) / row["audio"]
 
     def search(self, query: str):
-        # A literal phrase with a partial last word; no FTS operators from input.
-        phrase = '"' + query.strip().replace('"', '""') + '"*'
+        # (word or quoted text, may be partial). Every term is quoted, so input never acts as an FTS operator;
+        # terms without a letter or digit are dropped, because an empty FTS phrase matches nothing.
+        terms = []
+        for found in re.finditer(r'"([^"]*)("?)|[^\s"]+', query):
+            quoted = found[1] is not None
+            text = found[1] if quoted else found[0]
+            if any(c.isalnum() for c in text):
+                # Only what is still being typed is partial: the last word, or an unclosed quote.
+                typing = found.end() == len(query.rstrip()) and not found[2]
+                terms.append((text, "*" if typing else ""))
+        if not terms:
+            return []
+        every = " AND ".join(f'"{text}"{star}' for text, star in terms)
+        phrase = '"' + " ".join(text for text, _ in terms) + '"' + terms[-1][1]
+        # The phrase is also in the match so that highlight() marks an exact hit as one run.
+        match = f"{phrase} OR ({every})"
         marker = uuid4().hex
         with self.connect() as db:
             rows = db.execute(
@@ -792,9 +806,10 @@ class Library:
                 SELECT p.id, p.lecture, p.start,
                        highlight(words,0,?1,?1) AS text, highlight(words,1,?1,?1) AS tag
                 FROM words JOIN passages p ON p.id=words.rowid
-                WHERE words MATCH ?2 ORDER BY rank, p.id LIMIT 100
+                WHERE words MATCH ?2
+                ORDER BY p.id IN (SELECT rowid FROM words WHERE words MATCH ?3) DESC, rank, p.id LIMIT 100
             """,
-                (marker, phrase),
+                (marker, match, phrase),
             )
             return [
                 {

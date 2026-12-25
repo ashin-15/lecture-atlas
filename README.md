@@ -22,8 +22,8 @@ Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 
 - The app reopens on the lecture you read last, at its playback position. Starting it again while it is open brings that window forward; some desktops only mark it as wanting attention.
 - To fix a title or move a lecture to another course, open it and choose **Edit class…** (or the pencil beside it). Its notes, map, checklist and recording stay with it.
 - Click a heading to open or close it, then select a dated lecture. Only the course you are reading starts open, and opening a lecture opens its course. Toggle either side panel to give the reader more space.
-- Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** to listen, or drag the time slider. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
-- Search all lectures for a phrase. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
+- Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** or the Space bar to listen, drag the time slider or step 10 seconds back and forward, and choose a speed from 1× to 2×. Space keeps its usual job in text fields, and on a button you reached with Tab. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
+- Search all lectures. A passage matches when it holds all the words, in any order, and passages with the exact phrase come first. Put words in quotation marks to match them exactly. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
 
 ## Cloud study notes
