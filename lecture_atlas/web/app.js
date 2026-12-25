@@ -1913,9 +1913,11 @@ document.addEventListener('keydown', event => {
 search.oninput = () => filter().catch(showError);
 for (const button of document.querySelectorAll('[aria-controls]')) {
   button.onclick = () => {
-    const rail = document.getElementById(button.getAttribute('aria-controls'));
-    rail.hidden = !rail.hidden;
-    button.setAttribute('aria-pressed', !rail.hidden);
+    const name = button.getAttribute('aria-controls');
+    const open = !document.getElementById(name).classList.toggle('collapsed');
+    button.setAttribute('aria-expanded', open);
+    button.title = `${open ? 'Hide' : 'Show'} ${name}`;
+    button.setAttribute('aria-label', button.title);
   };
 }
 

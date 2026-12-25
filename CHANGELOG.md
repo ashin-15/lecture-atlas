@@ -49,6 +49,8 @@ approved.
 
 ### Changed
 
+- The Courses and Context buttons moved from the top bar into the headings of their own side panels. A
+  folded panel leaves a narrow strip with the button that opens it again.
 - Search finds passages holding all the words in any order, with exact phrases first. Quoted text is still
   matched exactly.
 - Study notes teach the lecture's material: the idea, main formula, meaning, derivation or example and
@@ -66,7 +68,7 @@ approved.
 
 ### Fixed
 
-- Toolbar names no longer split mid-word in narrow windows. Below 1130 pixels wide the badge beside the app
+- Toolbar names no longer split mid-word in narrow windows. Below 880 pixels wide the badge beside the app
   name is hidden to make room.
 - In the study notes review, the spending cap label and its field have their own line instead of running
   on from the redaction field.

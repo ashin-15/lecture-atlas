@@ -1,8 +1,11 @@
-"""Search in any word order, the replay controls and the narrow toolbar.
+"""Search in any word order, the replay controls, the narrow toolbar and the side panel buttons.
 
 Intent (approved plan, "Find words in any order and replay faster"): "Search finds passages holding all the words in
 any order (matrix eigenvalues finds the sample), exact phrases first and quoted text exact; the player has 1x to 2x
 speed, 10 seconds back and forward and Space to play; toolbar names do not split mid-word down to 820 pixels wide."
+
+Intent for the panel buttons (the person's words, pointing at Courses and Context in the top bar): "Move this to the
+respective windows itself instead of it being in the top bar."
 """
 
 from __future__ import annotations
@@ -63,6 +66,8 @@ class SearchTests(unittest.TestCase):
 # Drives the real page. Synthetic key events run the page's own handlers but never a control's native action,
 # so for keys the driver reads whether the page took the key and whether playback changed.
 DRIVER = """
+// Stands in for the desktop window, which the page tells where the reader is.
+window.webkit = {messageHandlers: {library: {postMessage: () => {}}}};
 ;(async () => {
   const wait = async check => {
     for (let i = 0; i < 200; i++) { if (check()) return; await new Promise(r => setTimeout(r, 25)); }
@@ -109,6 +114,16 @@ DRIVER = """
     seen.dialog = await press(document.body, ' ');
     deleteDialog.close();
 
+    seen.panels = ['courses', 'context'].map(name => {
+      const panel = $('#' + name), button = panel.querySelector('[aria-controls=' + name + ']');
+      const state = () => ({width: panel.offsetWidth, label: button.getAttribute('aria-label'),
+                            button: button.offsetWidth > 0, heading: panel.querySelector('h2 small').offsetWidth > 0});
+      const open = state();
+      click(button);
+      const folded = state();
+      click(button);
+      return {open, folded, again: state()};
+    });
     $('#account-chip').textContent = 'Codex · GPT-5.2-Codex-Max';
     const header = $('header');
     seen.toolbar = {
@@ -184,6 +199,15 @@ class PlayerAndToolbarTests(unittest.TestCase):
         for where in ("searchField", "tabbedButton", "dialog"):
             with self.subTest(where=where):
                 self.assertEqual(self.seen[where], {"taken": False, "toggled": False})
+
+    def test_each_side_panel_is_folded_and_opened_by_its_own_button(self):
+        for name, seen in zip(("courses", "context"), self.seen["panels"], strict=True):
+            with self.subTest(panel=name):
+                open_, folded = seen["open"], seen["folded"]
+                self.assertEqual((open_["label"], folded["label"]), (f"Hide {name}", f"Show {name}"))
+                self.assertLess(folded["width"], 60)
+                self.assertEqual((folded["button"], folded["heading"]), (True, False))
+                self.assertEqual(seen["again"], open_)
 
     def test_toolbar_names_stay_on_one_line_at_the_narrowest_window(self):
         toolbar = self.seen["toolbar"]

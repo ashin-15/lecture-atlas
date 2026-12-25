@@ -19,8 +19,6 @@
       Lecture Atlas <span class="badge">Local audio · cloud notes</span>
     </div>
     <div class="tools">
-      <button aria-controls="courses" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>Courses</button>
-      <button aria-controls="context" aria-pressed="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14"/></svg>Context</button>
       <label class="find">
         <svg viewBox="0 0 20 20"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
         <input type="search" id="search" disabled aria-label="Search all passages" placeholder="Search lectures" maxlength="200">
@@ -33,7 +31,7 @@
   <div id="notice" role="status" hidden><span></span><button type="button" id="notice-cancel" hidden>Cancel mapping</button><button type="button" id="notice-dismiss" aria-label="Dismiss message">Dismiss</button></div>
   <div class="workspace">
     <nav id="courses" aria-label="Courses in class order">
-      <h2>Courses <small>Class order</small></h2>
+      <h2>Courses <small>Class order</small><button type="button" class="panel-toggle" aria-controls="courses" aria-expanded="true" aria-label="Hide courses" title="Hide courses"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg></button></h2>
       <div id="chapters"></div>
     </nav>
     <main>
@@ -92,7 +90,7 @@
     </main>
     <aside id="context" aria-label="Context links">
       <div class="aside-head">
-        <h2>Context <small>Inspect only</small></h2>
+        <h2>Context <small>Inspect only</small><button type="button" class="panel-toggle" aria-controls="context" aria-expanded="true" aria-label="Hide context" title="Hide context"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14"/></svg></button></h2>
         <div class="segmented" role="tablist" aria-label="Context view">
           <button id="tab-timeline" role="tab" aria-selected="true">Timeline</button>
           <button id="tab-map" role="tab" aria-selected="false">Concept map</button>
