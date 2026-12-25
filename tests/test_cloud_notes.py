@@ -46,6 +46,7 @@ from lecture_atlas.providers import (
     ClaudeAPIClient,
     ProviderError,
     estimate_cost,
+    parse_model_json,
 )
 from lecture_atlas.redaction import RedactionOptions
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
@@ -693,7 +694,7 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
             return self.reply(body)
 
         with StandIn(claude_reply=answer_then_cancel) as stand_in:
-            with self.assertRaisesRegex(ValueError, "Cancelled"):
+            with self.assertRaisesRegex(ValueError, "The second was not sent"):
                 self.run_claude(stand_in, cancel_event=stop)
             self.assertEqual(len(stand_in.sends()), 1)
         self.assert_previous_records_untouched()
@@ -804,6 +805,13 @@ class EquationEvidenceTests(ReplyCase):
 
     def test_a_repeat_with_another_number_is_marked(self):
         self.assertFalse(self.lecture_formula(sn.DENSITY.replace("= 1", "= 2"), None)["matched"])
+
+    def test_latex_a_model_forgot_to_escape_in_its_json_is_still_a_formula(self):
+        # Intent: "State every key formula in full LaTeX." JSON reads an undoubled \f as a form feed and refuses an undoubled \p.
+        reply = parse_model_json(
+            r'{"type": "formula", "name": "Half", "latex": "\frac{1}{\pi} \theta", "origin": "standard", "claims": []}', "The reply", require_concepts=False)
+        doc, _ = self.validate(lambda n: n["topics"][0].update(main_formula=reply))
+        self.assertEqual(doc["topics"][0]["main_formula"]["latex"], r"\frac{1}{\pi} \theta")
 
     def test_a_formula_too_long_to_draw_is_listed_instead_of_silently_disappearing(self):
         doc, _ = self.validate(lambda n: n["topics"][0]["meaning"].append(
