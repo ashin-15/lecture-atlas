@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -123,17 +125,23 @@ class SetupJob:
         if not self.process.wait():
             return ""
         stopped = next((l for l in reversed(said) if l.startswith("Setup stopped:")), "Setup stopped.")
-        # uv explains itself in an "error:" line and then "Caused by:" lines, the last one the most exact.
-        why = next((l for l in reversed(said) if l.startswith(("error:", "Caused by:"))), "")
-        return f"{stopped} {why}".strip()
+        # uv names what failed, then its causes, the last one the most exact. Releases mark them differently.
+        marked = [m.groups() for line in said if (m := re.match(r"(error:|×|cause:|Caused by:|[├╰]─▶)\s*(.*)", line))]
+        failed = next((text for mark, text in reversed(marked) if mark in ("error:", "×")), "")
+        cause = next((text for mark, text in reversed(marked) if mark not in ("error:", "×")), "")
+        return " ".join([stopped, ": ".join(dict.fromkeys(filter(None, (failed, cause))))]).strip()
 
     def cancel(self):
         with self.lock:
+            # Cancel then closing the window calls this twice; one signal lets the child finish its cleanup.
+            if self.cancelled:
+                return
             self.cancelled = True
             if not self.process or self.process.poll() is not None:
                 return
             self._signal(signal.SIGTERM)
-        timer = Timer(3.0, self._signal, [signal.SIGKILL])
+        # A name lookup holds off the child's cleanup until the resolver gives up, commonly within 30 seconds.
+        timer = Timer(30.0, self._signal, [signal.SIGKILL])
         timer.start()
         Thread(target=lambda: (self.process.wait(), timer.cancel())).start()
 
@@ -391,7 +399,8 @@ class Desktop:
             if not self.pending:
                 return
             if self.pending.suffix.lower() in AUDIO and not self._speech_ready():
-                self.notify("speech_needed", {"downloads": speech_setup.downloads(asr.VENV), "dest": str(asr.VENV)})
+                self.notify("speech_needed", {"downloads": speech_setup.downloads(asr.VENV), "dest": str(asr.VENV),
+                                              "ffmpeg_missing": not shutil.which("ffmpeg")})
             else:
                 self._notify_selected()
         elif action == "speech_setup":
@@ -402,8 +411,10 @@ class Desktop:
         elif action == "cancel_speech_setup":
             if self.setup_job:
                 self.setup_job.cancel()
-            else:
+            elif not (self.pending and self._speech_ready()):  # ready: setup won the race and the form is open
+                # Setup may have failed just before this arrived, so the page is still waiting to be closed.
                 self.pending = None
+                self.notify("speech_cancelled")
         elif action == "import" and self.pending and not self.job and not self.delete_busy and not self.rename_busy:
             # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None

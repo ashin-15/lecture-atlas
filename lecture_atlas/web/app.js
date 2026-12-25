@@ -2201,13 +2201,14 @@ const SPEECH_STEPS = {
 };
 let speechRunning = false;
 
-function showSpeechDialog({ downloads, dest }) {
+function showSpeechDialog({ downloads, dest, ffmpeg_missing }) {
   $('#speech-items').replaceChildren(...downloads.map(item => {
     const row = element('li');
     row.append(element('strong', `${item.name} · about ${item.size}`),
       element('small', `From ${item.host} · ${item.licence}`));
     return row;
   }));
+  $('#speech-ffmpeg').hidden = !ffmpeg_missing;
   $('#speech-dest').textContent = `Installed in ${dest}. Needs 1 GB of free space.`;
   setSpeechRunning(false);
   dialogFeedback('#speech-feedback', '');

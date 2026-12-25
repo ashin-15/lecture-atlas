@@ -10,6 +10,7 @@ import http.server
 import io
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -79,6 +80,13 @@ class PinTests(unittest.TestCase):
         for expected in ("147,769,510", "MIT", "huggingface.co", "1 GiB", "114 MB", "/somewhere"):
             self.assertIn(expected, text)
 
+    def test_the_terminal_lists_every_download_the_app_lists_with_its_size_host_and_licence(self):
+        dest = Path("/somewhere")
+        with mock.patch.object(speech_setup, "find_uv", return_value=None):
+            text, items = speech_setup.describe(dest), speech_setup.downloads(dest)
+        for item in items:
+            self.assertIn(f"{item['name']}: about {item['size']} from {item['host']} ({item['licence']})", text)
+
 
 class DownloadTests(unittest.TestCase):
     def setUp(self):
@@ -126,7 +134,7 @@ class DownloadTests(unittest.TestCase):
                 (Path(argv[-1]) / "bin").mkdir(parents=True)
                 (Path(argv[-1]) / "bin/python").write_text("")
 
-        with mock.patch.object(speech_setup.shutil, "which", return_value="/usr/bin/uv"):
+        with mock.patch.object(speech_setup, "find_uv", return_value="/usr/bin/uv"):
             speech_setup.run(dest, server.base, run_cmd=uv, loopback=True)
             self.assertEqual(calls[0], ["/usr/bin/uv", "venv", "--python", "3.12", str(dest)])
             self.assertEqual(calls[1][:3], ["/usr/bin/uv", "pip", "install"])
@@ -140,7 +148,7 @@ class DownloadTests(unittest.TestCase):
     def test_failed_model_download_leaves_no_partial_model(self):
         server = self.serve({**BODIES, "model.bin": b"corrupt"})
         dest = self.tmp / "speech"
-        with mock.patch.object(speech_setup.shutil, "which", return_value="/usr/bin/uv"):
+        with mock.patch.object(speech_setup, "find_uv", return_value="/usr/bin/uv"):
             with self.assertRaises(speech_setup.SetupError):
                 speech_setup.run(dest, server.base, run_cmd=lambda *a, **k: None, loopback=True)
         self.assertEqual(list(dest.glob("*base.en*")) if dest.exists() else [], [])
@@ -179,7 +187,7 @@ class SetupButtonTests(unittest.TestCase):
                 (Path(argv[-1]) / "bin").mkdir(parents=True)
                 (Path(argv[-1]) / "bin/python").write_text("")
 
-        with mock.patch.object(speech_setup.shutil, "which", return_value=installed):
+        with mock.patch.object(speech_setup, "find_uv", return_value=installed):
             speech_setup.run(dest, server.base, run_cmd=uv, loopback=True,
                              progress=lambda step, done=0, total=0: steps.append((step, done, total)))
         return used, steps
@@ -202,6 +210,39 @@ class SetupButtonTests(unittest.TestCase):
         self.assertEqual([(path, env) for path, _, env in used], [("/usr/bin/uv", None)] * 2)
         self.assertNotIn("/uv.whl", server.hits)
 
+    def test_a_uv_in_the_per_user_folder_is_used_when_the_path_has_none(self):
+        local = self.tmp / "home/.local/bin/uv"
+        local.parent.mkdir(parents=True)
+        local.write_text("")
+        local.chmod(0o755)
+        server = self.pinned_uv(b"", b"never requested")
+        used = []
+
+        def uv(argv, check, env=None):
+            used.append(argv[0])
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp / "home"), "PATH": str(self.tmp)}):
+            speech_setup.run(self.tmp / "speech", server.base, run_cmd=uv, loopback=True)
+            self.assertNotIn("uv 0.", speech_setup.describe(self.tmp / "speech"))
+        self.assertEqual(used, [str(local)] * 2)
+        self.assertNotIn("/uv.whl", server.hits)
+
+    def test_a_cancel_during_the_final_cleanup_still_removes_the_fetched_uv(self):
+        wheel = self.wheel(b"uv")
+        server = self.pinned_uv(wheel, wheel)
+        remove, interrupted = shutil.rmtree, []
+
+        def cancelled_once(path, **kwargs):
+            if Path(path).name.startswith(".uv-") and not interrupted:
+                interrupted.append(path)
+                raise SystemExit(130)
+            remove(path, **kwargs)
+
+        with mock.patch.object(speech_setup, "find_uv", return_value=None), \
+                mock.patch.object(speech_setup.shutil, "rmtree", cancelled_once), self.assertRaises(SystemExit):
+            speech_setup.run(self.tmp / "speech", server.base, run_cmd=lambda *a, **k: None, loopback=True)
+        self.assertEqual(list(self.tmp.glob(".uv-*")), [])
+
     def test_a_uv_that_does_not_match_its_pin_is_never_run(self):
         pinned = self.wheel(b"pinned uv program")
         server = self.pinned_uv(self.wheel(b"tampered program!"), pinned)
@@ -222,7 +263,7 @@ class SetupButtonTests(unittest.TestCase):
                     (dest / "bin").mkdir(parents=True)
                     raise SystemExit(130)
 
-                with mock.patch.object(speech_setup.shutil, "which", return_value=None), \
+                with mock.patch.object(speech_setup, "find_uv", return_value=None), \
                         self.assertRaises(SystemExit):
                     speech_setup.run(dest, server.base, run_cmd=cancelled, loopback=True)
                 self.assertEqual(dest.exists(), existed)

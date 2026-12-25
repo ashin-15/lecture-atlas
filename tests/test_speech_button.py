@@ -42,7 +42,14 @@ dest = Path(sys.argv[sys.argv.index("--dest") + 1])
 (here / "argv").write_text(json.dumps(sys.argv[1:]))
 print("@progress " + json.dumps({"step": "model", "done": 37_000_000, "total": 148_000_000}), flush=True)
 if step == "fail":
-    print("error: Failed to fetch a package\n  Caused by: no route to host", flush=True)
+    # What uv 0.14.0 printed when its package index could not be reached.
+    print("error: Request failed after 3 retries in 8.5s\n"
+          "  cause: Failed to fetch: https://pypi.org/simple/six/\n"
+          "  cause: error sending request for url (https://pypi.org/simple/six/)\n"
+          "  cause: client error (Connect)\n"
+          "  cause: tunnel error: failed to create underlying connection\n"
+          "  cause: tcp connect error\n"
+          "  cause: Connection refused (os error 111)", flush=True)
     print("Setup stopped: uv could not finish installing.", file=sys.stderr)
     sys.exit(1)
 if step == "hang":
@@ -145,10 +152,87 @@ class SetupMessages(Setup):
         self.send(desktop, "choose")
         self.send(desktop, "speech_setup")
         until(lambda: "speech_error" in self.names(), "the failure")
-        self.assertEqual(self.events[-1]["value"], "Setup stopped: uv could not finish installing. Caused by: no route to host")
+        self.assertEqual(self.events[-1]["value"], 
+                         "Setup stopped: uv could not finish installing. "
+                         "Request failed after 3 retries in 8.5s: Connection refused (os error 111)")
         until(lambda: desktop.setup_job is None, "the first run to be over")
         self.send(desktop, "speech_setup")
         until(lambda: "selected" in self.names(), "the import form")
+
+    def test_cancel_that_arrives_after_setup_has_finished_leaves_the_page_usable(self):
+        for outcome, after in (("fail", ["speech_cancelled"]), ("succeed", [])):
+            with self.subTest(outcome=outcome):
+                self.plan(outcome)
+                self.events.clear()
+                shutil.rmtree(self.dest, ignore_errors=True)
+                desktop = self.desktop(self.recording)
+                self.send(desktop, "choose")
+                self.send(desktop, "speech_setup")
+                until(lambda: desktop.setup_job is None and self.names()[-1] in ("speech_error", "selected"), outcome)
+                self.events.clear()
+                self.send(desktop, "cancel_speech_setup")
+                self.assertEqual(self.names(), after)
+                # After success the import form is open, so the chosen file must still be there to import.
+                self.assertEqual(desktop.pending, None if after else self.recording)
+
+    def test_the_offer_says_when_ffmpeg_is_missing(self):
+        folder = self.root / "programs"
+        folder.mkdir()
+        desktop = self.desktop(self.recording)
+        with mock.patch.dict(os.environ, {"PATH": str(folder)}):
+            self.send(desktop, "choose")
+            (folder / "ffmpeg").write_text("")
+            (folder / "ffmpeg").chmod(0o755)
+            self.send(desktop, "choose")
+        self.assertEqual([event["value"]["ffmpeg_missing"] for event in self.events], [True, False])
+
+    def test_cancelling_twice_signals_setup_once_and_leaves_it_time_to_clean_up(self):
+        # Cancel and then closing the window. The stand-in's cleanup takes longer than a few seconds.
+        cleaned = self.root / "cleaned"
+        self.standin.write_text(
+            "import signal, sys, time; from pathlib import Path\n"
+            "asked = []\n"
+            "def stop(*_):\n"
+            "    asked.append(1)\n"
+            "    if len(asked) == 1:\n"
+            "        time.sleep(4)\n"
+            f"        Path({str(cleaned)!r}).write_text(str(len(asked)))\n"
+            "        sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print('Downloading', flush=True)\n"
+            "print('Downloading now', flush=True)\n"
+            "time.sleep(600)\n")
+        job = app.SetupJob([sys.executable, str(self.standin)])
+        ready = threading.Event()
+        runner = threading.Thread(target=job.run, args=(lambda progress: ready.set(),))
+        runner.start()
+        self.assertTrue(ready.wait(20))
+        job.cancel()
+        time.sleep(0.5)  # the second press comes while the first signal's cleanup is running
+        job.cancel()
+        runner.join(20)
+        self.assertEqual(cleaned.read_text(), "1")
+
+    def test_a_second_signal_does_not_cut_setup_cleanup_short(self):
+        code = ("import sys, time; sys.path.insert(0, %r); import lecture_atlas.speech_setup as s\n"
+                "def run(*a, **k):\n"
+                "    try:\n"
+                "        print('waiting', flush=True); time.sleep(600)\n"
+                "    finally:\n"
+                "        print('cleaning', flush=True); time.sleep(1); print('cleaned', flush=True)\n"
+                "s.run = run\n"
+                "s.main(sys.argv[1:])") % str(ROOT)
+        process = subprocess.Popen([sys.executable, "-c", code, "--yes", "--progress", "--dest", str(self.dest)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(process.kill)
+        for expected in ("waiting", "cleaning"):
+            while (line := process.stdout.readline()) and line.strip() != expected:
+                pass
+            process.send_signal(signal.SIGTERM)
+        self.assertIn("cleaned", process.stdout.read())
+        process.wait(20)
+        process.stdin.close()
+        process.stdout.close()
 
     def test_cancel_and_closing_the_window_stop_setup_and_what_it_started(self):
         for how in ("cancel_speech_setup", "close"):
@@ -293,7 +377,8 @@ class SetupDialogJourney(Setup):
         web = self.root / "web"
         shutil.copytree(srv.WEB, web)
         (web / "app.js").write_text(BRIDGE_STUB + (web / "app.js").read_text() + DRIVER)
-        with mock.patch.object(srv, "WEB", web), mock.patch.object(srv, "Handler", Bridge), \
+        with mock.patch.object(app.shutil, "which", return_value=None), \
+                mock.patch.object(srv, "WEB", web), mock.patch.object(srv, "Handler", Bridge), \
                 srv.serve(desktop.library) as url:
             desktop.url = url
             desktop.view.get_uri.return_value = url
@@ -321,7 +406,8 @@ class SetupDialogJourney(Setup):
             self.assertIn(shown, seen["offer"]["text"])
         self.assertNotIn("speech_setup", seen["offer"]["sent"])
         self.assertFalse(seen["declined"]["setup"])
-        self.assertIn("no route to host", seen["stopped"]["text"])
+        self.assertIn("Connection refused", seen["stopped"]["text"])
+        self.assertIn("FFmpeg", seen["offer"]["text"])
         self.assertEqual((seen["running"]["start"], seen["running"]["cancel"]), (False, "Cancel"))
         self.assertTrue(seen["cancelling"]["setup"], "the dialog stays until the processes are gone")
         self.assertIn("Cancelling", seen["cancelling"]["text"])

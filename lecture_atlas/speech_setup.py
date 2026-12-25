@@ -63,10 +63,20 @@ def mb(n: int) -> str:
     return f"{n / 1_000_000:.0f} MB"
 
 
+def find_uv() -> str | None:
+    found = shutil.which("uv")
+    if not found:
+        # An app opened from the applications menu often has a PATH without the folder uv's installer uses.
+        local = Path.home() / ".local" / "bin" / "uv"
+        if local.is_file() and os.access(local, os.X_OK):
+            found = str(local)
+    return found
+
+
 def downloads(dest: Path) -> list[dict]:
     """What setup may fetch here, for the person to read before agreeing."""
     items = []
-    if not shutil.which("uv"):
+    if not find_uv():
         items.append({"name": f"uv {UV_VERSION}, the installer for the parts below (removed afterwards)",
                       "size": mb(UV_BYTES), "host": "files.pythonhosted.org", "licence": "MIT or Apache 2.0"})
     if not (dest / "bin/python").is_file():
@@ -82,16 +92,15 @@ def downloads(dest: Path) -> list[dict]:
 
 
 def describe(dest: Path) -> str:
-    uv = "" if shutil.which("uv") else (
-        f"  Installer: uv {UV_VERSION}, about {mb(UV_BYTES)} from files.pythonhosted.org (MIT or Apache 2.0), "
-        "because none is installed; verified by size and SHA-256 and removed afterwards\n")
+    """The same list in a terminal's words, with what the pins are and what setup needs."""
+    listed = "".join(f"  - {item['name']}: about {item['size']} from {item['host']} ({item['licence']})\n"
+                     for item in downloads(dest))
     return (
         "Optional English transcription setup (downloads only after you confirm):\n"
-        f"{uv}"
-        f"  Python packages: about {mb(RUNTIME_BYTES)} from PyPI via uv, locked and hash-checked "
-        f"(faster-whisper 1.2.1, plus about {mb(PYTHON_BYTES)} if uv must fetch Python 3.12)\n"
-        f"  Model: {len(FILES)} files, {MODEL_BYTES:,} bytes ({mb(MODEL_BYTES)}), MIT licence, "
-        f"from huggingface.co {REPO} at {REVISION[:12]}, verified by size and SHA-256\n"
+        f"{listed}"
+        "  Python packages are locked and hash-checked.\n"
+        f"  Model: {len(FILES)} files, {MODEL_BYTES:,} bytes from huggingface.co {REPO} at {REVISION[:12]}, "
+        "verified by size and SHA-256\n"
         f"  Destination: {dest}\n"
         f"  Free space required: {FREE_BYTES // 1024**3} GiB. Transcription runs offline on the CPU.\n"
         "  Replay copies of imported audio take about 10 MB per recorded hour; FFmpeg with fd "
@@ -191,6 +200,15 @@ def _counter(progress, step: str, total: int):
     return add
 
 
+def _remove(path: Path) -> None:
+    """rmtree that a cancel arriving midway does not leave half done."""
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except (KeyboardInterrupt, SystemExit):
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+
+
 def run(dest: Path, base: str = "https://huggingface.co", *, run_cmd=subprocess.run, loopback: bool = False,
         progress=lambda step, done=0, total=0: None) -> None:
     parent = dest.parent
@@ -204,23 +222,26 @@ def run(dest: Path, base: str = "https://huggingface.co", *, run_cmd=subprocess.
     except (KeyboardInterrupt, SystemExit):
         # Cancelled: leave nothing this run made. A failure keeps it, so another try has less to fetch.
         if created:
-            shutil.rmtree(dest, ignore_errors=True)
+            _remove(dest)
         raise
 
 
 def _install(dest: Path, base: str, run_cmd, loopback: bool, progress) -> None:
-    with tempfile.TemporaryDirectory(prefix=".uv-", dir=dest.parent) as tools:
-        uv, options = shutil.which("uv"), {}
+    tools = Path(tempfile.mkdtemp(prefix=".uv-", dir=dest.parent))
+    try:
+        uv, options = find_uv(), {}
         if not uv:
-            uv = fetch_uv(Path(tools), loopback, _counter(progress, "uv", UV_BYTES))
+            uv = fetch_uv(tools, loopback, _counter(progress, "uv", UV_BYTES))
             # A fetched uv is removed afterwards, so its download cache goes with it.
-            options = {"env": {**os.environ, "UV_CACHE_DIR": str(Path(tools) / "cache")}}
+            options = {"env": {**os.environ, "UV_CACHE_DIR": str(tools / "cache")}}
         if not (dest / "bin/python").is_file():
             progress("python")
             run_cmd([uv, "venv", "--python", "3.12", str(dest)], check=True, **options)
         progress("packages")
         run_cmd([uv, "pip", "install", "--python", str(dest / "bin/python"), "--require-hashes",
                  "--no-deps", "-r", str(LOCK)], check=True, **options)
+    finally:
+        _remove(tools)
     model = dest / "base.en"
     if verify_model(model):
         return
@@ -246,6 +267,8 @@ def _follow_parent() -> None:
     """The app holds our stdin open; when it goes away, however it goes, stop this process group."""
 
     def stop(*_):
+        # A second signal would interrupt the cleanup the first one started.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(130)
 
     def watch():
