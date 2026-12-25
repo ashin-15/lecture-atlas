@@ -87,7 +87,7 @@ NOTES_INSTRUCTIONS = (
     "related topic.\n"
     "\n"
     "Set an origin on every block:\n"
-    '- "lecture": the lecture said it. List its claims. For a formula or step, copy the spoken words from a quote.\n'
+    '- "lecture": the lecture said it. List its claims. For a formula or step, copy the words for that whole formula from a quote.\n'
     '- "standard": you added it, filled in a skipped step or corrected garbled words.\n'
     '- "uncertain": subject knowledge cannot settle it. Say what is missing.\n'
     "Never credit the lecture with something it did not say.\n"
