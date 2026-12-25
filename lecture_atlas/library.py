@@ -11,11 +11,11 @@ from uuid import uuid4
 
 from . import DATA_FORMAT
 from .asr import TranscriptionHook
-from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, read_transcript
+from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, encode_replay, read_transcript
 from .models import Passage, annotate
 
 SAMPLES = Path(__file__).parent / "samples"
-REPLAY_WAV_RE = re.compile(r"^[0-9a-f]{32}\.wav$")
+REPLAY_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:wav|opus)$")
 MAX_TITLE_UTF16 = 240
 MAX_COURSE_UTF16 = 80  # Import's maxlength on the course field.
 
@@ -86,11 +86,8 @@ class Library:
         with self.connect() as db:
             self._refuse_newer_format(db)
             db.executescript(SCHEMA)
-            db.execute(
-                "INSERT INTO library_meta(key, value) VALUES('data_format', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(DATA_FORMAT),),
-            )
+            # Format 1 until an import keeps an Opus copy; see DATA_FORMAT.
+            db.execute("INSERT OR IGNORE INTO library_meta(key, value) VALUES('data_format', '1')")
             cols = {r["name"] for r in db.execute("PRAGMA table_info(lectures)")}
             if "sample_key" not in cols:
                 db.execute("ALTER TABLE lectures ADD COLUMN sample_key TEXT")
@@ -140,6 +137,7 @@ class Library:
                     sample["date"],
                     rows,
                     path.with_suffix(".wav"),
+                    duration(path.with_suffix(".wav")),
                     sample=True,
                     sample_key=sample_key,
                 )
@@ -217,11 +215,20 @@ class Library:
         try:
             decode_audio(path, target, run)
             passages = speech.transcribe(target)
+            seconds = duration(target)
+            replay = encode_replay(target, run)
             with self.connect() as db:
-                return self._insert(db, course, title, day, passages, target)
+                lecture = self._insert(db, course, title, day, passages, replay, seconds)
+                if replay != target:
+                    db.execute("UPDATE library_meta SET value = ? WHERE key = 'data_format'", (str(DATA_FORMAT),))
         except Exception:
             target.unlink(missing_ok=True)
+            target.with_suffix(".opus").unlink(missing_ok=True)
             raise
+        # Only after the lecture is committed: until then the WAV is the only finished copy.
+        if replay != target:
+            target.unlink()
+        return lecture
 
     @staticmethod
     def _next_lecture_id(db) -> int:
@@ -233,8 +240,7 @@ class Library:
         return next_id
 
     @staticmethod
-    def _insert(db, course, title, day, passages, audio=None, sample=False, sample_key=None):
-        seconds = duration(audio) if audio else None
+    def _insert(db, course, title, day, passages, audio=None, seconds=None, sample=False, sample_key=None):
         if not passages:
             raise ValueError("No passages to import.")
         has_meta = db.execute(
@@ -317,7 +323,7 @@ class Library:
 
     @staticmethod
     def is_safe_replay_name(audio_name: str | None) -> bool:
-        return isinstance(audio_name, str) and bool(REPLAY_WAV_RE.fullmatch(audio_name))
+        return isinstance(audio_name, str) and bool(REPLAY_NAME_RE.fullmatch(audio_name))
 
     def _validate_and_unlink_replay(self, audio_name: str) -> tuple[str, str | None]:
         """Validate ownership, regular file type, single link and location before unlinking."""

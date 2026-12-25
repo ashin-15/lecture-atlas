@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 import archive  # noqa: E402
 import bootstrap_command  # noqa: E402
+from lecture_atlas import DATA_FORMAT  # noqa: E402
 from test_release_tools import FIXVER, commit_all, git, head, make_repo  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("install_under_test", ROOT / "install.py")
@@ -37,14 +38,16 @@ CACHYOS_OS_RELEASE = 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAM
 UBUNTU_OS_RELEASE = 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\n'
 
 
-def build_release(tmp: Path, version: str, data_format: int = 1, broken: bool = False) -> dict:
+def build_release(tmp: Path, version: str, data_format: int = DATA_FORMAT, broken: bool = False) -> dict:
     repo = make_repo(tmp / f"repo-{version}")
     for rel in ("lecture_atlas/__init__.py", "pyproject.toml"):
         path = repo / rel
         path.write_text(path.read_text().replace(FIXVER, version))
-    if data_format != 1:
+    if data_format != DATA_FORMAT:
         init = repo / "lecture_atlas/__init__.py"
-        init.write_text(init.read_text().replace("DATA_FORMAT = 1", f"DATA_FORMAT = {data_format}"))
+        text = init.read_text().replace(f"DATA_FORMAT = {DATA_FORMAT}", f"DATA_FORMAT = {data_format}")
+        assert f"DATA_FORMAT = {data_format}" in text
+        init.write_text(text)
     if broken:
         with (repo / "lecture_atlas/library.py").open("a") as handle:
             handle.write("\nraise RuntimeError('this release cannot start')\n")
@@ -65,7 +68,7 @@ class Releases:
             tmp = TemporaryDirectory()
             base = Path(tmp.name)
             cls.cache = {"tmp": tmp, "0.1.0": build_release(base, "0.1.0"), "0.2.0": build_release(base, "0.2.0"),
-                         "0.3.0": build_release(base, "0.3.0", data_format=2),
+                         "0.3.0": build_release(base, "0.3.0", data_format=DATA_FORMAT + 1),
                          "0.2.1": build_release(base, "0.2.1", broken=True)}
         return cls.cache
 
@@ -389,7 +392,7 @@ class UpgradeAndRollbackTests(InstallerCase):
         self.install("--version", "0.3.0")
         self.make_library()
         with sqlite3.connect(self.library / "library.sqlite3") as db:
-            db.execute("UPDATE library_meta SET value = '2' WHERE key = 'data_format'")
+            db.execute("UPDATE library_meta SET value = ? WHERE key = 'data_format'", (str(DATA_FORMAT + 1),))
         self.refused_keep_version("0.2.0", "newer format")
 
     def refused_keep_version(self, version, text):
@@ -417,9 +420,8 @@ class UpgradeAndRollbackTests(InstallerCase):
         self.install("--version", "0.2.0")
         self.install("--version", "0.3.0")
         self.make_library()
-        before = self.snapshot(self.library)
         with sqlite3.connect(self.library / "library.sqlite3") as db:
-            db.execute("UPDATE library_meta SET value = '2' WHERE key = 'data_format'")
+            db.execute("UPDATE library_meta SET value = ? WHERE key = 'data_format'", (str(DATA_FORMAT + 1),))
         before = self.snapshot(self.library)
         result = self.run_installer("--rollback")
         self.assertEqual(result.returncode, 1)
@@ -497,7 +499,9 @@ class ExtractionTests(unittest.TestCase):
         self.rel = Releases.get()["0.1.0"]
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        # One level down, so an escape lands in a folder no other program writes to.
+        self.tmp = Path(tmp.name) / "work"
+        self.tmp.mkdir()
         self.top = "lecture-atlas-0.1.0"
         with tarfile.open(self.rel["dir"] / archive.archive_name("0.1.0")) as tar:
             self.members = [(m, tar.extractfile(m).read()) for m in tar.getmembers()]

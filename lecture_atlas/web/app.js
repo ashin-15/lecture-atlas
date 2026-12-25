@@ -1873,7 +1873,7 @@ function updatePlay() {
 
 audio.onpause = audio.onplay = audio.onended = updatePlay;
 audio.onerror = () => {
-  if (audio.hasAttribute('src')) notice('Unable to play local audio. Check the recording and GStreamer WAV support.', true);
+  if (audio.hasAttribute('src')) notice('Unable to play local audio. Check the recording and GStreamer audio support.', true);
 };
 audio.ontimeupdate = () => {
   if (!chapter?.seconds || audio.seeking || pendingSeek != null) return;

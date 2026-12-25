@@ -16,7 +16,7 @@ Run from this folder using **system Python**, not the speech environment:
 python3 -m lecture_atlas
 ```
 
-Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader works without it. The Claude plan and Codex options need the Claude Code or Codex program, installed and signed in by you. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
+Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV and Opus playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader works without it. The Claude plan and Codex options need the Claude Code or Codex program, installed and signed in by you. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
 
 - Lectures sit under one heading per course under **Courses**, oldest first, with courses in alphabetical order. Names that differ only in capitals or extra spaces count as the same course. A new course name at **Import** adds a heading.
 - The app reopens on the lecture you read last, at its playback position. Starting it again while it is open brings that window forward; some desktops only mark it as wanting attention.
@@ -81,7 +81,7 @@ Once, with internet access and `uv` installed, run (installed copies: `lecture-a
 
 This separate setup step shows the sizes, licence and hosts and asks you to confirm. It then installs the locked, hash-checked faster-whisper 1.2.1 packages in the project's `.venv` and downloads the four pinned `Systran/faster-whisper-base.en` files (147,769,510 bytes, MIT) from Hugging Face, each verified by SHA-256, without a sign-in. The desktop app never downloads speech transcription weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
 
-WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a mono 16 kHz WAV copy for replay (about 115 MB per hour), then runs the English model locally on the CPU. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
+WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a temporary mono 16 kHz WAV copy (about 115 MB per hour), runs the English model on it locally on the CPU, then keeps a 24 kbit/s Opus copy for replay (about 10 MB per hour, with a slight loss of sound quality). If FFmpeg cannot encode Opus, the WAV copy is kept instead. Recordings imported by earlier versions stay as WAV. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
 
 Speech recognition can be wrong. Check uncertain wording against the audio. The reader flags low-confidence or empty speech segments and recognizes explicit cues such as `[inaudible]`, `[board chart not captured]` and `[missing code]`.
 

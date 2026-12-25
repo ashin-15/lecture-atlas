@@ -130,6 +130,22 @@ def decode_audio(source: Path, target: Path, run=subprocess.run) -> None:
         raise ValueError("Cannot decode audio. Choose a valid WAV, MP3 or M4A recording.")
 
 
+def encode_replay(wav: Path, run=subprocess.run) -> Path:
+    """Return the Opus copy of a decoded recording, or the WAV itself when FFmpeg cannot make one."""
+    # Ogg Opus at speech settings; about 10 MB a recorded hour against 115 MB as WAV.
+    target = wav.with_suffix(".opus")
+    result = run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", wav,
+         "-c:a", "libopus", "-b:a", "24k", "-application", "voip", target],
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        # A large copy is better than throwing away a finished transcription.
+        target.unlink(missing_ok=True)
+        return wav
+    return target
+
+
 def duration(path: Path) -> float:
     with wave.open(str(path)) as audio:
         return audio.getnframes() / audio.getframerate()

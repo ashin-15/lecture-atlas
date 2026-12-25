@@ -18,6 +18,7 @@ ASSETS = {
     "katex/katex.min.css": "text/css",
     "katex/katex.min.js": "text/javascript",
 }
+AUDIO_TYPES = {".wav": "audio/wav", ".opus": "audio/ogg"}
 KATEX_FONT = re.compile(r"katex/fonts/KaTeX_[A-Za-z0-9]+-[A-Za-z]+\.woff2")
 
 
@@ -132,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
             remaining = end - start + 1
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Type", AUDIO_TYPES[path.suffix])
             self.send_header("Content-Length", str(remaining))
             self.end_headers()
             if self.command != "HEAD":

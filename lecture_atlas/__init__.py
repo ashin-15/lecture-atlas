@@ -2,6 +2,7 @@
 
 __all__ = ["__version__", "DATA_FORMAT"]
 __version__ = "0.2.0"
-# Version of the library database layout. Raise it only for a change an older release cannot read.
-# The installer reads it, with the database's own recorded format, to refuse an unsafe rollback.
-DATA_FORMAT = 1
+# Newest library format this release reads. Raise it only for a change an older release cannot read.
+# A library records 2 only once it holds an Opus replay copy, so until then an older release still
+# opens it. The installer compares both numbers to refuse an unsafe rollback.
+DATA_FORMAT = 2

@@ -56,8 +56,8 @@ PACKAGES = {
     },
 }
 LABELS = {"gi": "PyGObject", "gtk": "GTK 3", "webkit": "WebKitGTK 4.1",
-          "gstreamer": "GStreamer with WAV playback", "fts5": "SQLite with full-text search (FTS5)"}
-# Each probe names one capability; the sample WAV pipeline is built, not played, so no sound device
+          "gstreamer": "GStreamer with WAV and Opus playback", "fts5": "SQLite with full-text search (FTS5)"}
+# Each probe names one capability; playback elements are looked up, not played, so no sound device
 # or display is needed to check.
 PROBE = r'''
 import json, sqlite3, sys
@@ -79,7 +79,7 @@ def gstreamer():
     import gi; gi.require_version("Gst", "1.0")
     from gi.repository import Gst
     Gst.init(None)
-    for element in ("wavparse", "audioconvert", "audioresample", "playbin"):
+    for element in ("wavparse", "oggdemux", "opusdec", "audioconvert", "audioresample", "playbin"):
         assert Gst.ElementFactory.find(element), element
 def fts5():
     db = sqlite3.connect(":memory:")
@@ -278,7 +278,7 @@ def ensure_dependencies(python: str, mode: str, interactive: bool, release: dict
         return False
     if not manager:
         say("This system is not supported for automatic setup (Arch-based and Ubuntu 24.04 are). "
-            "Install: Python 3.12+, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer base and good plugins.")
+            "Install: Python 3.12+, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer base and good plugins (with Ogg and Opus).")
         return False
     command = install_command(manager, fixable)
     say("Run as an administrator:  sudo " + " ".join(command))

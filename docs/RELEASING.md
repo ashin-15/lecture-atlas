@@ -16,7 +16,7 @@ already be installed; the gate downloads nothing. The gate checks:
 
 1. version guard and workflow policy (`tools/release.py check-version`, `check-workflows`);
 2. Python compilation, `node --check`, `sh -n` and shellcheck;
-3. capability probes: GTK 3, WebKit 4.1, GStreamer, SQLite FTS5 search, WAV playback to the end,
+3. capability probes: GTK 3, WebKit 4.1, GStreamer, SQLite FTS5 search, WAV and Opus playback to the end,
    FFmpeg decoding through a file descriptor, NumPy and cryptography;
 4. every unit test (`python3 -m unittest discover -s tests`);
 5. the model-free archive `lecture-atlas-X.Y.Z-linux-x86_64.tar.gz`: built twice and compared byte for
