@@ -22,6 +22,7 @@ from gi.repository import Gdk, GLib, Gtk, WebKit2
 from .asr import FasterWhisper
 from .cloud_notes import (
     NOTES_PROVIDERS,
+    notes_estimate,
     prepare_cloud_notes_preview,
     prepare_sample_test,
     run_cloud_notes,
@@ -41,7 +42,6 @@ from .providers import (
     ClaudeAPIClient,
     ProviderError,
     _start_loopback_callback,
-    estimate_cost,
     make_pkce_pair,
     provider_info,
 )
@@ -1275,7 +1275,7 @@ class Desktop:
             if not account or account.provider not in NOTES_PROVIDERS:
                 raise ValueError("Connect an account in AI Accounts first.")
             preview = prepare_sample_test(account)
-            estimate = estimate_cost(account.provider, account.model, preview.outgoing_text)
+            estimate = notes_estimate(preview, account.provider, account.model)
             short = f"worst case ${estimate['worst_case_usd']:.2f}" if estimate["billable"] else "no separate bill"
             self.notify(
                 "sample_test_preview",
@@ -1298,7 +1298,7 @@ class Desktop:
             )
             self._idle_notify(
                 "account_notice",
-                f"Sample test passed: {result['topics']} topics and {result['timeline']} timeline rows. No lecture of yours was read or changed.",
+                f"Sample test passed: {result['topics']} topics and {result['formulas']} formulas from two requests. No lecture of yours was read or changed.",
                 sample=True,
             )
         except (ProviderError, ValueError, TypeError, sqlite3.Error, OSError, RecursionError) as error:

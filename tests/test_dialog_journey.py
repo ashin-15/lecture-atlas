@@ -37,14 +37,20 @@ JOURNEY_ACTIONS = {
     "run_study_notes", "select_account", "toggle_checklist",
 }
 
+# WebKit delivers page messages, and GLib delivers events, one at a time and in order. Overlapping requests here
+# would let an older account list replace a newer one, which the app never does.
 BRIDGE_STUB = """
+let bridgeQueue = Promise.resolve();
 window.webkit = {messageHandlers: {library: {postMessage(text) {
-  fetch('__bridge', {method: 'POST', body: text});
+  bridgeQueue = bridgeQueue.then(() => fetch('__bridge', {method: 'POST', body: text}));
 }}}};
-setInterval(async () => {
-  const events = await (await fetch('__events')).json();
-  for (const event of events) window.receive(event);
-}, 40);
+(async () => {
+  for (;;) {
+    const events = await (await fetch('__events')).json();
+    for (const event of events) window.receive(event);
+    await new Promise(r => setTimeout(r, 40));
+  }
+})();
 """
 
 # The page script is one classic script, so the driver sees the same top-level names the app does.
@@ -85,6 +91,7 @@ DRIVER = """
     await reopenConsent();
     expect(!$('#notes-cap-row').hidden, 'the cap row for Claude');
     await note('default_cap', $('#notes-cap').value);
+    await note('both_requests_shown', [$('#notes-consent-preview').textContent, $('#notes-second-preview').textContent]);
     const box = selector => $(selector).getBoundingClientRect();
     await note('cap_row_below_redaction', box('#notes-cap-row').top >= box('#nred-custom').bottom);
     await note('cap_field_beside_label', (() => {
@@ -151,8 +158,9 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         library = Library(root / "lib")
         lecture_id, passages = sn.build_lecture(library)
-        reply = sn.model_reply(passages)
+        reply = sn.full_reply(passages)
         marker = passages[0]["text"]
+        lecture_words = passages[1]["text"]
 
         vault = AccountVault(root / "vault", store=MemoryStore())
         vault.upsert_account(
@@ -165,7 +173,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         )
 
         def pick(lecture_reply, sample_reply):
-            return lambda body: lecture_reply if marker in json.dumps(body) else sample_reply
+            return lambda body: (lecture_reply if lecture_words in json.dumps(body) else sample_reply)(body)
 
         sample = cloud.SampleTestTests.sample_reply(None)
 
@@ -191,7 +199,8 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         self.addCleanup(desktop._account_executor.shutdown, wait=True)
         desktop.notify = lambda event, value=None, **details: events.append(dict(event=event, value=value, **details))
         desktop._idle_notify = desktop.notify
-        desktop._idle_notify_accounts = lambda: events.append(dict(event="accounts", value=desktop.accounts_payload()))
+        # Read when delivered, as the app does on its main thread, so a slower thread cannot queue an old list last.
+        desktop._idle_notify_accounts = lambda: events.append(lambda: dict(event="accounts", value=desktop.accounts_payload()))
         desktop.view = mock.Mock()
 
         class Bridge(srv.Handler):
@@ -206,7 +215,8 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                 if self.route() == "__events":
                     drained = []
                     while events:
-                        drained.append(events.popleft())
+                        event = events.popleft()
+                        drained.append(event() if callable(event) else event)
                     return self.reply("application/json", json.dumps(drained).encode())
                 super().do_GET()
 
@@ -242,10 +252,11 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             desktop.view.get_uri.return_value = url
             profile = root / "profile"
             browser_log = root / "browser.log"
-            browser = subprocess.Popen(
-                ["chromium", "--headless=new", "--disable-gpu", "--no-sandbox", f"--user-data-dir={profile}", url],
-                stdout=subprocess.DEVNULL, stderr=browser_log.open("wb"),
-            )
+            with browser_log.open("wb") as errors:
+                browser = subprocess.Popen(
+                    ["chromium", "--headless=new", "--disable-gpu", "--no-sandbox", f"--user-data-dir={profile}", url],
+                    stdout=subprocess.DEVNULL, stderr=errors,
+                )
             try:
                 deadline = time.monotonic() + 90
                 while not finished.wait(0.5):
@@ -267,6 +278,10 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertNotIn("failed", logged, logged.get("failed"))
             self.assertIs(logged.get("finished"), True)
             self.assertEqual(logged["default_cap"], "3")
+            first, second = logged["both_requests_shown"]
+            self.assertIn(marker, first)
+            self.assertIn("from the first reply goes here", second)
+            self.assertIn("teach this lecture's material to a student who missed it", second)
             self.assertIs(logged["cap_row_below_redaction"], True)
             self.assertIs(logged["cap_field_beside_label"], True)
             self.assertIs(logged['approve_disabled_for_""'], True)
@@ -278,9 +293,9 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertEqual(caps, ["3", "0", "0", "2.5", ""])
             self.assertEqual([m["max_cost_usd"] for m in sent if m["action"] == "run_study_notes"], ["2.5", ""])
 
-            self.assertEqual([r["headers"]["x-api-key"] for r in claude.sends()], [cloud.CLAUDE_KEY] * 2)
-            self.assertNotIn(marker, json.dumps(claude.sends()[0]["body"]))
-            self.assertIn(marker, json.dumps(claude.sends()[1]["body"]))
-            self.assertEqual(len(gpt.sends()), 1)
+            # Two for the sample test, then two for the lecture.
+            self.assertEqual([r["headers"]["x-api-key"] for r in claude.sends()], [cloud.CLAUDE_KEY] * 4)
+            self.assertEqual([marker in json.dumps(r["body"]) for r in claude.sends()], [False, False, True, False])
+            self.assertEqual(len(gpt.sends()), 2)
             self.assertEqual(gpt.sends()[0]["body"]["input"][0]["content"].count(marker), 1)
             self.assertEqual(library.study_notes(lecture_id)["provider"], "chatgpt_plan")

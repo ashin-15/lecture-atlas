@@ -146,10 +146,15 @@ def claude_rates(model: str, prompt_tokens: int) -> tuple[float, float]:
     return CLAUDE_RATES[model]
 
 
-def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
-    """Worst-case and typical spend for one request; only the API key route is billed per send."""
+def estimate_cost(provider: str, model: str, outgoing_text: str, *, follow_up_bytes: int = 0) -> dict:
+    """Worst-case and typical spend; only the API key route is billed per send.
+
+    follow_up_bytes is the most a second request can send, for work that takes two. Both then count, so a cap
+    refuses before the first one leaves.
+    """
     # A token is at least one byte, so the UTF-8 byte count bounds the input tokens whatever the text is.
-    input_tokens = len(outgoing_text.encode("utf-8"))
+    requests = [len(outgoing_text.encode("utf-8")), *([follow_up_bytes] if follow_up_bytes else [])]
+    count = "Two requests. " if follow_up_bytes else ""
     if provider != "claude_api":
         plan = {
             "claude_code": "Claude plan's usage limits",
@@ -157,29 +162,34 @@ def estimate_cost(provider: str, model: str, outgoing_text: str) -> dict:
         }.get(provider, "ChatGPT plan allowance")
         return {
             "billable": False,
-            "input_tokens": input_tokens,
+            "input_tokens": sum(requests),
             "typical_usd": 0.0,
             "worst_case_usd": 0.0,
-            "summary": f"No separate bill: uses your {plan}.",
+            "summary": f"{count}No separate bill: {'both use' if follow_up_bytes else 'uses'} your {plan}.",
         }
-    rate_in, rate_out = claude_rates(model, input_tokens)
-    base = input_tokens * rate_in / 1e6
-    typical = base + TYPICAL_OUTPUT_TOKENS * rate_out / 1e6
-    worst = base + CLAUDE_MAX_OUTPUT_TOKENS * rate_out / 1e6
+    # A topic list runs about as long as the transcript it came from.
+    usual = [requests[0], *(min(requests[0], extra) for extra in requests[1:])]
+    typical = worst = 0.0
+    for input_tokens, usual_tokens in zip(requests, usual, strict=True):
+        rate_in, rate_out = claude_rates(model, input_tokens)
+        base = input_tokens * rate_in / 1e6
+        typical += usual_tokens * rate_in / 1e6 + TYPICAL_OUTPUT_TOKENS * rate_out / 1e6
+        worst += base + CLAUDE_MAX_OUTPUT_TOKENS * rate_out / 1e6
+    reply = "both replies reach" if follow_up_bytes else "the reply reaches"
     return {
         "billable": True,
-        "input_tokens": input_tokens,
+        "input_tokens": sum(requests),
         "typical_usd": typical,
         "worst_case_usd": worst,
         "summary": (
-            f"About ${typical:.2f} typical, at most ${worst:.2f} if the reply reaches the "
+            f"{count}About ${typical:.2f} typical, at most ${worst:.2f} if {reply} the "
             f"{CLAUDE_MAX_OUTPUT_TOKENS:,}-token limit (estimated from published rates, billed by Anthropic)."
         ),
     }
 
 
-def check_cap(provider: str, model: str, outgoing_text: str, max_cost_usd: object) -> None:
-    estimate = estimate_cost(provider, model, outgoing_text)
+def check_cap(provider: str, model: str, outgoing_text: str, max_cost_usd: object, *, follow_up_bytes: int = 0) -> None:
+    estimate = estimate_cost(provider, model, outgoing_text, follow_up_bytes=follow_up_bytes)
     if not estimate["billable"]:
         return
     cap = parse_cap(max_cost_usd)
@@ -1153,6 +1163,10 @@ def parse_claude_sse_stream(stream, *, secrets_to_scrub: tuple[str, ...] = ()) -
     return text, usage
 
 
+# A JSON escape, or a lone backslash that starts none: a model that forgets to double a LaTeX backslash writes \\pi.
+_JSON_BACKSLASH = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|\\')
+
+
 def parse_model_json(text: str, label: str, *, require_concepts: bool = True) -> dict:
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -1163,7 +1177,10 @@ def parse_model_json(text: str, label: str, *, require_concepts: bool = True) ->
             lines = lines[:-1]
         stripped = "\n".join(lines).strip()
     try:
-        data = json.loads(stripped)
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = json.loads(_JSON_BACKSLASH.sub(lambda m: m[0] if m[1] else "\\\\", stripped))
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ProviderError(f"{label} is not valid JSON.") from exc
     if not isinstance(data, dict):

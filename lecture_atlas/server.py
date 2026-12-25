@@ -11,7 +11,14 @@ from urllib.parse import parse_qs, urlsplit
 from .library import Library
 
 WEB = Path(__file__).parent / "web"
-ASSETS = {"index.html": "text/html", "style.css": "text/css", "app.js": "text/javascript"}
+ASSETS = {
+    "index.html": "text/html",
+    "style.css": "text/css",
+    "app.js": "text/javascript",
+    "katex/katex.min.css": "text/css",
+    "katex/katex.min.js": "text/javascript",
+}
+KATEX_FONT = re.compile(r"katex/fonts/KaTeX_[A-Za-z0-9]+-[A-Za-z]+\.woff2")
 
 
 def byte_range(value: str, size: int) -> tuple[int, int]:
@@ -61,6 +68,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route in ASSETS:
                 return self.reply(ASSETS[route], (WEB / route).read_bytes())
+            if KATEX_FONT.fullmatch(route) and (WEB / route).is_file():
+                return self.reply("font/woff2", (WEB / route).read_bytes())
             if route == "catalog":
                 data = library.catalog()
             elif route == "courses":

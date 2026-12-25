@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <title>Lecture Atlas</title>
+  <link rel="stylesheet" href="katex/katex.min.css">
   <link rel="stylesheet" href="style.css">
+  <script src="katex/katex.min.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -210,7 +212,7 @@
     <label>Redact custom names or terms (comma-separated)
       <input type="text" id="nred-custom" placeholder="e.g. Dr. Patel, Asha">
     </label>
-    <label id="notes-cap-row" hidden>Spending cap for this lecture, in dollars (nothing is sent if the worst case is higher)
+    <label id="notes-cap-row" hidden>Spending cap for both requests, in dollars (nothing is sent if their worst case is higher)
       <input type="number" id="notes-cap" min="0.01" step="any" value="3">
     </label>
     <div class="preview-meta">
@@ -218,7 +220,11 @@
       <span id="notes-preview-digest" class="mono"></span>
     </div>
     <p id="notes-cost-retention" class="muted-small"></p>
-    <pre id="notes-consent-preview" tabindex="0" aria-label="Exact outgoing study notes prompt preview"></pre>
+    <p class="request-note"><strong>Two requests go to this account.</strong> The first turns the transcript into a list of topics, times and claims. The second writes the notes from that list.</p>
+    <h2 class="request-title">Request 1: instructions and transcript</h2>
+    <pre id="notes-consent-preview" tabindex="0" aria-label="Exact text of the first request"></pre>
+    <h2 class="request-title">Request 2: instructions and the list from the first reply</h2>
+    <pre id="notes-second-preview" tabindex="0" aria-label="Exact instructions of the second request"></pre>
     <label id="reconstruction-gate" class="check explain-toggle">
       <input type="checkbox" id="include-reconstruction">
       Allow labeled AI reconstruction between clear expressions in worked examples (not spoken; structural check only)
@@ -228,11 +234,11 @@
       <input type="checkbox" id="confirm-notes-sharing">
       I have permission to share this text and it excludes prohibited children's information.
     </label>
-    <div id="notes-progress-bar" class="exp-summary" hidden>
+    <div id="notes-progress-bar" hidden>
       <span id="notes-progress-text">Preparing…</span>
       <button type="button" id="cancel-notes-run">Cancel</button>
     </div>
-    <p class="policy-note">Approval binds to the exact text above, the selected provider and model, and the reconstruction choice. Any change invalidates approval. One request goes to the one selected provider; stopping never switches providers or generates anything locally.</p>
+    <p class="policy-note">Approval binds to the exact text above, the selected provider and model, and the reconstruction choice. Any change invalidates approval. The app removes quotes the transcript does not contain, and applies your redactions again, before the list goes back out. The transcript itself is sent once. If either request fails or you cancel, your saved notes stay as they are, and the app never switches providers.</p>
     <div class="actions">
       <button type="button" id="cancel-notes-consent">Cancel</button>
       <button type="button" id="approve-notes" class="primary">Approve &amp; write notes</button>

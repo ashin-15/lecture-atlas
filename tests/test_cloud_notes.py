@@ -1,4 +1,7 @@
-"""One selected cloud provider writes the whole study document from approved transcript text.
+"""One selected cloud provider writes the whole study document from approved transcript text, in two requests.
+
+Intent (the person's words): "Split generation into two passes. The first extracts topics, timestamps and claims. The
+second writes the notes from that extraction", "Allow standard knowledge, but label it" and their study-note rules.
 
 Every lecture, quote and reply is synthetic and every provider is a disposable loopback stand-in.
 """
@@ -24,6 +27,10 @@ import synthetic_notes as sn
 from lecture_atlas.cloud_notes import (
     MAX_OUTGOING_CHARS,
     _sample_library,
+    check_topic_list,
+    follow_up_bytes,
+    notes_estimate,
+    notes_request_text,
     prepare_cloud_notes_preview,
     prepare_sample_test,
     run_cloud_notes,
@@ -40,6 +47,7 @@ from lecture_atlas.providers import (
     ProviderError,
     estimate_cost,
 )
+from lecture_atlas.redaction import RedactionOptions
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
 CLAUDE_KEY = "sk-ant-synthetic-key-0001"
@@ -132,7 +140,7 @@ class CloudNotesCase(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.library = Library(self.root / "lib")
         self.lid, self.passages = sn.build_lecture(self.library)
-        self.reply = sn.model_reply(self.passages)
+        self.reply = sn.full_reply(self.passages)
         self.vault = AccountVault(self.root / "vault", store=MemoryStore())
 
     def connect_claude(self, model=CLAUDE_MODEL):
@@ -167,9 +175,16 @@ class CloudNotesCase(unittest.TestCase):
         args.update(overrides)
         return run_cloud_notes(self.library, self.vault, self.lid, **args)
 
+    def assert_second_request(self, text, preview):
+        """The second request is the shown instructions followed by the checked list, and nothing of the transcript's own layout."""
+        head, _, listed = text.partition("\n\nEXTRACTED TOPICS:\n")
+        self.assertEqual(head, preview.follow_up_instructions)
+        self.assertEqual([t["title"] for t in json.loads(listed)["topics"]], ["Discrete quantities", "Continuous densities"])
+        self.assertNotIn(self.passages[0]["text"], text, "a passage no claim quotes has no reason to be sent twice")
+
 
 class ClaudeClientTests(CloudNotesCase):
-    def test_claude_key_is_checked_without_lecture_text_and_notes_use_one_request(self):
+    def test_claude_key_is_checked_without_lecture_text_and_notes_use_two_requests(self):
         with StandIn(claude_reply=self.reply) as stand_in:
             models = ClaudeAPIClient(stand_in.base).list_models(CLAUDE_KEY)
             self.assertEqual(models, (CLAUDE_MODEL, "claude-sonnet-5-6"))
@@ -180,17 +195,18 @@ class ClaudeClientTests(CloudNotesCase):
             preview = self.approve("claude_api", "claude_api", CLAUDE_MODEL)
             saved = self.run_claude(stand_in)
             sends = stand_in.sends()
-            self.assertEqual(len(sends), 1)
-            body = sends[0]["body"]
-            self.assertEqual(body["messages"], [{"role": "user", "content": preview.outgoing_text}])
-            self.assertTrue(body["stream"])
-            self.assertEqual(body["model"], CLAUDE_MODEL)
+            self.assertEqual(len(sends), 2)
+            self.assertEqual(sends[0]["body"]["messages"], [{"role": "user", "content": preview.outgoing_text}])
+            self.assert_second_request(sends[1]["body"]["messages"][0]["content"], preview)
+            for send in sends:
+                self.assertTrue(send["body"]["stream"])
+                self.assertEqual(send["body"]["model"], CLAUDE_MODEL)
             self.assertEqual(saved["provider"], "claude_api")
-            self.assertEqual(saved["document"]["version"], 2)
-            self.assertEqual(saved["document"]["usage"]["input_tokens"], 1200)
-            self.assertEqual(saved["document"]["usage"]["output_tokens"], 4000)
-            # 1200 in at $4 and 4000 out at $20 per million tokens.
-            self.assertAlmostEqual(saved["document"]["usage"]["spend_usd"], 0.0848, places=4)
+            self.assertEqual(saved["document"]["version"], 3)
+            # Each reply reports 1200 in at $4 and 4000 out at $20 per million tokens.
+            self.assertEqual(
+                saved["document"]["usage"], {"input_tokens": 2400, "output_tokens": 8000, "requests": 2, "spend_usd": 0.1696}
+            )
 
     def test_refused_key_error_never_echoes_the_key(self):
         with StandIn(status=401) as stand_in:
@@ -201,15 +217,17 @@ class ClaudeClientTests(CloudNotesCase):
 
     def test_cut_off_or_unfinished_reply_never_replaces_notes(self):
         self.connect_claude()
+        topics = sn.topic_reply(self.passages)
         for label, events in (
-            ("limit", StandIn.claude_stream(self.reply, stop_reason="max_tokens")),
-            ("paused", StandIn.claude_stream(self.reply, stop_reason="pause_turn")),
-            ("no reason", StandIn.claude_stream(self.reply, stop_reason=None)),
-            ("unfinished", StandIn.claude_stream(self.reply).replace('event: message_stop\ndata: {"type": "message_stop"}\n\n', "")),
+            ("limit", StandIn.claude_stream(topics, stop_reason="max_tokens")),
+            ("paused", StandIn.claude_stream(topics, stop_reason="pause_turn")),
+            ("no reason", StandIn.claude_stream(topics, stop_reason=None)),
+            ("unfinished", StandIn.claude_stream(topics).replace('event: message_stop\ndata: {"type": "message_stop"}\n\n', "")),
         ):
             with self.subTest(label), StandIn(claude_events=events) as stand_in:
                 with self.assertRaises(ProviderError):
                     self.run_claude(stand_in)
+                self.assertEqual(len(stand_in.sends()), 1, "an unusable first reply stops the second request")
                 self.assertIsNone(self.library.study_notes(self.lid))
 
     def test_claude_client_refuses_a_non_loopback_stand_in_address(self):
@@ -231,16 +249,18 @@ class SameDocumentTests(CloudNotesCase):
             )
             self.vault.select("claude_api")
             via_claude = self.run_claude(claude)
-        self.assertEqual(len(gpt.sends()), 1)
-        self.assertEqual(gpt.sends()[0]["path"], "/v1/responses")
+        self.assertEqual([r["path"] for r in gpt.sends()], ["/v1/responses"] * 2)
+        self.assert_second_request(gpt.sends()[1]["body"]["input"][0]["content"], preview_gpt)
         self.assertEqual(
             gpt.sends()[0]["body"],
             {"model": "synthetic-gpt", "store": False, "stream": True, "input": [{"role": "user", "content": preview_gpt.outgoing_text}]},
         )
-        self.assertEqual(gpt.sends()[0]["headers"]["authorization"], "Bearer synthetic-access-token")
-        (claude_post,) = claude.sends()
-        self.assertEqual(claude_post["headers"]["x-api-key"], CLAUDE_KEY)
-        self.assertEqual(claude_post["body"]["messages"], [{"role": "user", "content": preview_gpt.outgoing_text}])
+        self.assertEqual({r["headers"]["authorization"] for r in gpt.sends()}, {"Bearer synthetic-access-token"})
+        self.assertEqual({r["headers"]["x-api-key"] for r in claude.sends()}, {CLAUDE_KEY})
+        self.assertEqual(
+            [r["body"]["messages"][0]["content"] for r in claude.sends()],
+            [r["body"]["input"][0]["content"] for r in gpt.sends()],
+        )
         self.assertEqual(preview_gpt.outgoing_text, self.approve("claude_api", "claude_api", CLAUDE_MODEL).outgoing_text)
         doc_gpt, doc_claude = via_gpt["document"], via_claude["document"]
         for key in ("source_note", "usage"):
@@ -248,7 +268,7 @@ class SameDocumentTests(CloudNotesCase):
             doc_claude.pop(key, None)
         self.assertEqual(doc_gpt, doc_claude)
         self.assertEqual(via_gpt["mode"], "notes_cloud")
-        # The concept map comes from the same single document, never a second request.
+        # The side map comes from the checked topic list, never a third request.
         self.assertEqual([n["title"] for n in self.library.concept_map(self.lid)["nodes"]], ["Discrete quantities", "Continuous densities"])
 
 
@@ -262,12 +282,12 @@ class ConsentTests(CloudNotesCase):
             self.assertNotIn("prof.example@example.test", preview.outgoing_text)
             self.assertIn("[email redacted]", preview.outgoing_text)
             self.run_claude(stand_in)
-            (post,) = stand_in.sends()
-            self.assertEqual(set(post["body"]), {"model", "max_tokens", "stream", "messages"})
-            (message,) = post["body"]["messages"]
-            self.assertIsInstance(message["content"], str)
-            self.assertNotIn("prof.example@example.test", message["content"])
-            self.assertEqual(message["content"], preview.outgoing_text)
+            for post in stand_in.sends():
+                self.assertEqual(set(post["body"]), {"model", "max_tokens", "stream", "messages"})
+                (message,) = post["body"]["messages"]
+                self.assertIsInstance(message["content"], str)
+                self.assertNotIn("prof.example@example.test", message["content"])
+            self.assertEqual(stand_in.sends()[0]["body"]["messages"][0]["content"], preview.outgoing_text)
             stand_in.requests.clear()
 
             with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
@@ -277,6 +297,29 @@ class ConsentTests(CloudNotesCase):
             with self.assertRaisesRegex(ValueError, "permission to share"):
                 self.run_claude(stand_in, sharing_confirmed=False)
             self.assertEqual(stand_in.requests, [])
+
+    def test_the_review_holds_both_requests_and_one_yes_covers_no_other_instructions(self):
+        # Intent: "Consent, preview and cost must stay true for two requests."
+        self.connect_claude()
+        shown = self.approve("claude_api", "claude_api", CLAUDE_MODEL).to_dict()
+        self.assertIn("teach this lecture's material to a student who missed it", shown["follow_up_instructions"])
+        self.assertTrue(shown["estimated_cost"].startswith("Two requests."))
+        with StandIn(claude_reply=self.reply) as stand_in, \
+                mock.patch("lecture_atlas.redaction.NOTES_INSTRUCTIONS", "Something nobody reviewed."):
+            with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
+                self.run_claude(stand_in, approved_sha256=shown["sha256"])
+            self.assertEqual(stand_in.requests, [])
+
+    def test_the_second_request_carries_no_private_word_the_first_reply_guessed(self):
+        # Intent: redaction covers "each send"; the first reply is new text that no one reviewed.
+        topics = sn.topic_reply(self.passages)
+        topics["topics"][0]["claims"][0]["text"] = "Ask prof.example@example.test about the mean."
+        topics["topics"][0]["summary"] = "Details at https://example.test/mean and from Dr Weighted."
+        preview = self.approve("claude_api", "claude_api", CLAUDE_MODEL)
+        options = RedactionOptions.from_dict({"custom_terms": "Weighted"})
+        sent = notes_request_text(preview, check_topic_list(topics, self.passages, self.library.get_lecture(self.lid), options))
+        for private in ("prof.example@example.test", "https://example.test/mean", "Dr Weighted"):
+            self.assertNotIn(private, sent)
 
     def test_selecting_another_account_after_the_preview_sends_nothing(self):
         self.connect_chatgpt()
@@ -318,7 +361,7 @@ class CapAndFailureTests(CloudNotesCase):
                 with self.subTest(bad), self.assertRaisesRegex(ValueError, "cap"):
                     prepare_cloud_notes_preview(self.library, self.lid, None, account_id="claude_api", provider="claude_api", model=CLAUDE_MODEL, max_cost_usd=bad)
             self.run_claude(stand_in, max_cost_usd=str(DEFAULT_CAP_USD))
-            self.assertEqual(len(stand_in.sends()), 1)
+            self.assertEqual(len(stand_in.sends()), 2)
 
     def test_estimate_has_no_bill_for_chatgpt_plan_and_bounds_claude_cost_by_bytes(self):
         self.assertFalse(estimate_cost("chatgpt_plan", "x", "a" * 3000)["billable"])
@@ -327,6 +370,18 @@ class CapAndFailureTests(CloudNotesCase):
         # Two-byte characters count twice: 1,000 of them are 2,000 input tokens.
         self.assertAlmostEqual(estimate_cost("claude_api", CLAUDE_MODEL, "é" * 1000)["worst_case_usd"], 0.648, places=6)
 
+    def test_the_worst_case_adds_the_longest_second_request_to_the_first(self):
+        # Intent: "The spending cap covers both and refuses before the first."
+        # 1,000 + 500,000 input tokens at $4 and twice 32,000 output tokens at $20 per million.
+        both = estimate_cost("claude_api", CLAUDE_MODEL, "a" * 1000, follow_up_bytes=500_000)
+        self.assertAlmostEqual(both["worst_case_usd"], 3.284, places=6)
+        preview = self.approve("claude_api", "claude_api", CLAUDE_MODEL)
+        listed = check_topic_list(sn.topic_reply(self.passages), self.passages, self.library.get_lecture(self.lid), RedactionOptions())
+        self.assertLess(len(notes_request_text(preview, listed).encode()), follow_up_bytes(preview))
+        listed["topics"][0]["claims"][0]["text"] = "é" * 60_000
+        with self.assertRaisesRegex(ValueError, "too long for the second request"):
+            notes_request_text(preview, listed)
+
     def test_a_model_without_a_verified_price_cannot_be_used(self):
         with self.assertRaisesRegex(ValueError, "No verified price for claude-fable-5-2"):
             estimate_cost("claude_api", "claude-fable-5-2", "text")
@@ -334,7 +389,7 @@ class CapAndFailureTests(CloudNotesCase):
     def test_cap_equal_to_the_worst_case_minus_a_fraction_of_a_cent_still_refuses(self):
         self.connect_claude()
         preview = self.approve("claude_api", "claude_api", CLAUDE_MODEL)
-        worst = estimate_cost("claude_api", CLAUDE_MODEL, preview.outgoing_text)["worst_case_usd"]
+        worst = notes_estimate(preview, "claude_api", CLAUDE_MODEL)["worst_case_usd"]
         with StandIn(claude_reply=self.reply) as stand_in:
             with self.assertRaisesRegex(ValueError, "above your"):
                 self.run_claude(stand_in, max_cost_usd=repr(worst - 0.00001))
@@ -350,7 +405,7 @@ class CapAndFailureTests(CloudNotesCase):
                 approved_sha256=preview.sha256, expected_provider="chatgpt_plan", expected_model="synthetic-gpt",
                 sharing_confirmed=True, max_cost_usd="0", chatgpt_config=ChatGPTAuthConfig(api_base=gpt.base),
             )
-            self.assertEqual(len(gpt.sends()), 1)
+            self.assertEqual(len(gpt.sends()), 2)
 
     def test_provider_failure_keeps_previous_notes(self):
         self.connect_claude()
@@ -390,68 +445,191 @@ class CapAndFailureTests(CloudNotesCase):
             self.assertEqual(untouched.requests, [])
 
 
-class DocumentStructureTests(CloudNotesCase):
-    def validate(self, reply=None, **kw):
-        return validate_cloud_notes(reply or self.reply, self.passages, self.library.get_lecture(self.lid), provider_label="Claude", model=CLAUDE_MODEL, **kw)
+class ReplyCase(CloudNotesCase):
+    """Checks one edited pair of replies directly; no provider is involved."""
 
+    def validate(self, edit=None, *, topics=None, passages=None, **kw):
+        passages = passages or self.passages
+        lecture = self.library.get_lecture(self.lid)
+        listed = check_topic_list(topics or sn.topic_reply(passages), passages, lecture, RedactionOptions())
+        notes = sn.notes_reply()
+        if edit:
+            edit(notes)
+        return validate_cloud_notes(notes, listed, passages, lecture, provider_label="Claude", model=CLAUDE_MODEL, **kw)
+
+
+class DocumentStructureTests(ReplyCase):
     def test_every_reference_section_is_present_and_computed_locally(self):
         doc, map_data = self.validate()
-        self.assertEqual(doc["version"], 2)
+        self.assertEqual(doc["version"], 3)
         self.assertIn("No audio was sent", doc["source_note"])
         self.assertIn(CLAUDE_MODEL, doc["source_note"])
         self.assertEqual(doc["day"], sn.LECTURE["day"])
-        # Timeline times come from the cited passages, covering the lecture in order with no gaps.
-        starts = [row["range"]["start"] for row in doc["timeline"]]
-        self.assertEqual(starts, [0.0, 20.5, 58.5, 115.5])
-        self.assertEqual(doc["timeline"][0]["range"]["end"], 20.0)
-        self.assertEqual(doc["timeline_gaps"], [])
-        self.assertEqual([len(level["cards"]) for level in doc["map"]["levels"]], [1, 1, 3, 1])
-        self.assertTrue(all(c["size"] == "small" for c in doc["map"]["levels"][2]["cards"]))
-        types = {b["type"] for t in doc["topics"] for b in t["blocks"]}
-        self.assertTrue({"paragraph", "main_idea", "formula", "bullets", "numbered", "table", "cards", "subheading", "note"} <= types)
-        self.assertEqual([b["style"] for b in doc["topics"][1]["blocks"] if b["type"] == "numbered"], ["letters"])
-        self.assertTrue(any(b.get("lines") and len(b["lines"]) == 1 for b in doc["topics"][0]["blocks"]))
-        self.assertEqual([h["id"] for h in doc["highlights"]], ["h-key", "h-problems"])
-        self.assertEqual(doc["highlights"][1]["time_note"], "Used throughout the problem set")
-        self.assertEqual([len(t["revise"]) for t in doc["topics"]], [2, 1])
-        self.assertEqual(len(doc["formula_sheet"]), 2)
+        # Topic times come from the cited passages; the opening passage no topic covers is reported.
+        self.assertEqual([(t["range"]["start"], t["range"]["end"]) for t in doc["topics"]], [(8.5, 58.0), (58.5, 126.0)])
+        self.assertEqual([(g["start"], g["end"]) for g in doc["timeline_gaps"]], [(0.0, 8.0)])
+        # The sheet is collected from the main formulas and key results, each once.
+        self.assertEqual(
+            [f["latex"] for f in doc["formula_sheet"]],
+            [sn.MEAN, "\\sigma^2 = \\sum x_i^2 p_i - \\mu^2", sn.DENSITY, sn.CONSTANT],
+        )
+        self.assertEqual([f["origin"] for f in doc["formula_sheet"]], ["lecture", "standard", "lecture", "lecture"])
         self.assertEqual(len(doc["learning_checklist"]), 2)
         self.assertEqual(len(map_data["nodes"]), 2)
-        # sum and integral limits survive validation for display.
-        mean = doc["formula_sheet"][0]["math"]["expr"]["items"][2]
-        self.assertEqual(mean["type"], "sum")
-        self.assertIn("lower", mean)
-        self.assertIn("upper", mean)
+        self.assertEqual((doc["withheld"], doc["shortfalls"], doc["flagged_items"]), ([], [], 0))
 
-    def test_unsupported_formula_clock_times_and_fake_quotes_never_reach_the_document(self):
-        reply = json.loads(json.dumps(self.reply))
-        invented = sn.math({"type": "mi", "value": "E"}, "E = mc^2")
-        reply["topics"][0]["blocks"].append({"type": "formula", "math": invented, "sources": [{"passage_id": self.passages[3]["id"], "quote": self.passages[3]["text"]}]})
-        reply["topics"][0]["blocks"].append({"type": "paragraph", "text": "Unquoted claim", "sources": [{"passage_id": self.passages[3]["id"], "quote": "never said in class"}]})
-        reply["highlights"][1]["time_note"] = "Around 12:30 and 15:00 in class"
-        reply["timeline"][0]["start_passage_id"] = 99999
-        doc, _ = self.validate(reply)
-        self.assertEqual(len(doc["topics"][0]["blocks"]), 8)
-        self.assertEqual(doc["withheld"][0]["what"], "formula")
-        self.assertFalse(doc["topics"][0]["blocks"][-1]["verified"])
-        self.assertNotIn("12:30", doc["highlights"][1]["time_note"])
-        self.assertEqual(len(doc["timeline"]), 3)
-        self.assertEqual(doc["timeline_gaps"][0]["start"], 0.0)
+    def test_unsupported_formula_clock_times_and_fake_quotes_never_pass_as_said_in_the_lecture(self):
+        topics = sn.topic_reply(self.passages)
+        topics["topics"][0]["claims"][2]["sources"][0]["quote"] = "never said in class"
+        topics["topics"].append({"id": "x", "title": "Around 12:30", "start_passage_id": 99999, "end_passage_id": 99999,
+                                 "claims": [{"kind": "statement", "text": "Nowhere", "sources": []}]})
+
+        def edit(notes):
+            notes["topics"][0]["meaning"] += [
+                {"type": "formula", "name": "Energy", "latex": "E = mc^2", "spoken": "e equals m c squared", "conditions": None,
+                 "key_result": True, "origin": "lecture", "claims": ["c1"]},
+                {"type": "paragraph", "text": "Unquoted claim", "origin": "lecture", "claims": ["c3"]},
+            ]
+
+        doc, _ = self.validate(edit, topics=topics)
+        self.assertEqual(len(doc["topics"]), 2)
+        energy, unquoted = doc["topics"][0]["meaning"][-2:]
+        self.assertEqual((energy["matched"], energy["key_result"]), (False, False))
+        self.assertFalse(unquoted["matched"])
+        self.assertNotIn("E = mc^2", json.dumps(doc["formula_sheet"]))
+        self.assertEqual(doc["flagged_items"], 2)
 
     def test_a_lecture_without_equations_or_tables_needs_none(self):
-        reply = {
-            "title": "A talk with no equations",
-            "overview": "A short plan.",
-            "connections": ["The plan leads to the topic."],
-            "map": {"levels": [{"cards": [{"title": "Plan"}]}]},
-            "timeline": [{"title": "Everything", "start_passage_id": self.passages[0]["id"], "end_passage_id": self.passages[-1]["id"], "points": []}],
-            "topics": [{"id": "only", "title": "One idea", "start_passage_id": self.passages[0]["id"], "end_passage_id": self.passages[0]["id"],
-                        "blocks": [{"type": "paragraph", "text": "A plan.", "sources": [{"passage_id": self.passages[0]["id"], "quote": self.passages[0]["text"]}]}]}],
-        }
-        doc, _ = self.validate(reply)
-        self.assertEqual(doc["highlights"], [])
+        topics = {"title": "A talk with no equations", "main_topic": "A plan.", "topics": [
+            {"id": "only", "title": "One idea", "start_passage_id": self.passages[0]["id"], "end_passage_id": self.passages[0]["id"],
+             "summary": "A plan.", "claims": [sn._claim("statement", "A plan.", self.passages[0])]}]}
+
+        def edit(notes):
+            notes.update(
+                central_formula=None, learning_checklist=[], map={"nodes": [{"id": "plan", "title": "Plan"}], "links": []},
+                topics=[{"id": "t1", "idea": {"text": "A plan.", "origin": "lecture", "claims": ["c1"]}, "main_formula": None}],
+            )
+
+        doc, _ = self.validate(edit, topics=topics)
         self.assertEqual(doc["formula_sheet"], [])
-        self.assertEqual(doc["progression"], [])
+        self.assertIsNone(doc["topics"][0]["main_formula"])
+
+    def test_a_real_reply_for_the_bundled_chapter_passes_every_check(self):
+        with _sample_library() as (library, _):
+            lecture = next(lec for lec in library.catalog() if "Symmetric matrix" in lec["title"])
+            passages = library.passages(lecture["id"])
+            listed = check_topic_list(sn.SAMPLE_REPLIES["topics"], passages, lecture, RedactionOptions())
+            doc, _ = validate_cloud_notes(sn.SAMPLE_REPLIES["notes"], listed, passages, lecture)
+        self.assertEqual((doc["withheld"], doc["shortfalls"], doc["flagged_items"]), ([], [], 0))
+        # The chapter says its board proof was missed; the notes supply the bound and say it is added.
+        bound = doc["topics"][1]["main_formula"]
+        self.assertEqual((bound["latex"], bound["origin"]), (r"\frac{x^{T}Ax}{x^{T}x} \ge \lambda_{\min}(A)", "standard"))
+
+
+class StandardKnowledgeTests(ReplyCase):
+    """Intent: the person's two examples of what the strict transcript rule cost, and "allow standard knowledge, but label it"."""
+
+    def garbled(self, spoken, latex, text):
+        passages = [dict(p) for p in self.passages]
+        passages[2]["text"] = spoken
+        topics = sn.topic_reply(passages)
+        topics["topics"][0]["claims"][1] = sn._claim("formula", text, passages[2], latex, garbled=True)
+        return passages, topics
+
+    def test_cosine_even_and_sine_odd_survive_a_transcript_that_swaps_them(self):
+        passages, topics = self.garbled("So one of these is even and the sign one is, uh, the cosign is odd.", None, "Garbled parity labels.")
+        table = {"type": "table", "headers": ["Function", "Parity"], "rows": [["$\\cos x$", "even"], ["$\\sin x$", "odd"]],
+                 "origin": "standard", "claims": ["c2"]}
+        doc, _ = self.validate(lambda n: n["topics"][0]["meaning"].append(table), topics=topics, passages=passages)
+        kept = doc["topics"][0]["meaning"][-1]
+        self.assertEqual(
+            [[cell[0]["math"]["latex"] if isinstance(cell[0], dict) else cell[0] for cell in row] for row in kept["rows"]],
+            [[r"\cos x", "even"], [r"\sin x", "odd"]],
+        )
+        self.assertEqual((kept["origin"], kept["matched"]), ("standard", True))
+        self.assertEqual(doc["withheld"], [])
+
+    def test_the_third_taylor_term_heard_as_f_double_dash_keeps_its_correct_derivative(self):
+        passages, topics = self.garbled("plus h cubed over three factorial F double dash of x naught", None, "Garbled third term.")
+        taylor = r"f(x_0+h) = f(x_0) + h f'(x_0) + \frac{h^2}{2!} f''(x_0) + \frac{h^3}{3!} f'''(x_0) + \cdots"
+        formula = {"type": "formula", "name": "Taylor series", "latex": taylor, "spoken": None, "conditions": None, "key_result": True,
+                   "origin": "standard", "claims": ["c2"]}
+        doc, _ = self.validate(lambda n: n["topics"][0].update(main_formula=formula), topics=topics, passages=passages)
+        kept = doc["topics"][0]["main_formula"]
+        self.assertEqual((kept["latex"], kept["origin"], kept["matched"], kept["key_result"]), (taylor, "standard", True, True))
+        self.assertEqual((doc["formula_sheet"][0]["latex"], doc["formula_sheet"][0]["origin"]), (taylor, "standard"))
+        self.assertEqual(doc["withheld"], [])
+
+    def test_a_block_without_an_origin_is_never_presented_as_said_in_the_lecture(self):
+        doc, _ = self.validate(lambda n: n["topics"][0]["idea"].pop("origin"))
+        self.assertEqual(doc["topics"][0]["idea"]["origin"], "standard")
+
+    def test_an_example_or_remark_the_lecture_never_gave_is_withheld(self):
+        # Intent: "Never invent examples, numbers, applications or remarks and attribute them to the lecture."
+        def edit(notes):
+            notes["topics"][0]["working"].append({
+                "type": "example", "title": "A loaded die", "steps": [{"why": "Weigh it.", "latex": "p_6 = 0.5"}],
+                "key_result": False, "origin": "lecture", "claims": []})
+            notes["topics"][0]["remarks"].append(
+                {"type": "remark", "kind": "exam_hint", "text": "The lecturer says this is on the exam.", "origin": "lecture", "claims": []})
+
+        doc, _ = self.validate(edit)
+        self.assertEqual([w["what"] for w in doc["withheld"]], ["example", "remark"])
+        self.assertNotIn("loaded die", json.dumps(doc["topics"]))
+        self.assertNotIn("on the exam", json.dumps(doc["topics"]))
+
+
+class StudyNoteRuleTests(ReplyCase):
+    """Intent: the person's study-note rules, for the ones the app itself checks."""
+
+    def test_an_idea_is_one_sentence_and_the_rest_opens_the_explanation(self):
+        doc, _ = self.validate(lambda n: n["topics"][0]["idea"].update(text="Weights add to one. Each value counts by its weight."))
+        self.assertEqual(doc["topics"][0]["idea"]["text"], ["Weights add to one."])
+        self.assertEqual(doc["topics"][0]["meaning"][0]["text"], ["Each value counts by its weight."])
+
+    def test_the_explanation_teaches_the_idea_and_keeps_its_origin(self):
+        # The first pass describes the lecture ("the lecturer states"); the Explanation view must not repeat that.
+        topics = sn.topic_reply(self.passages)
+        topics["topics"][0]["summary"] = "The lecturer states the mean."
+        _, map_data = self.validate(lambda n: n["topics"][0]["idea"].update(text="Weights add to one.", origin="standard"), topics=topics)
+        self.assertEqual((map_data["nodes"][0]["summary"], map_data["nodes"][0]["origin"]), ("Weights add to one.", "standard"))
+
+    def test_narration_missing_working_and_a_missing_principle_are_recorded(self):
+        def edit(notes):
+            notes["overview"] = "The lecturer says a distribution has a mean."
+            notes["topics"][0]["working"] = []
+            notes["topics"][0]["principle"] = None
+
+        doc, _ = self.validate(edit)
+        self.assertEqual(len(doc["shortfalls"]), 3)
+        for part, message in zip(("neither a derivation", "principle", "describe the lecturer"), doc["shortfalls"], strict=True):
+            self.assertIn(part, message)
+
+    def test_a_result_that_closes_its_own_derivation_is_boxed_once(self):
+        # Intent: "box only the key results".
+        doc, _ = self.validate(lambda n: n["topics"][1]["working"][0]["steps"].append(
+            {"why": "So the area is one.", "latex": sn.DENSITY, "spoken": sn.DENSITY_WORDS, "origin": "standard"}))
+        topic = doc["topics"][1]
+        self.assertEqual((topic["main_formula"]["key_result"], topic["working"][0]["key_result"]), (True, False))
+
+    def test_map_rows_follow_dependencies_and_hold_the_central_formula(self):
+        # Intent: "Build the concept map from dependencies between ideas, not lecture order. Include the central formula."
+        def edit(notes):
+            notes["map"]["links"].append({"from": "variance", "to": "weights", "why": "A circle."})
+            notes["map"]["nodes"] = [n for n in notes["map"]["nodes"] if n["id"] != "density"]
+            notes["central_formula"] = {"name": "Density condition", "latex": sn.DENSITY, "topic_id": "t2"}
+
+        doc, _ = self.validate(edit)
+        nodes = {n["id"]: n for n in doc["map"]["nodes"]}
+        self.assertEqual({k: n["level"] for k, n in nodes.items()}, {"weights": 0, "mean": 1, "variance": 2, "central-formula": 0})
+        self.assertEqual([n["id"] for n in doc["map"]["nodes"] if n["central"]], ["central-formula"])
+        self.assertEqual(nodes["central-formula"]["latex"], sn.DENSITY)
+        self.assertEqual([(link["from"], link["to"]) for link in doc["map"]["links"]], [("weights", "mean"), ("mean", "variance")])
+
+    def test_a_central_formula_written_with_its_condition_is_not_added_to_the_map_twice(self):
+        # Codex returned this for the bundled chapter: the map node carried no condition, the central formula did.
+        doc, _ = self.validate(lambda n: n.update(central_formula={"name": "Mean", "latex": sn.MEAN + r"\qquad (n \ge 1)", "topic_id": "t1"}))
+        self.assertEqual([(n["id"], n["central"]) for n in doc["map"]["nodes"] if n["title"] == "Mean"], [("mean", True)])
 
 
 class OfflineReadingTests(CloudNotesCase):
@@ -462,7 +640,7 @@ class OfflineReadingTests(CloudNotesCase):
         reopened = Library(self.library.directory)
         again = reopened.study_notes(self.lid)
         self.assertEqual(again["document"], saved["document"])
-        self.assertEqual(again["document"]["topics"][0]["blocks"][2]["lines"][0]["text"], "μ = Σ_{i=1}^{n} x_i p_i")
+        self.assertEqual(again["document"]["topics"][0]["main_formula"]["latex"], r"\mu = \sum_{i=1}^{n} x_i p_i")
         self.assertIsNotNone(reopened.concept_map(self.lid))
 
 
@@ -483,23 +661,53 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
         self.assertEqual(self.library.concept_map(self.lid), self.map_before)
         self.assertEqual(notes["checklist_state"], {self.tick_id: True})
 
-    def test_a_reply_with_only_a_title_and_one_timeline_row_replaces_nothing(self):
-        partial = {
-            "title": "Partial",
-            "timeline": [{"title": "All", "start_passage_id": self.passages[0]["id"], "end_passage_id": self.passages[-1]["id"], "points": []}],
-        }
-        with StandIn(claude_reply=partial) as stand_in:
-            with self.assertRaisesRegex(ValueError, "missing a usable topics, overview, concept map, connections"):
-                self.run_claude(stand_in)
+    def run_with_notes(self, notes):
+        with StandIn(claude_reply=sn.two_requests(sn.topic_reply(self.passages), notes)) as stand_in:
+            self.run_claude(stand_in)
+
+    def test_a_reply_with_only_a_title_replaces_nothing(self):
+        with self.assertRaisesRegex(ValueError, "missing a usable topics, overview, concept map"):
+            self.run_with_notes({"title": "Partial"})
         self.assert_previous_records_untouched()
 
     def test_a_reply_whose_topics_have_no_content_replaces_nothing(self):
-        hollow = json.loads(json.dumps(self.reply))
-        for topic in hollow["topics"]:
-            topic["blocks"] = []
-        with StandIn(claude_reply=hollow) as stand_in:
-            with self.assertRaisesRegex(ValueError, "missing a usable topics"):
+        hollow = sn.notes_reply()
+        hollow["topics"] = [{"id": topic["id"]} for topic in hollow["topics"]]
+        with self.assertRaisesRegex(ValueError, "missing a usable topics"):
+            self.run_with_notes(hollow)
+        self.assert_previous_records_untouched()
+
+    def test_a_first_reply_without_topics_stops_before_the_second_request(self):
+        with StandIn(claude_reply={"title": "Nothing", "topics": []}) as stand_in:
+            with self.assertRaisesRegex(ValueError, "second request was not sent"):
                 self.run_claude(stand_in)
+            self.assertEqual(len(stand_in.sends()), 1)
+        self.assert_previous_records_untouched()
+
+    def test_cancelling_between_the_two_requests_sends_no_second(self):
+        # Intent: "Cancel works between them."
+        stop = threading.Event()
+
+        def answer_then_cancel(body):
+            stop.set()
+            return self.reply(body)
+
+        with StandIn(claude_reply=answer_then_cancel) as stand_in:
+            with self.assertRaisesRegex(ValueError, "Cancelled"):
+                self.run_claude(stand_in, cancel_event=stop)
+            self.assertEqual(len(stand_in.sends()), 1)
+        self.assert_previous_records_untouched()
+
+    def test_a_failed_second_request_leaves_saved_notes_and_map_unchanged(self):
+        # Intent: "If the second pass fails, saved notes and map stay unchanged."
+        def answer_first_only(body):
+            reply = self.reply(body)
+            return reply if "main_topic" in reply else {"unusable": True}
+
+        with StandIn(claude_reply=answer_first_only) as stand_in:
+            with self.assertRaisesRegex(ValueError, "Existing notes were kept"):
+                self.run_claude(stand_in)
+            self.assertEqual(len(stand_in.sends()), 2)
         self.assert_previous_records_untouched()
 
     def test_cancelling_before_the_request_or_before_saving_keeps_everything(self):
@@ -521,7 +729,7 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
             with mock.patch("lecture_atlas.cloud_notes.validate_cloud_notes", side_effect=validate_then_cancel):
                 with self.assertRaisesRegex(ValueError, "Cancelled before saving"):
                     self.run_claude(stand_in, cancel_event=during)
-            self.assertEqual(len(stand_in.sends()), 1)
+            self.assertEqual(len(stand_in.sends()), 2)
         self.assert_previous_records_untouched()
 
     def test_cancelling_while_the_chatgpt_token_is_refreshed_sends_no_transcript(self):
@@ -541,92 +749,73 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
         self.assert_previous_records_untouched()
 
 
-class EquationEvidenceTests(CloudNotesCase):
-    def validate(self, edit):
-        reply = json.loads(json.dumps(self.reply))
-        edit(reply)
-        return validate_cloud_notes(reply, self.passages, self.library.get_lecture(self.lid), provider_label="Claude", model=CLAUDE_MODEL)
+class EquationEvidenceTests(ReplyCase):
+    """Intent: the check that "lecture" formulas were heard stays; it now marks them instead of dropping them."""
 
-    def withheld(self, doc):
-        return {(w["what"], w["reason"]) for w in doc["withheld"]}
+    def lecture_formula(self, latex, spoken, *, words=None, quote=None):
+        """The checked form of one formula marked as the lecture's, resting on the passage about spread (claim c3)."""
+        passages = [dict(p) for p in self.passages]
+        if words:
+            passages[3]["text"] = words
+        topics = sn.topic_reply(passages)
+        topics["topics"][0]["claims"][2]["sources"][0]["quote"] = quote or passages[3]["text"]
+        formula = {"type": "formula", "name": "Check", "latex": latex, "spoken": spoken, "key_result": False,
+                   "origin": "lecture", "claims": ["c3"]}
+        doc, _ = self.validate(lambda n: n["topics"][0]["meaning"].append(formula), topics=topics, passages=passages)
+        return doc["topics"][0]["meaning"][-1]
 
-    def test_an_inline_equation_the_cited_words_do_not_say_is_dropped_not_printed(self):
-        unspoken = sn.math(sn._row(sn._num("E"), sn._mo("="), sn._num("m")), "E = mc^2", "e equals m c squared")
-        doc, _ = self.validate(lambda r: r["topics"][0]["blocks"].append(
-            {"type": "paragraph", "text": ["Energy: ", {"math": unspoken}, " follows."], "sources": [sn._src(self.passages[3])]}
-        ))
-        printed = json.dumps(doc["topics"])
-        self.assertNotIn("mc^2", printed)
-        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(doc))
-
-    def test_a_card_a_map_card_and_a_sheet_entry_need_their_own_spoken_support(self):
-        unspoken = sn.math(sn._row(sn._num("E"), sn._mo("="), sn._num("m")), "E = mc^2", "e equals m c squared")
-
-        def edit(r):
-            r["topics"][0]["blocks"].append({"type": "cards", "cards": [{"title": "Energy", "math": unspoken}], "sources": [sn._src(self.passages[3])]})
-            r["map"]["levels"][0]["cards"][0]["math"] = unspoken
-            r["map"]["levels"][0]["cards"][0]["sources"] = [sn._src(self.passages[3])]
-            r["formula_sheet"].append({"label": "Energy", "math": unspoken, "sources": [sn._src(self.passages[3])]})
+    def test_an_inline_equation_nobody_said_is_marked_in_lecture_text(self):
+        def edit(notes):
+            notes["topics"][0]["meaning"] += [
+                {"type": "paragraph", "text": f"Energy: $E = mc^2$, unlike ${sn.MEAN}$.", "origin": origin, "claims": ["c3"]}
+                for origin in ("lecture", "standard")
+            ]
 
         doc, _ = self.validate(edit)
-        self.assertEqual(
-            {w["what"] for w in doc["withheld"]},
-            {"card formula", "map card formula", "formula sheet entry"},
-        )
-        self.assertNotIn("mc^2", json.dumps([doc["topics"], doc["map"], doc["formula_sheet"]]))
+        said, added = ([r["math"].get("matched", True) for r in b["text"] if isinstance(r, dict)] for b in doc["topics"][0]["meaning"][-2:])
+        self.assertEqual(said, [False, True])
+        self.assertEqual(added, [True, True])
+
+    def test_an_unheard_main_formula_stays_out_of_the_sheet_and_off_the_lectures_side_of_the_map(self):
+        def edit(notes):
+            notes["topics"][0]["main_formula"].update(latex="E = mc^2", spoken="e equals m c squared")
+            notes["map"]["nodes"][2]["latex"] = "E = mc^2"
+
+        doc, _ = self.validate(edit)
+        self.assertNotIn("E = mc^2", json.dumps(doc["formula_sheet"]))
+        self.assertEqual(next(n for n in doc["map"]["nodes"] if n["id"] == "mean")["origin"], "standard")
+
+    def test_a_sentence_may_repeat_an_equation_a_later_topic_quotes(self):
+        doc, _ = self.validate(lambda n: n["topics"][0]["meaning"].append(
+            {"type": "paragraph", "text": f"Compare ${sn.DENSITY}$.", "origin": "lecture", "claims": ["c3"]}))
+        self.assertNotIn("matched", doc["topics"][0]["meaning"][-1]["text"][1]["math"])
 
     def test_a_repeat_must_match_the_supported_equation_exactly_including_case(self):
-        supported = sn.NORM_STEP1
-        shouted = sn.math(sn._row(sn._num("C"), sn._num("A"), sn._mo("="), sn._mn("1")), "C A = 1", "capital c capital a equals one")
-        doc, _ = self.validate(lambda r: r["timeline"][0]["points"].extend([[{"math": supported}], [{"math": shouted}]]))
-        points = json.dumps(doc["timeline"][0]["points"])
-        self.assertIn("c a = 1", points)
-        self.assertNotIn("C A = 1", points)
-
-    def validate_with_words(self, words, quote, math_obj):
-        passages = [dict(p) for p in self.passages]
-        passages[3]["text"] = words
-        reply = json.loads(json.dumps(self.reply))
-        reply["topics"][0]["blocks"].append(
-            {"type": "paragraph", "text": ["Check: ", {"math": math_obj}], "sources": [sn._src(passages[3], quote)]}
-        )
-        doc, _ = validate_cloud_notes(reply, passages, self.library.get_lecture(self.lid), provider_label="Claude", model=CLAUDE_MODEL)
-        return doc
+        self.assertTrue(self.lecture_formula(sn.MEAN, None)["matched"])
+        self.assertFalse(self.lecture_formula(sn.MEAN.replace("p_i", "P_i"), None)["matched"])
 
     def test_a_spoken_minus_does_not_support_a_printed_plus(self):
-        def equation(op):
-            return sn.math(sn._row(sn._num("x"), sn._mo(op), sn._num("y"), sn._mo("="), sn._num("z")), f"x {op} y = z", f"x {op} y = z")
-
-        plus, minus = equation("+"), equation("-")
         words = "Write x - y = z here."
-        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(self.validate_with_words(words, "x - y = z", plus)))
-        self.assertEqual(self.withheld(self.validate_with_words(words, "x - y = z", minus)), set())
+        self.assertFalse(self.lecture_formula("x + y = z", "x + y = z", words=words, quote="x - y = z")["matched"])
+        self.assertTrue(self.lecture_formula("x - y = z", "x - y = z", words=words, quote="x - y = z")["matched"])
 
     def test_a_spoken_one_is_not_found_inside_ten(self):
-        one = sn.math(sn._row(sn._num("x"), sn._mo("="), sn._mn("1")), "x = 1", "x equals 1")
-        doc = self.validate_with_words("We found x equals 10 today.", "x equals 10", one)
-        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(doc))
+        self.assertFalse(self.lecture_formula("x = 1", "x equals 1", words="We found x equals 10 today.", quote="x equals 10")["matched"])
 
-    def test_a_repeat_with_the_same_printed_text_but_another_expression_is_dropped(self):
-        other = sn.math(sn._row(sn._num("c"), sn._num("a"), sn._mo("="), sn._mn("2")), "c a = 1", "c a equals two")
-        doc, _ = self.validate(lambda r: r["timeline"][0]["points"].extend([[{"math": sn.NORM_STEP1}], [{"math": other}]]))
-        self.assertIn(("inline equation", "no spoken support in the transcript"), self.withheld(doc))
+    def test_a_repeat_with_another_number_is_marked(self):
+        self.assertFalse(self.lecture_formula(sn.DENSITY.replace("= 1", "= 2"), None)["matched"])
 
-    def test_a_malformed_expression_is_listed_instead_of_silently_disappearing(self):
-        broken = {"expr": {"type": "not-a-node"}, "text": "x ?? y", "spoken": "x y"}
-        doc, _ = self.validate(lambda r: r["topics"][0]["blocks"].append(
-            {"type": "paragraph", "text": ["See ", {"math": broken}], "sources": [sn._src(self.passages[3])]}
-        ))
-        self.assertIn(("inline equation", "malformed equation"), self.withheld(doc))
+    def test_a_formula_too_long_to_draw_is_listed_instead_of_silently_disappearing(self):
+        doc, _ = self.validate(lambda n: n["topics"][0]["meaning"].append(
+            {"type": "formula", "name": "Endless", "latex": "x + " * 600 + "x", "origin": "standard", "claims": []}))
+        self.assertEqual([(w["what"], w["reason"]) for w in doc["withheld"]], [("formula", "too long to draw")])
 
-    def test_a_map_summary_is_never_taken_from_an_unverified_paragraph(self):
-        def edit(r):
-            first = r["topics"][1]
-            first["blocks"].insert(0, {"type": "paragraph", "text": ["A claim nobody said."], "sources": [{"passage_id": self.passages[5]["id"], "quote": "never said in class"}]})
-
-        _, map_data = self.validate(edit)
-        summaries = [n["summary"] for n in map_data["nodes"]]
-        self.assertNotIn("A claim nobody said.", summaries)
+    def test_an_added_paragraph_never_reaches_the_explanation_view(self):
+        doc, map_data = self.validate(lambda n: n["topics"][1]["meaning"].insert(
+            0, {"type": "paragraph", "text": "A claim nobody said.", "origin": "standard", "claims": []}))
+        self.assertIn("A claim nobody said.", json.dumps(doc))
+        self.assertNotIn("A claim nobody said.", json.dumps(map_data))
+        self.assertEqual(map_data["nodes"][1]["summary"], "A density must enclose an area of one.")
 
 
 class SampleTestTests(CloudNotesCase):
@@ -634,17 +823,13 @@ class SampleTestTests(CloudNotesCase):
         with _sample_library() as (library, lecture_id):
             passages = library.passages(lecture_id)
         first, last = passages[0], passages[-1]
-        return {
-            "title": "Sample chapter",
-            "overview": "A bundled chapter.",
-            "connections": ["One idea follows another."],
-            "timeline": [{"title": "Whole chapter", "start_passage_id": first["id"], "end_passage_id": last["id"], "points": []}],
-            "map": {"levels": [{"cards": [{"title": "Chapter"}]}]},
-            "topics": [{
-                "id": "t1", "title": "Chapter", "start_passage_id": first["id"], "end_passage_id": last["id"],
-                "blocks": [{"type": "paragraph", "text": ["It opens the chapter."], "sources": [{"passage_id": first["id"], "quote": first["text"]}]}],
-            }],
-        }
+        return sn.two_requests(
+            {"title": "Sample chapter", "main_topic": "Freight.", "topics": [{
+                "id": "a", "title": "Chapter", "start_passage_id": first["id"], "end_passage_id": last["id"],
+                "summary": "It opens the chapter.", "claims": [sn._claim("statement", "It opens the chapter.", first)]}]},
+            {"title": "Sample chapter", "overview": "A bundled chapter.", "map": {"nodes": [{"id": "n", "title": "Chapter"}]},
+             "topics": [{"id": "t1", "idea": {"text": "It opens the chapter.", "origin": "lecture", "claims": ["c1"]}}]},
+        )
 
     def test_sample_test_sends_only_the_bundled_chapter_and_saves_nothing(self):
         self.connect_claude()
@@ -654,8 +839,9 @@ class SampleTestTests(CloudNotesCase):
         before = self.library.catalog()
         with StandIn(claude_reply=self.sample_reply()) as stand_in:
             result = run_sample_test(self.vault, "claude_api", approved_sha256=preview.sha256, claude_base_url=stand_in.base)
-            (post,) = stand_in.sends()
-            self.assertEqual(post["body"]["messages"][0]["content"], preview.outgoing_text)
+            first, second = (r["body"]["messages"][0]["content"] for r in stand_in.sends())
+            self.assertEqual(first, preview.outgoing_text)
+            self.assertTrue(second.startswith(preview.follow_up_instructions))
         self.assertTrue(result["ok"])
         self.assertEqual(self.library.catalog(), before)
         self.assertIsNone(self.library.study_notes(self.lid))
@@ -720,7 +906,7 @@ class DesktopJourneyTests(CloudNotesCase):
             self.assertTrue(offer["estimated_cost_short"].startswith("worst case $"))
             self.desktop._handle_run_sample_test({"account_id": "claude_api", "approved_sha256": offer["sha256"], "max_cost_usd": ""})
             self.assertIn("Sample test passed", self.last("account_notice"))
-            self.assertEqual(len(sample_claude.sends()), 1)
+            self.assertEqual(len(sample_claude.sends()), 2)
 
             self.connect_chatgpt()
             self.desktop.chatgpt_config = ChatGPTAuthConfig(api_base=sample_gpt.base)
@@ -728,7 +914,7 @@ class DesktopJourneyTests(CloudNotesCase):
             self.desktop._handle_preview_sample_test({"account_id": "chatgpt_plan"})
             self.assertEqual(self.last("sample_test_preview")["estimated_cost_short"], "no separate bill")
             self.desktop._handle_run_sample_test({"account_id": "chatgpt_plan", "approved_sha256": self.last("sample_test_preview")["sha256"], "max_cost_usd": ""})
-            self.assertEqual(len(sample_gpt.sends()), 1)
+            self.assertEqual(len(sample_gpt.sends()), 2)
         self.assertIsNone(self.library.study_notes(self.lid))
 
         with StandIn(claude_reply=self.reply) as claude, StandIn(chatgpt_reply=self.reply) as gpt:
@@ -749,8 +935,8 @@ class DesktopJourneyTests(CloudNotesCase):
             self.desktop._handle_select_account("claude_api")
             self.desktop._handle_run_study_notes(self.notes_message(preview))
             saved = self.last("notes_saved")
-            self.assertEqual(saved["notes"]["document"]["version"], 2)
-            self.assertEqual(len(claude.sends()), 1)
+            self.assertEqual(saved["notes"]["document"]["version"], 3)
+            self.assertEqual(len(claude.sends()), 2)
             self.assertEqual(gpt.requests, [])
 
         reopened = Library(self.library.directory)

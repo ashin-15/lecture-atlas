@@ -10,9 +10,10 @@ import unittest
 import wave
 from pathlib import Path
 
-from lecture_atlas.cloud_notes import prepare_cloud_notes_preview, validate_cloud_notes
+from lecture_atlas.cloud_notes import check_topic_list, prepare_cloud_notes_preview, validate_cloud_notes
 from lecture_atlas.library import Library
 from lecture_atlas.reconstruction import RECONSTRUCTION_LABEL
+from lecture_atlas.redaction import RedactionOptions
 
 
 def _write_tone_wav(path: Path, duration_seconds: float = 4.0, rate: int = 16000) -> None:
@@ -58,30 +59,21 @@ class ReconstructionIntegrationTests(unittest.TestCase):
 
     LECTURE = {"seconds": 4.0, "course": "MATH 310", "day": "2026-12-20"}
 
-    def _base_raw(self, reconstructions=None, *, extra_formulas=None, extra_checklist=None) -> dict:
-        def src(p):
-            return {"passage_id": p["id"], "quote": p["text"]}
-
+    def _base_raw(self, reconstructions=None, *, extra_checklist=None) -> dict:
         raw = {
             "title": "Fourier series and the Basel sum",
-            "overview": "The lecture works one sum through Parseval.",
-            "connections": ["Parseval turns the series into the sum."],
-            "timeline": [{"title": "Basel example", "start_passage_id": self.p0["id"], "end_passage_id": self.p2["id"], "points": []}],
-            "map": {"levels": [{"cards": [{"title": "Basel sum", "subtitle": "Parseval", "topic_id": "sec-basel"}]}]},
+            "overview": "One sum worked through Parseval.",
             "topics": [
                 {
-                    "id": "sec-basel",
-                    "title": "Basel worked example",
-                    "start_passage_id": self.p0["id"],
-                    "end_passage_id": self.p2["id"],
-                    "blocks": [
-                        {"type": "paragraph", "text": ["Parseval gives an equation for S."], "sources": [src(self.p0)]},
-                        {"type": "note", "kind": "gap", "text": ["Algebra skipped on board."], "sources": [src(self.p1)]},
-                        {"type": "paragraph", "text": ["The result is S = pi^2/6."], "sources": [src(self.p2)]},
+                    "id": "t1",
+                    "idea": {"text": "Parseval gives an equation for S.", "origin": "lecture", "claims": ["c1"]},
+                    "meaning": [
+                        {"type": "paragraph", "text": "The algebra between the two lines is missing.", "origin": "uncertain", "claims": ["c2"]},
+                        {"type": "paragraph", "text": "The result is $S = \\pi^2/6$.", "origin": "lecture", "claims": ["c3"]},
                     ],
                 }
             ],
-            "formula_sheet": list(extra_formulas or []),
+            "map": {"nodes": [{"id": "basel", "title": "Basel sum", "topic_id": "t1"}], "links": []},
             "learning_checklist": list(extra_checklist or []),
         }
         if reconstructions is not None:
@@ -89,12 +81,22 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         return raw
 
     def _validate(self, raw, *, include=True):
-        return validate_cloud_notes(raw, self.passages, self.LECTURE, include_reconstruction=include)
+        claims = [
+            {"kind": kind, "text": p["text"], "latex": None, "sources": [{"passage_id": p["id"], "quote": p["text"]}]}
+            for kind, p in zip(("formula", "gap", "formula"), self.passages, strict=True)
+        ]
+        listed = check_topic_list(
+            {"title": "Basel", "main_topic": "One sum.", "topics": [{
+                "id": "a", "title": "Basel worked example", "start_passage_id": self.p0["id"], "end_passage_id": self.p2["id"],
+                "summary": "Parseval gives the sum.", "claims": claims}]},
+            self.passages, self.LECTURE, RedactionOptions(),
+        )
+        return validate_cloud_notes(raw, listed, self.passages, self.LECTURE, include_reconstruction=include)
 
     def _valid_basel_rec(self, **overrides) -> dict:
         rec = {
             "id": "rec-basel-1",
-            "section_id": "sec-basel",
+            "section_id": "t1",
             "example_id": "ex-basel",
             "gap_id": "gap-basel-1",
             "gap_preserved": True,
@@ -136,8 +138,8 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         for st in rec["steps"]:
             self.assertEqual(set(st.keys()), {"step_id", "expression", "label"})
             self.assertEqual(st["label"], RECONSTRUCTION_LABEL)
-        # Original gap item remains untouched in section items.
-        self.assertTrue(any(b["type"] == "note" and b["kind"] == "gap" for b in doc["topics"][0]["blocks"]))
+        # The passage nobody could recover still says so beside the bridge.
+        self.assertIn("uncertain", [b["origin"] for b in doc["topics"][0]["meaning"]])
         # Explanation / concept map never receives reconstructed steps.
         map_text = json.dumps(map_data)
         self.assertNotIn("Subtract π²/3", map_text)
@@ -214,42 +216,19 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertIn("unsupported_premise", {i["code"] for i in doc3["reconstructions"][0]["issues"]})
 
     def test_revision_material_excludes_reconstructions(self):
-        extra_formulas = [
-            {
-                "label": f"{RECONSTRUCTION_LABEL}: 4S = 2π²/3",
-                "conditions": "",
-                "section_id": "sec-basel",
-                "math": {"expr": {"type": "mi", "value": "S"}, "text": "S", "spoken": "S", "boxed": False},
-                "sources": [{"passage_id": self.p2["id"], "quote": self.p2["text"]}],
-            },
-            {
-                "label": "Interim bridge",
-                "is_reconstruction": True,
-                "conditions": "",
-                "section_id": "sec-basel",
-                "math": {"expr": {"type": "mi", "value": "x"}, "text": "x", "spoken": "x", "boxed": False},
-                "sources": [{"passage_id": self.p2["id"], "quote": self.p2["text"]}],
-            },
-        ]
         extra_checklist = [
             {
                 "id": "chk-rec",
                 "text": f"Review {RECONSTRUCTION_LABEL} bridge.",
-                "section_id": "sec-basel",
-                "sources": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}],
+                "topic_id": "t1",
             },
             {
                 "id": "chk-real",
                 "text": "State Parseval identity before solving for S.",
-                "section_id": "sec-basel",
-                "sources": [{"passage_id": self.p0["id"], "quote": self.p0["text"]}],
+                "topic_id": "t1",
             },
         ]
-        doc, _ = self._validate(self._base_raw(
-                [self._valid_basel_rec()],
-                extra_formulas=extra_formulas,
-                extra_checklist=extra_checklist,
-            ), include=True)
+        doc, _ = self._validate(self._base_raw([self._valid_basel_rec()], extra_checklist=extra_checklist), include=True)
         self.assertEqual(doc["formula_sheet"], [])
         self.assertEqual([c["id"] for c in doc["learning_checklist"]], ["chk-real"])
 
@@ -261,8 +240,8 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertFalse(p_off.include_reconstruction)
         self.assertTrue(p_on.include_reconstruction)
         self.assertNotEqual(p_off.sha256, p_on.sha256)
-        self.assertNotIn("Optional bounded reconstruction", p_off.outgoing_text)
-        self.assertIn(RECONSTRUCTION_LABEL, p_on.outgoing_text)
+        self.assertNotIn(RECONSTRUCTION_LABEL, p_off.approved_text)
+        self.assertIn(RECONSTRUCTION_LABEL, p_on.follow_up_instructions)
 
 
 if __name__ == "__main__":

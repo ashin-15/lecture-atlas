@@ -43,68 +43,90 @@ EXPLANATION_INSTRUCTIONS = (
     "int{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}."
 )
 
-_MATH_SCHEMA = (
-    'MATH = {"expr": <AST>, "text": str (plain-text fallback), "spoken": str, "boxed": bool}. '
-    "Math is structured JSON, never LaTeX or HTML. AST nodes: mrow{items}, mi{value}, mn{value}, mo{value}, mtext{value}, "
-    "mfrac{num,den}, msub{base,sub}, msup{base,sup}, msubsup{base,sub,sup}, "
-    "int{lower?,upper?,body}, sum{lower?,upper?,body}, prod{lower?,upper?,body}, cases{rows:[{expr,cond}]}, parens{inner}. "
-    "A summation from n=1 to infinity is sum{lower: n=1, upper: infinity, body}. "
-    "RUNS = a string, or a list whose items are strings or {\"math\": MATH} for inline symbols inside a sentence."
+_LATEX_RULES = (
+    "Write every formula as LaTeX that KaTeX can draw, without surrounding dollar signs in a latex field. Inside a text field put inline "
+    "maths between single dollar signs, such as $a_n$, and write a currency dollar as \\$. The reply is JSON, so write every LaTeX "
+    "backslash twice. Use no markdown and no HTML."
 )
 
-CLOUD_NOTES_INSTRUCTIONS = (
-    "You are writing one complete study document for ONE lecture from its timestamped transcript. "
-    "You have NOT heard the recording and must never claim you did. Return ONLY valid JSON, no markdown fences. "
-    "Read the whole transcript first, then synthesise across the entire lecture: the topics, their order and how they connect "
-    "come from the lecture as a whole, never from stitching together summaries of separate passages. "
-    "Follow this lecture's own subject, sequence and emphasis; add no topic, claim, example, textbook fact or equation it does not contain. "
-    "Preserve the lecturer's caveats, uncertainty and unfinished threads (for example what the lecturer says will continue next class).\n"
-    "SOURCES: every block that states lecture content carries sources = [{\"passage_id\": int, \"quote\": str}] where quote is a short "
-    "verbatim substring of that passage (exact case and symbols). Never cite redaction placeholders. "
-    "TIMES: never write a clock time. Give start_passage_id and end_passage_id and the app computes the time range. "
-    "FORMULAS: write an equation only when the lecture's words support it. The transcript spells equations in words, so cite the spoken words as the source. "
-    "Never add a formula the speaker did not say, even a standard one. If a spoken symbol is uncertain, say so in a note block instead of guessing. "
-    "Your own confidence is never evidence. Mark skipped steps or missing board work with a note block of kind \"gap\", and uncertain wording with kind \"unclear\"; never fill them in silently. "
-    "Write learning_checklist entries as study statements, never questions, quizzes or exercises.\n"
-    "Use this structure. title, overview, timeline, topics, connections and a map with at least one level are required, and a reply "
-    "missing any of them is rejected and not saved. Everything else is optional and simply left out when the lecture has no such material: "
-    "if the lecture has no equations, write no formula blocks, formula_sheet or equation cards. "
-    "Every MATH \"spoken\" field must copy the lecturer's own words for that equation from a cited quote.\n"
-    + _MATH_SCHEMA + "\n"
-    "BLOCK = one of: "
-    '{"type":"paragraph","text":RUNS,"sources":[...]}; '
-    '{"type":"main_idea","text":RUNS,"sources":[...]}; '
-    '{"type":"note","kind":"caveat"|"gap"|"unclear","text":RUNS,"sources":[...]}; '
-    '{"type":"formula","math":MATH or "lines":[MATH,...] (one aligned multi-line display),"caption":RUNS|null,"sources":[...]} '
-    "(set boxed true on the key results); "
-    '{"type":"bullets","title":RUNS|null,"items":[RUNS],"sources":[...]}; '
-    '{"type":"numbered","title":RUNS|null,"style":"decimal"|"letters","items":[RUNS],"sources":[...]} (letters for lettered sub-steps A, B, C); '
-    '{"type":"subheading","label":str|null,"text":RUNS}; '
-    '{"type":"table","headers":[RUNS],"rows":[[RUNS]],"sources":[...]} (use for comparisons and condition/meaning lists); '
-    '{"type":"cards","cards":[{"title":str,"math":MATH|null,"text":RUNS|null}],"sources":[...]} (titled boxes, one per related result).\n'
-    'Schema: {"title": str, "main_topic": str, "progression": [RUNS] (the lecture\'s ordered steps), "closing_note": str|null, "overview": str, '
-    '"timeline": [{"title": str, "start_passage_id": int, "end_passage_id": int, "points": [RUNS]}] '
-    "(consecutive rows that together cover the whole lecture in order), "
-    '"map": {"intro": str|null, "levels": [{"cards": [{"title": str, "subtitle": str|null, "math": MATH|null, '
-    '"tone": "primary"|"accent"|"outline"|"plain", "size": "wide"|"small", "topic_id": str|null, '
-    '"sources": [...]}]}]} (levels run top to bottom; one wide card per level, or two to four small cards side by side where the lecture branches), '
-    '"connections": [str] (numbered "how the concepts connect" steps), '
-    '"topics": [{"id": str, "title": str, "emphasis": str|null, "start_passage_id": int, "end_passage_id": int, "time_note": str|null, '
-    '"blocks": [BLOCK], "revise": [RUNS] (prerequisite ideas to revise)}], '
-    '"highlights": [{"id": str, "title": str, "start_passage_id": int|null, "end_passage_id": int|null, "time_note": str|null, "blocks": [BLOCK]}] '
-    "(for example the single most important idea the derivations depend on, or the formula needed for problems), "
-    '"formula_sheet": [{"label": str, "conditions": str, "section_id": str (a topic or highlight id), "math": MATH, "sources": [...]}], '
-    '"learning_checklist": [{"id": str, "text": str, "section_id": str, "sources": [...]}]}'
+TOPIC_INSTRUCTIONS = (
+    "This is the first of two passes over ONE lecture. Read the whole timestamped transcript below, then list its topics, their "
+    "passages and what is claimed in each. A second pass writes the study notes from your list alone and never sees the transcript, "
+    "so leave out nothing a student would need. Do not teach or explain here. Return ONLY valid JSON.\n"
+    "- Split the lecture into its topics in the order taught. Each covers one run of passages: give start_passage_id and "
+    "end_passage_id, never a clock time.\n"
+    "- For each topic list every definition, formula, derivation step, worked example, condition, caveat, exam hint, opinion and "
+    "announcement as a separate claim.\n"
+    "- Every claim carries sources: one to three quotes, each copied character for character from a single passage, with that "
+    "passage's id. Never quote a redaction placeholder such as [email redacted].\n"
+    "- Speech recognition garbles mathematics. For a formula or step, quote the words that were spoken even when they are wrong, and "
+    "put your best reading in latex. When the words are garbled, set garbled to true and say in text what was heard and what it most "
+    "likely means.\n"
+    "- Mark work the lecturer skipped, left on the board or set as an exercise with kind \"gap\".\n"
+    "- Add no claim the lecture does not make. The second pass adds standard knowledge.\n"
+    + _LATEX_RULES + "\n"
+    'Schema: {"title": str, "main_topic": str (one sentence), "topics": [{"id": str, "title": str, "start_passage_id": int, '
+    '"end_passage_id": int, "summary": str (one sentence), "emphasis": "high"|"normal"|"brief", "claims": [{"kind": '
+    '"definition"|"formula"|"step"|"example"|"statement"|"condition"|"caveat"|"exam_hint"|"opinion"|"announcement"|"gap", '
+    '"text": str, "latex": str|null, "garbled": bool, "sources": [{"passage_id": int, "quote": str}]}]}]}'
 )
+
+NOTES_INSTRUCTIONS = (
+    "This is the second of two passes over ONE lecture. The first pass extracted the topics and claims below from its transcript.\n"
+    "Write study notes that teach this lecture's material to a student who missed it. Use the extracted topics for scope, order and "
+    "emphasis.\n\n"
+    "- Explain the subject directly. Do not narrate (\"the lecturer says\") unless it is an exam hint, an opinion or an announcement.\n"
+    "- For each topic: the idea in one sentence, the main formula, its expansion or meaning, then the derivation or an example.\n"
+    "- State every key formula in full LaTeX. Mark final results as key_result.\n"
+    "- Show each derivation step as an equation with a short line between steps.\n"
+    "- If the transcript is garbled but standard knowledge settles the meaning, write the correct version and set origin to "
+    "\"standard\".\n"
+    "- Use \"uncertain\" only when the meaning cannot be recovered. Never invent examples, numbers, applications or remarks and "
+    "attribute them to the lecture.\n"
+    "- Name the underlying principle (e.g. orthogonality) and explain why it matters.\n"
+    "- Build the concept map from dependencies between ideas, not lecture order. Include the central formula.\n\n"
+    "Give each block an origin:\n"
+    "- lecture: said in the transcript. List the ids of the claims it rests on. A formula or step with this origin also needs spoken: "
+    "the words for that whole formula, copied exactly from a quote of one of those claims.\n"
+    "- standard: textbook maths or subject knowledge added to complete the explanation, or a garbled passage corrected. List the "
+    "garbled claim it corrects, if any.\n"
+    "- uncertain: can't be resolved even with subject knowledge. Say in plain words what is missing.\n"
+    "When a derivation mixes both, set origin on each step. Complete a derivation the lecture skipped or garbled with standard steps "
+    "instead of describing the gap. State a correction as plain fact: do not discuss the transcript, the recording or these "
+    "instructions.\n\n"
+    "Return ONLY valid JSON. Use each extracted topic id once. title, overview, topics, map and learning_checklist are required; a "
+    "reply without a usable topic, overview or map is rejected.\n"
+    + _LATEX_RULES + "\n"
+    'ORIGIN = "origin": "lecture"|"standard"|"uncertain", "claims": [str]. '
+    'FORMULA = {"type":"formula","name":str,"latex":str,"spoken":str|null,"conditions":str|null,"key_result":bool,ORIGIN}. '
+    'WORKING = {"type":"derivation"|"example","title":str,"setup":str|null,"steps":[{"why":str (the short line that leads to this '
+    'equation),"latex":str,"spoken":str|null,"origin":str|null (only when it differs)}],"key_result":bool (the last step is a final '
+    'result),ORIGIN}. '
+    'BLOCK = FORMULA, WORKING or one of {"type":"paragraph","text":str,ORIGIN}; '
+    '{"type":"bullets"|"numbered","title":str|null,"items":[str],ORIGIN}; '
+    '{"type":"table","headers":[str],"rows":[[str]],ORIGIN}; '
+    '{"type":"remark","kind":"exam_hint"|"opinion"|"announcement","text":str,"origin":"lecture","claims":[str]} (the only place that '
+    "may narrate).\n"
+    'Schema: {"title": str, "overview": str (two or three sentences), '
+    '"topics": [{"id": str, "idea": {"text": str (one sentence), ORIGIN}, "main_formula": FORMULA|null (null when the topic has none), '
+    '"meaning": [BLOCK] (what the formula or idea means, or its expansion), "working": [BLOCK] (the derivation or an example), '
+    '"principle": {"name": str, "why": str, ORIGIN}|null, "remarks": [BLOCK]}], '
+    '"central_formula": {"name": str, "latex": str, "topic_id": str}|null (the formula the lecture turns on, as written in its topic and in one map node), '
+    '"map": {"nodes": [{"id": str, "title": str, "latex": str|null, "topic_id": str|null}], '
+    '"links": [{"from": str, "to": str, "why": str}]} (from is the idea needed first, to is the idea that depends on it), '
+    '"learning_checklist": [{"id": str, "text": str (a study statement, never a question), "topic_id": str}]}'
+)
+
+TOPICS_HEADING = "EXTRACTED TOPICS:"
 
 RECONSTRUCTION_INSTRUCTIONS = (
     f"\nOptional bounded reconstruction (Notes only, labeled {RECONSTRUCTION_LABEL!r}): "
     "You may propose short algebraic bridge steps in \"reconstructions\" ONLY between two clear, "
     "unambiguous, distinct, chronologically ordered source-backed expressions of the same worked example "
-    "where an intermediate step was skipped or missing. Always keep the original gap item intact. "
+    "where an intermediate step was skipped or missing, quoting the extracted claims. Always keep the original gap item intact. "
     "Do NOT reconstruct an entire proof, invent a missing example, guess unheard premises, "
     "bridge unclear/conflicting/redacted expressions, or put reconstructed steps into concepts, "
-    "formula_sheet, learning_checklist, or quotes/timestamps. "
+    "learning_checklist, or quotes/timestamps. "
     f"Every step must carry exact label {RECONSTRUCTION_LABEL!r} and no quote, timestamp, "
     "source_anchor_ids, verification badge, or speaker attribution.\n"
     'Reconstruction schema addition: {"reconstructions": [{"id": str, "section_id": str, '
@@ -233,6 +255,13 @@ class RedactedPreview:
     estimated_cost: str = ""
     retention_note: str = ""
     include_reconstruction: bool = False
+    # Study notes only: the fixed start of the second request. The checked topic list from the first reply follows it.
+    follow_up_instructions: str = ""
+
+    @property
+    def approved_text(self) -> str:
+        """Everything a yes covers that is known before the first reply; the consent digest binds it."""
+        return _approved_text(self.outgoing_text, self.follow_up_instructions)
 
     def to_dict(self) -> dict:
         return {
@@ -241,6 +270,7 @@ class RedactedPreview:
             "passage_count": len(self.passages),
             "char_count": len(self.outgoing_text),
             "outgoing_text": self.outgoing_text,
+            "follow_up_instructions": self.follow_up_instructions,
             "sha256": self.sha256,
             "redacted_counts": self.redacted_counts,
             "include_explanations": self.include_explanations,
@@ -249,6 +279,10 @@ class RedactedPreview:
             "estimated_cost": self.estimated_cost,
             "retention_note": self.retention_note,
         }
+
+
+def _approved_text(outgoing_text: str, follow_up_instructions: str) -> str:
+    return f"{outgoing_text}\0then\0{follow_up_instructions}" if follow_up_instructions else outgoing_text
 
 
 def redact_text(text: str, options: RedactionOptions) -> tuple[str, dict[str, int]]:
@@ -330,8 +364,10 @@ def build_preview(
         tag_part = f" [{item.tag}]" if item.tag else ""
         formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
 
+    follow_up = ""
     if effective_mode == NOTES_MODE:
-        instructions = CLOUD_NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
+        instructions = TOPIC_INSTRUCTIONS
+        follow_up = NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
     elif effective_mode == "explain":
         instructions = EXPLANATION_INSTRUCTIONS
     else:
@@ -340,7 +376,7 @@ def build_preview(
     outgoing = f"{instructions}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
     digest = compute_consent_digest(
         int(lecture["id"]),
-        outgoing,
+        _approved_text(outgoing, follow_up),
         account_id=account_id,
         provider=provider,
         endpoint=endpoint,
@@ -361,6 +397,7 @@ def build_preview(
         mode=effective_mode,
         estimated_cost=estimated_cost,
         retention_note=retention_note,
+        follow_up_instructions=follow_up,
     )
 
 

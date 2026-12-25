@@ -52,16 +52,23 @@ def record(**extra):
                               "cwd_entries": os.listdir("."), **extra}) + "\n")
 
 
+def answer(kind, text):
+    """Notes take two requests; the second carries the checked topic list."""
+    second = plan.get(kind + "_second")
+    return second if second and "\n\nEXTRACTED TOPICS:" in text else plan[kind]
+
+
 if name == "claude" and "auth" in argv:
     record()
     print(json.dumps(plan["claude_status"]))
 elif name == "claude":
-    record(stdin=sys.stdin.read())
+    text = sys.stdin.read()
+    record(stdin=text)
     if plan.get("hang"):
         child = subprocess.Popen(["sleep", "60"])
         (home / "child.pid").write_text(str(child.pid))
         time.sleep(60)
-    print(json.dumps(plan["claude_result"]))
+    print(json.dumps(answer("claude_result", text)))
 elif argv == ["app-server"]:
     record()
     for line in sys.stdin:
@@ -73,8 +80,9 @@ elif argv == ["app-server"]:
         elif "id" in request:
             print(json.dumps({"id": request["id"], "result": {}}), flush=True)
 else:
-    record(stdin=sys.stdin.read())
-    for event in plan["codex_events"]:
+    text = sys.stdin.read()
+    record(stdin=text)
+    for event in answer("codex_events", text):
         print(json.dumps(event))
 '''
 
@@ -133,9 +141,11 @@ class ProgramCase(unittest.TestCase):
         }
         self.library = Library(self.root / "lib")
         self.lid, self.passages = sn.build_lecture(self.library)
-        self.reply = sn.model_reply(self.passages)
+        self.reply = sn.topic_reply(self.passages)
         self.plan["claude_result"] = claude_result(self.reply)
+        self.plan["claude_result_second"] = claude_result(sn.notes_reply())
         self.plan["codex_events"] = codex_events(self.reply)
+        self.plan["codex_events_second"] = codex_events(sn.notes_reply())
         self.save_plan()
         self.vault = AccountVault(self.root / "vault", store=MemoryStore())
         self.enterContext(mock.patch.dict(os.environ, {
@@ -191,8 +201,10 @@ class ClaudePlanTests(ProgramCase):
         account = self.vault.get_account("claude_code")
         self.assertEqual((account.model, account.credential_backend), ("claude-opus-5-6", ""))
         preview, saved = self.write_notes("claude_code")
-        (send,) = self.sends("claude")
-        self.assertEqual(send["stdin"], preview.outgoing_text)
+        first, send = self.sends("claude")
+        self.assertEqual(first["stdin"], preview.outgoing_text)
+        self.assertTrue(send["stdin"].startswith(preview.follow_up_instructions))
+        self.assertEqual(first["argv"], send["argv"])
         argv = send["argv"]
         self.assertEqual(argv[:2], ["--setting-sources", ""])
         self.assertEqual(argv[argv.index("--tools") + 1], "")
@@ -305,9 +317,12 @@ class CodexTests(ProgramCase):
         preview, saved = self.write_notes("codex")
 
         self.assertIn(str(self.codex_home / "AGENTS.md"), preview.retention_note)
-        (send,) = self.sends("codex")
-        self.assertEqual(send["stdin"], preview.outgoing_text)
-        argv = send["argv"]
+        first, send = self.sends("codex")
+        self.assertEqual(first["stdin"], preview.outgoing_text)
+        self.assertTrue(send["stdin"].startswith(preview.follow_up_instructions))
+        # Each request gets its own empty folder; everything else is the same.
+        first_argv, argv = ([a for a in call["argv"] if "lecture-atlas-codex-" not in a] for call in (first, send))
+        self.assertEqual(first_argv, argv)
         for flag in ("--ephemeral", "--ignore-user-config", "--ignore-rules"):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")

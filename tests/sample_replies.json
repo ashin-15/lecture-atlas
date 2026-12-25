@@ -1,0 +1,482 @@
+{
+ "topics": {
+  "title": "Eigenvalues of Real Symmetric Matrices and the Rayleigh Quotient Bound",
+  "main_topic": "The lecture states that real symmetric matrices have real eigenvalues, illustrates eigenvalues with a diagonal matrix, and discusses a lower bound and the nonzero-vector condition for the Rayleigh quotient.",
+  "topics": [
+   {
+    "id": "t1",
+    "title": "Real eigenvalues of real symmetric matrices",
+    "start_passage_id": 6,
+    "end_passage_id": 7,
+    "summary": "All eigenvalues of a real symmetric matrix are real, with a diagonal matrix with entries two and five as an example.",
+    "emphasis": "normal",
+    "claims": [
+     {
+      "kind": "statement",
+      "text": "For any real symmetric matrix $A$, all eigenvalues are real. The transcript labels this passage a definition, but it is worded as a general property.",
+      "latex": "A \\in \\mathbb{R}^{n \\times n},\\ A = A^{T} \\implies \\lambda \\in \\mathbb{R} \\text{ for every eigenvalue } \\lambda \\text{ of } A",
+      "garbled": false,
+      "sources": [
+       {
+        "passage_id": 6,
+        "quote": "For any real symmetric matrix A, all eigenvalues remain real."
+       }
+      ]
+     },
+     {
+      "kind": "example",
+      "text": "Take a diagonal matrix with entries $2$ and $5$. Its eigenvalues are those entries, $2$ and $5$.",
+      "latex": "A = \\begin{pmatrix} 2 & 0 \\\\ 0 & 5 \\end{pmatrix}, \\quad \\lambda_1 = 2,\\ \\lambda_2 = 5",
+      "garbled": false,
+      "sources": [
+       {
+        "passage_id": 7,
+        "quote": "Take a diagonal matrix with entries two and five."
+       },
+       {
+        "passage_id": 7,
+        "quote": "Those are its eigenvalues."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "t2",
+    "title": "The Rayleigh quotient bound and its nonzero condition",
+    "start_passage_id": 8,
+    "end_passage_id": 10,
+    "summary": "A board step gives a lower bound, and the Rayleigh quotient bound is said to hold only for nonzero x because the denominator vanishes at the zero vector.",
+    "emphasis": "normal",
+    "claims": [
+     {
+      "kind": "gap",
+      "text": "A step shown on the board gives the lower bound. The chalkboard proof was not captured in the transcript, so neither the argument nor the exact form of the bound is available. The next passage suggests that it is the lower bound for the Rayleigh quotient.",
+      "latex": null,
+      "garbled": false,
+      "sources": [
+       {
+        "passage_id": 8,
+        "quote": "This step on the board gives us the lower bound."
+       },
+       {
+        "passage_id": 8,
+        "quote": "[Chalkboard proof not captured.]"
+       }
+      ]
+     },
+     {
+      "kind": "condition",
+      "text": "The Rayleigh quotient bound holds only when $x$ is nonzero. The lecturer does not state the formula for the quotient or the bound in the transcript.",
+      "latex": "x \\neq 0",
+      "garbled": false,
+      "sources": [
+       {
+        "passage_id": 9,
+        "quote": "The Rayleigh quotient bound holds only when x is nonzero."
+       }
+      ]
+     },
+     {
+      "kind": "caveat",
+      "text": "If $x$ is the zero vector, the denominator of the Rayleigh quotient vanishes, so the quotient cannot be taken.",
+      "latex": null,
+      "garbled": false,
+      "sources": [
+       {
+        "passage_id": 10,
+        "quote": "If x is the zero vector, the denominator vanishes and we cannot take that quotient."
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "notes": {
+  "title": "Eigenvalues of Real Symmetric Matrices and the Rayleigh Quotient Bound",
+  "overview": "Every eigenvalue of a real symmetric matrix is real, so the eigenvalues can be ordered and a smallest one, $\\lambda_{\\min}$, exists. This smallest eigenvalue is a lower bound for the Rayleigh quotient $\\frac{x^{T}Ax}{x^{T}x}$. The bound holds for every nonzero $x$; the zero vector is excluded because it makes the denominator vanish.",
+  "topics": [
+   {
+    "id": "t1",
+    "idea": {
+     "text": "A real symmetric matrix has only real eigenvalues.",
+     "origin": "lecture",
+     "claims": [
+      "c1"
+     ]
+    },
+    "main_formula": {
+     "type": "formula",
+     "name": "Reality of the eigenvalues",
+     "latex": "A \\in \\mathbb{R}^{n \\times n},\\ A = A^{T} \\implies \\lambda \\in \\mathbb{R} \\text{ for every eigenvalue } \\lambda \\text{ of } A",
+     "spoken": "For any real symmetric matrix A, all eigenvalues remain real.",
+     "conditions": "$A$ has real entries and equals its transpose.",
+     "key_result": true,
+     "origin": "lecture",
+     "claims": [
+      "c1"
+     ]
+    },
+    "meaning": [
+     {
+      "type": "paragraph",
+      "text": "An eigenvalue $\\lambda$ of $A$ is a number for which $Av = \\lambda v$ has a nonzero solution $v$. A general real matrix can have complex eigenvalues: a rotation of the plane by $90^\\circ$ has eigenvalues $\\pm i$. Symmetry rules this out.",
+      "origin": "standard",
+      "claims": []
+     },
+     {
+      "type": "paragraph",
+      "text": "Because the eigenvalues are real, they can be put in order, $\\lambda_{\\min} = \\lambda_1 \\le \\dots \\le \\lambda_n = \\lambda_{\\max}$. Complex numbers have no such ordering, so a smallest eigenvalue only makes sense once reality is known.",
+      "origin": "standard",
+      "claims": []
+     }
+    ],
+    "working": [
+     {
+      "type": "derivation",
+      "title": "Why the eigenvalues are real",
+      "setup": "Let $Av = \\lambda v$ with $v \\neq 0$, allowing $\\lambda$ and $v$ to be complex at first. Write $v^{*} = \\overline{v}^{T}$ for the conjugate transpose.",
+      "steps": [
+       {
+        "why": "Multiply the eigenvalue equation on the left by $v^{*}$.",
+        "latex": "v^{*}Av = \\lambda\\, v^{*}v",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Since $A$ is real and symmetric, it equals its own conjugate transpose, so the number $v^{*}Av$ equals its own conjugate.",
+        "latex": "\\overline{v^{*}Av} = (v^{*}Av)^{*} = v^{*}A^{*}v = v^{*}Av",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "The number $v^{*}v$ is real and positive because $v \\neq 0$.",
+        "latex": "v^{*}v = \\sum_{i=1}^{n} |v_i|^2 > 0",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Divide by $v^{*}v$: a real number over a positive real number is real.",
+        "latex": "\\lambda = \\frac{v^{*}Av}{v^{*}v} \\in \\mathbb{R}",
+        "spoken": null,
+        "origin": null
+       }
+      ],
+      "key_result": true,
+      "origin": "standard",
+      "claims": []
+     },
+     {
+      "type": "example",
+      "title": "A diagonal matrix",
+      "setup": "A diagonal matrix with real entries is symmetric, and its eigenvalues can be read off the diagonal.",
+      "steps": [
+       {
+        "why": "Place the entries two and five on the diagonal.",
+        "latex": "A = \\begin{pmatrix} 2 & 0 \\\\ 0 & 5 \\end{pmatrix}",
+        "spoken": "Take a diagonal matrix with entries two and five.",
+        "origin": null
+       },
+       {
+        "why": "Set the characteristic polynomial equal to zero.",
+        "latex": "\\det(A - \\lambda I) = (2 - \\lambda)(5 - \\lambda) = 0",
+        "spoken": null,
+        "origin": "standard"
+       },
+       {
+        "why": "The roots are the diagonal entries, and both are real.",
+        "latex": "\\lambda_1 = 2, \\quad \\lambda_2 = 5",
+        "spoken": "Those are its eigenvalues.",
+        "origin": null
+       }
+      ],
+      "key_result": false,
+      "origin": "lecture",
+      "claims": [
+       "c2"
+      ]
+     }
+    ],
+    "principle": {
+     "name": "Symmetry (self-adjointness)",
+     "why": "The condition $A = A^{T}$ lets $A$ move from one side of an inner product to the other, which forces $v^{*}Av$ to be real. The same symmetry gives an orthonormal basis of eigenvectors, the tool behind the Rayleigh quotient bound.",
+     "origin": "standard",
+     "claims": []
+    },
+    "remarks": []
+   },
+   {
+    "id": "t2",
+    "idea": {
+     "text": "For every nonzero $x$, the Rayleigh quotient of a real symmetric matrix is at least the smallest eigenvalue.",
+     "origin": "standard",
+     "claims": [
+      "c3",
+      "c4"
+     ]
+    },
+    "main_formula": {
+     "type": "formula",
+     "name": "Rayleigh quotient lower bound",
+     "latex": "\\frac{x^{T}Ax}{x^{T}x} \\ge \\lambda_{\\min}(A)",
+     "spoken": null,
+     "conditions": "$A$ is real and symmetric, and $x \\in \\mathbb{R}^{n}$ with $x \\neq 0$.",
+     "key_result": true,
+     "origin": "standard",
+     "claims": [
+      "c3",
+      "c4"
+     ]
+    },
+    "meaning": [
+     {
+      "type": "formula",
+      "name": "Rayleigh quotient",
+      "latex": "R_A(x) = \\frac{x^{T}Ax}{x^{T}x}",
+      "spoken": null,
+      "conditions": "$x \\neq 0$",
+      "key_result": false,
+      "origin": "standard",
+      "claims": []
+     },
+     {
+      "type": "paragraph",
+      "text": "The denominator is the squared length $\\|x\\|^2$, so the quotient does not change when $x$ is rescaled: only the direction of $x$ matters. If $x$ is an eigenvector with eigenvalue $\\lambda$, the quotient equals $\\lambda$. For other directions it is a weighted average of the eigenvalues.",
+      "origin": "standard",
+      "claims": []
+     },
+     {
+      "type": "paragraph",
+      "text": "The bound holds only when $x$ is nonzero. For the zero vector the denominator vanishes, so the quotient cannot be taken.",
+      "origin": "lecture",
+      "claims": [
+       "c4",
+       "c5"
+      ]
+     },
+     {
+      "type": "formula",
+      "name": "Why the zero vector is excluded",
+      "latex": "x^{T}x = \\sum_{i=1}^{n} x_i^2 = 0 \\iff x = 0",
+      "spoken": null,
+      "conditions": "$x \\in \\mathbb{R}^{n}$",
+      "key_result": false,
+      "origin": "standard",
+      "claims": []
+     }
+    ],
+    "working": [
+     {
+      "type": "derivation",
+      "title": "Proof of the lower bound",
+      "setup": "Since $A$ is real and symmetric, the spectral theorem gives an orthonormal basis of eigenvectors $q_1, \\dots, q_n$ with $Aq_i = \\lambda_i q_i$. Let $x \\neq 0$.",
+      "steps": [
+       {
+        "why": "Expand $x$ in the eigenvector basis.",
+        "latex": "x = \\sum_{i=1}^{n} c_i q_i, \\quad c_i = q_i^{T}x",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Orthonormality, $q_i^{T}q_j = \\delta_{ij}$, removes all cross terms in the denominator.",
+        "latex": "x^{T}x = \\sum_{i=1}^{n} c_i^2",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Applying $A$ multiplies each component by its eigenvalue, and the cross terms vanish again.",
+        "latex": "x^{T}Ax = \\sum_{i=1}^{n} \\lambda_i c_i^2",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Replace each $\\lambda_i$ by the smallest eigenvalue; this is allowed because $c_i^2 \\ge 0$.",
+        "latex": "\\sum_{i=1}^{n} \\lambda_i c_i^2 \\ge \\lambda_{\\min} \\sum_{i=1}^{n} c_i^2 = \\lambda_{\\min}\\, x^{T}x",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Divide by $x^{T}x$, which is positive because $x \\neq 0$.",
+        "latex": "\\frac{x^{T}Ax}{x^{T}x} \\ge \\lambda_{\\min}(A)",
+        "spoken": null,
+        "origin": null
+       }
+      ],
+      "key_result": true,
+      "origin": "standard",
+      "claims": [
+       "c3"
+      ]
+     },
+     {
+      "type": "paragraph",
+      "text": "Equality holds when $x$ is an eigenvector for $\\lambda_{\\min}$, so the bound cannot be improved. Replacing each $\\lambda_i$ by $\\lambda_{\\max}$ instead gives the matching upper bound $\\frac{x^{T}Ax}{x^{T}x} \\le \\lambda_{\\max}(A)$.",
+      "origin": "standard",
+      "claims": []
+     },
+     {
+      "type": "example",
+      "title": "Checking the bound on the diagonal matrix",
+      "setup": "Use the matrix with diagonal entries $2$ and $5$, so $\\lambda_{\\min} = 2$, and let $x = (x_1, x_2)^{T} \\neq 0$.",
+      "steps": [
+       {
+        "why": "Write out the quotient.",
+        "latex": "R_A(x) = \\frac{2x_1^2 + 5x_2^2}{x_1^2 + x_2^2}",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Split off the smallest eigenvalue.",
+        "latex": "R_A(x) = 2 + \\frac{3x_2^2}{x_1^2 + x_2^2} \\ge 2",
+        "spoken": null,
+        "origin": null
+       },
+       {
+        "why": "Equality occurs when $x_2 = 0$, that is, along the eigenvector for eigenvalue $2$.",
+        "latex": "R_A\\begin{pmatrix} 1 \\\\ 0 \\end{pmatrix} = 2",
+        "spoken": null,
+        "origin": null
+       }
+      ],
+      "key_result": false,
+      "origin": "standard",
+      "claims": []
+     }
+    ],
+    "principle": {
+     "name": "Orthogonality of eigenvectors",
+     "why": "In an orthonormal eigenvector basis all cross terms vanish, so the quotient becomes a weighted average of the eigenvalues with nonnegative weights $c_i^2 / \\sum_j c_j^2$. An average can never fall below its smallest member, and this is the lower bound.",
+     "origin": "standard",
+     "claims": []
+    },
+    "remarks": []
+   }
+  ],
+  "central_formula": {
+   "name": "Rayleigh quotient lower bound",
+   "latex": "\\frac{x^{T}Ax}{x^{T}x} \\ge \\lambda_{\\min}(A)",
+   "topic_id": "t2"
+  },
+  "map": {
+   "nodes": [
+    {
+     "id": "n1",
+     "title": "Real symmetric matrix",
+     "latex": "A = A^{T}",
+     "topic_id": "t1"
+    },
+    {
+     "id": "n2",
+     "title": "Real eigenvalues",
+     "latex": "\\lambda \\in \\mathbb{R}",
+     "topic_id": "t1"
+    },
+    {
+     "id": "n3",
+     "title": "Orthonormal eigenvectors",
+     "latex": "q_i^{T}q_j = \\delta_{ij}",
+     "topic_id": "t2"
+    },
+    {
+     "id": "n4",
+     "title": "Nonzero vector condition",
+     "latex": "x \\neq 0",
+     "topic_id": "t2"
+    },
+    {
+     "id": "n5",
+     "title": "Rayleigh quotient",
+     "latex": "R_A(x) = \\frac{x^{T}Ax}{x^{T}x}",
+     "topic_id": "t2"
+    },
+    {
+     "id": "n6",
+     "title": "Rayleigh quotient lower bound",
+     "latex": "\\frac{x^{T}Ax}{x^{T}x} \\ge \\lambda_{\\min}(A)",
+     "topic_id": "t2"
+    },
+    {
+     "id": "n7",
+     "title": "Diagonal example",
+     "latex": "\\lambda_1 = 2, \\quad \\lambda_2 = 5",
+     "topic_id": "t1"
+    }
+   ],
+   "links": [
+    {
+     "from": "n1",
+     "to": "n2",
+     "why": "Symmetry forces every eigenvalue to be real."
+    },
+    {
+     "from": "n1",
+     "to": "n3",
+     "why": "The spectral theorem gives a symmetric matrix an orthonormal eigenvector basis."
+    },
+    {
+     "from": "n2",
+     "to": "n6",
+     "why": "Real eigenvalues can be ordered, so a smallest one exists."
+    },
+    {
+     "from": "n3",
+     "to": "n6",
+     "why": "Orthogonality removes cross terms and leaves a weighted average of eigenvalues."
+    },
+    {
+     "from": "n4",
+     "to": "n5",
+     "why": "The denominator is nonzero only when the vector is nonzero."
+    },
+    {
+     "from": "n5",
+     "to": "n6",
+     "why": "The bound is a statement about the values of this quotient."
+    },
+    {
+     "from": "n2",
+     "to": "n7",
+     "why": "The diagonal matrix shows the real eigenvalues directly."
+    }
+   ]
+  },
+  "learning_checklist": [
+   {
+    "id": "l1",
+    "text": "State that all eigenvalues of a real symmetric matrix are real, including both conditions on the matrix.",
+    "topic_id": "t1"
+   },
+   {
+    "id": "l2",
+    "text": "Prove that the eigenvalues are real by showing that $v^{*}Av$ equals its own conjugate.",
+    "topic_id": "t1"
+   },
+   {
+    "id": "l3",
+    "text": "Read the eigenvalues $2$ and $5$ off the diagonal matrix and confirm them with the characteristic polynomial.",
+    "topic_id": "t1"
+   },
+   {
+    "id": "l4",
+    "text": "Write down the Rayleigh quotient and its lower bound $\\lambda_{\\min}(A)$.",
+    "topic_id": "t2"
+   },
+   {
+    "id": "l5",
+    "text": "Derive the lower bound by expanding $x$ in an orthonormal eigenvector basis.",
+    "topic_id": "t2"
+   },
+   {
+    "id": "l6",
+    "text": "Explain why $x \\neq 0$ is required, using the denominator $x^{T}x$.",
+    "topic_id": "t2"
+   },
+   {
+    "id": "l7",
+    "text": "Identify the eigenvectors for $\\lambda_{\\min}$ as the vectors that give equality in the bound.",
+    "topic_id": "t2"
+   }
+  ]
+ }
+}

@@ -739,7 +739,7 @@ function openNotesSection(sectionId) {
   activeSectionId = sectionId;
   search.value = '';
   setReaderMode('notes');
-  document.querySelectorAll('.notes-section').forEach(sec => {
+  document.querySelectorAll('#study-notes .nt-topic').forEach(sec => {
     sec.classList.toggle('active', sec.dataset.sectionId === sectionId);
   });
   const targetSec = document.getElementById(`notes-sec-${sectionId}`);
@@ -754,7 +754,7 @@ function openExplanationForConcept(index) {
   activeConceptIndex = index;
   search.value = '';
   setReaderMode('explanation');
-  document.querySelectorAll('.exp-section').forEach(sec => {
+  document.querySelectorAll('#explanation .nt-topic').forEach(sec => {
     sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === index);
   });
   const targetSec = document.getElementById(`exp-concept-${index}`);
@@ -792,7 +792,7 @@ function returnToSourceOrigin() {
     activeConceptIndex = saved.conceptIndex;
     setReaderMode('explanation');
     $('#reader').scrollTop = saved.scrollTop;
-    document.querySelectorAll('.exp-section').forEach(sec => {
+    document.querySelectorAll('#explanation .nt-topic').forEach(sec => {
       sec.classList.toggle('active', Number(sec.dataset.conceptIndex) === saved.conceptIndex);
     });
   } else {
@@ -800,7 +800,7 @@ function returnToSourceOrigin() {
     setReaderMode('notes');
     $('#reader').scrollTop = saved.scrollTop;
     if (saved.sectionId) {
-      document.querySelectorAll('.notes-section').forEach(sec => {
+      document.querySelectorAll('#study-notes .nt-topic').forEach(sec => {
         sec.classList.toggle('active', sec.dataset.sectionId === saved.sectionId);
       });
     }
@@ -809,322 +809,74 @@ function returnToSourceOrigin() {
   if (btn) btn.focus({ preventScroll: true });
 }
 
-const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
-const SAFE_MATH_OPS = new Set([
-  '=', '≠', '≈', '≡', '<', '>', '≤', '≥', '+', '-', '−', '±', '∓',
-  '×', '·', '÷', '/', '(', ')', '[', ']', '{', '}', ',', '.', ';', ':',
-  '∫', '∑', '∏', '∞', '→', '⇒', '⇔', '∂', '∇', '√', '∈', '∉', '⊂', '⊆',
-  '|', '‖', '!', '′', "'", '⋯', '…', '∼', '⟨', '⟩', '∠'
-]);
-
-function mEl(tag, text) {
-  const node = document.createElementNS(MATH_NS, tag);
-  if (text != null) node.textContent = text;
+// Formulas are drawn by the bundled KaTeX, straight into DOM nodes: the page's policy blocks style attributes in HTML strings.
+function drawMath(latex, { display = false, fallback = '' } = {}) {
+  const node = element('span', null, display ? 'math math-block' : 'math');
+  try {
+    katex.render(latex, node, { displayMode: display, throwOnError: true, strict: 'ignore', trust: false, maxSize: 20, maxExpand: 500 });
+  } catch {
+    node.classList.add('math-source');
+    node.replaceChildren(element('code', fallback || latex));
+  }
   return node;
 }
 
-function buildMathNode(ast, depth = 0) {
-  if (!ast || typeof ast !== 'object' || depth > 12) return mEl('mtext', '');
+const LATEX_FUNCTIONS = new Set(['sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sinh', 'cosh', 'tanh', 'arcsin', 'arccos', 'arctan', 'log', 'ln', 'exp', 'lim', 'max', 'min', 'sup', 'inf', 'det', 'dim', 'ker', 'gcd']);
+const LATEX_OPS = {
+  '−': '-', '×': '\\times', '·': '\\cdot', '÷': '\\div', '{': '\\{', '}': '\\}', '‖': '\\|', '√': '\\surd', '⋯': '\\cdots',
+  '…': '\\ldots', '∫': '\\int', '∑': '\\sum', '∏': '\\prod', '′': "'", '⟨': '\\langle', '⟩': '\\rangle',
+};
+const PRIMES = { '′': "'", '″': "''", '‴': "'''", '’': "'" };
+const escapeLatex = value => String(value).replace(/[\\{}$%&#_^~]/g, c => (c === '\\' ? '\\backslash ' : `\\${c}`));
+// KaTeX has no ≠ or ≤ inside \text, so only the words of a side note such as "(m ≠ n)" or "x > 0 otherwise" become text.
+const latexText = value => String(value).split(/(\s*[A-Za-z]{2,}(?:[\s,]+[A-Za-z]{2,})*\s*)/).map((part, i) => (i % 2 ? `\\text{${part}}` : escapeLatex(part))).join('');
+
+// Plain maps, and notes saved in the first two formats, hold formulas as a small tree. KaTeX reads LaTeX.
+function treeToLatex(ast, depth = 0) {
+  if (!ast || typeof ast !== 'object' || depth > 16) return '';
+  const sub = node => treeToLatex(node, depth + 1);
+  const script = node => (/^['′]+$/.test(String(node?.value ?? '')) ? '\\prime' : sub(node));
+  // Braces around \cos would lose the space an operator name brings.
+  const base = node => (['mi', 'mn', 'parens'].includes(node?.type) ? sub(node) : `{${sub(node)}}`);
+  const limits = () => (ast.lower ? `_{${sub(ast.lower)}}` : '') + (ast.upper ? `^{${sub(ast.upper)}}` : '');
+  const value = String(ast.value ?? '');
   switch (ast.type) {
-    case 'mi': return mEl('mi', String(ast.value ?? ''));
-    case 'mn': return mEl('mn', String(ast.value ?? ''));
-    case 'mtext': return mEl('mtext', String(ast.value ?? ''));
-    case 'mo': {
-      const op = String(ast.value ?? '').trim();
-      return mEl('mo', SAFE_MATH_OPS.has(op) ? op : '');
+    case 'mi': {
+      const name = value.replace(/[′″‴’]/g, c => PRIMES[c]);
+      if (LATEX_FUNCTIONS.has(name)) return `\\${name}`;
+      if (/^d[a-zθφ]$/.test(name)) return `\\,${name}`;
+      return /^[A-Za-z]{2,}$/.test(name) ? `\\mathrm{${name}}` : escapeLatex(name);
     }
-    case 'mrow': {
-      const row = mEl('mrow');
-      (Array.isArray(ast.items) ? ast.items : []).forEach(child => row.append(buildMathNode(child, depth + 1)));
-      return row;
-    }
-    case 'mfrac': {
-      const frac = mEl('mfrac');
-      frac.append(buildMathNode(ast.num, depth + 1), buildMathNode(ast.den, depth + 1));
-      return frac;
-    }
-    case 'msub': {
-      const sub = mEl('msub');
-      sub.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sub, depth + 1));
-      return sub;
-    }
-    case 'msup': {
-      const sup = mEl('msup');
-      sup.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sup, depth + 1));
-      return sup;
-    }
-    case 'msubsup': {
-      const ss = mEl('msubsup');
-      ss.append(buildMathNode(ast.base, depth + 1), buildMathNode(ast.sub, depth + 1), buildMathNode(ast.sup, depth + 1));
-      return ss;
-    }
+    case 'mn': return escapeLatex(value);
+    case 'mtext': return (/^\s/.test(value) ? '\\quad' : '') + latexText(value.trim());
+    case 'mo': return LATEX_OPS[value.trim()] ?? value.trim().replace(/[\\$%&#_^~]/g, '\\$&');
+    case 'mrow': return (Array.isArray(ast.items) ? ast.items : []).map(sub).join(' ');
+    case 'mfrac': return `\\frac{${sub(ast.num)}}{${sub(ast.den)}}`;
+    case 'msub': return `${base(ast.base)}_{${sub(ast.sub)}}`;
+    case 'msup': return `${base(ast.base)}^{${script(ast.sup)}}`;
+    case 'msubsup': return `${base(ast.base)}_{${sub(ast.sub)}}^{${script(ast.sup)}}`;
     case 'parens': {
-      const row = mEl('mrow');
-      const open = mEl('mo', '(');
-      open.setAttribute('stretchy', 'true');
-      const close = mEl('mo', ')');
-      close.setAttribute('stretchy', 'true');
-      row.append(open, buildMathNode(ast.inner, depth + 1), close);
-      return row;
+      const inner = sub(ast.inner);
+      // Growing brackets bring a space that a plain f(x) should not have.
+      return /\\(?:frac|int|sum|prod|begin)/.test(inner) ? `\\left(${inner}\\right)` : `(${inner})`;
     }
-    case 'int':
-    case 'sum':
-    case 'prod': {
-      const row = mEl('mrow');
-      const op = mEl('mo', { int: '∫', sum: '∑', prod: '∏' }[ast.type]);
-      op.setAttribute('largeop', 'true');
-      op.setAttribute('symmetric', 'true');
-      const tag = ast.type === 'int' ? { both: 'msubsup', lo: 'msub', hi: 'msup' } : { both: 'munderover', lo: 'munder', hi: 'mover' };
-      if (ast.lower && ast.upper) {
-        const limits = mEl(tag.both);
-        limits.append(op, buildMathNode(ast.lower, depth + 1), buildMathNode(ast.upper, depth + 1));
-        row.append(limits);
-      } else if (ast.lower) {
-        const sub = mEl(tag.lo);
-        sub.append(op, buildMathNode(ast.lower, depth + 1));
-        row.append(sub);
-      } else if (ast.upper) {
-        const sup = mEl(tag.hi);
-        sup.append(op, buildMathNode(ast.upper, depth + 1));
-        row.append(sup);
-      } else {
-        row.append(op);
-      }
-      row.append(buildMathNode(ast.body, depth + 1));
-      return row;
-    }
-    case 'cases': {
-      const row = mEl('mrow');
-      const brace = mEl('mo', '{');
-      brace.setAttribute('stretchy', 'true');
-      const table = mEl('mtable');
-      table.setAttribute('columnalign', 'left left');
-      (Array.isArray(ast.rows) ? ast.rows : []).forEach(r => {
-        const tr = mEl('mtr');
-        const td1 = mEl('mtd');
-        td1.append(buildMathNode(r.expr, depth + 1));
-        const td2 = mEl('mtd');
-        td2.append(buildMathNode(r.cond, depth + 1));
-        tr.append(td1, td2);
-        table.append(tr);
-      });
-      row.append(brace, table);
-      return row;
-    }
-    default:
-      return mEl('mtext', '');
+    case 'int': case 'sum': case 'prod': return `\\${ast.type}${limits()} ${sub(ast.body)}`;
+    case 'cases': return `\\begin{cases}${(Array.isArray(ast.rows) ? ast.rows : []).map(r => `${sub(r.expr)} & ${sub(r.cond)}`).join(' \\\\ ')}\\end{cases}`;
+    default: return '';
   }
 }
 
-function renderMathBlock(mathObj) {
-  const wrap = element('div', null, 'exp-math-wrap');
-  const box = element('div', null, mathObj.boxed ? 'exp-math-box' : '');
-  const math = mEl('math');
-  math.setAttribute('display', 'block');
-  math.setAttribute('aria-label', mathObj.spoken || mathObj.text || 'Equation');
-  math.append(buildMathNode(mathObj.expr, 0));
-  box.append(math);
-  wrap.append(box);
+// One shape for a formula from any release: {latex, fallback}.
+function readMath(math) {
+  if (!math) return null;
+  if (typeof math.latex === 'string') return { latex: math.latex, fallback: '', matched: math.matched };
+  return math.expr ? { latex: treeToLatex(math.expr), fallback: math.text || math.spoken || '' } : null;
+}
 
-  if (mathObj.text) {
-    const details = element('details', null, 'exp-math-fallback');
-    details.append(element('summary', 'Plain text'), element('code', mathObj.text));
-    wrap.append(details);
-  }
+function mathBlock(math, boxed) {
+  const wrap = element('div', null, 'nt-formula' + (boxed ? ' key-result' : ''));
+  wrap.append(drawMath(math.latex, { display: true, fallback: math.fallback }));
   return wrap;
-}
-
-function sourceTimeLabel(span, target) {
-  if (span.start != null) return time(span.start);
-  if (target) {
-    const idx = rows.findIndex(r => r.id === target.id);
-    if (idx >= 0) return `Note ${idx + 1}`;
-  }
-  return 'Untimed';
-}
-
-function makeSourceButton(span, { id, labelPrefix = 'View source', isQual = false, origin }) {
-  const target = rows.find(r => r.id === span.passage_id);
-  const btn = element('button', null, 'exp-source-btn' + (isQual ? ' qual' : ''));
-  btn.type = 'button';
-  if (id) btn.id = id;
-  const label = span.verified ? labelPrefix : 'Flagged source';
-  btn.append(element('span', label), element('time', sourceTimeLabel(span, target)));
-  btn.disabled = !span.verified || !target;
-  if (span.verified && target) {
-    btn.onclick = () => viewSource(target, span.start, origin);
-  }
-  return btn;
-}
-
-function attrLabel(attr) {
-  return {
-    paraphrase: 'AI paraphrase of lecture',
-    verbatim: 'Verbatim quote',
-    excerpt: 'Source excerpt',
-    gap: 'Missing explanation',
-    unclear: 'Notation unclear',
-    conflict: 'Audio vs transcript mismatch',
-  }[attr] || 'AI paraphrase of lecture';
-}
-
-function appendReconstructions(secEl, sec) {
-  const recs = Array.isArray(sec.reconstructions) ? sec.reconstructions : [];
-  recs.forEach(rec => {
-    if (!rec.allowed || !Array.isArray(rec.steps) || !rec.steps.length) {
-      const withheldBox = element('div', null, 'notes-rec-withheld');
-      withheldBox.append(element('span', 'Gap preserved · AI reconstruction withheld', 'notes-rec-scope'));
-      secEl.append(withheldBox);
-      return;
-    }
-    const key = `${chapter ? chapter.id : 0}:${rec.id}`;
-    const isHidden = hiddenReconstructions.has(key);
-    const card = element('aside', null, 'notes-reconstruction' + (isHidden ? ' collapsed' : ''));
-    card.setAttribute('aria-label', rec.label || 'AI reconstruction · not spoken');
-    card.dataset.recId = rec.id;
-
-    const rHead = element('div', null, 'notes-rec-head');
-    const badges = element('div', null, 'notes-rec-badges');
-    badges.append(element('span', rec.label || 'AI reconstruction · not spoken', 'notes-rec-badge'));
-    badges.append(element('span', 'Structural check only · math not verified', 'notes-rec-scope'));
-    const toggle = element('button', isHidden ? 'Show reconstruction' : 'Hide reconstruction', 'notes-rec-toggle');
-    toggle.type = 'button';
-    toggle.setAttribute('aria-expanded', String(!isHidden));
-    toggle.onclick = () => {
-      if (hiddenReconstructions.has(key)) hiddenReconstructions.delete(key);
-      else hiddenReconstructions.add(key);
-      renderStudyNotes();
-    };
-    rHead.append(badges, toggle);
-    card.append(rHead);
-
-    const ki = rec.known_inputs || {};
-    if (ki.start?.expression || ki.end?.expression) {
-      const inputsBox = element('div', null, 'notes-rec-inputs');
-      inputsBox.append(element('strong', 'Known source inputs'));
-      if (ki.start?.expression) {
-        inputsBox.append(element('div', `From: ${ki.start.expression}`, 'notes-rec-input-line'));
-      }
-      if (ki.end?.expression) {
-        inputsBox.append(element('div', `To: ${ki.end.expression}`, 'notes-rec-input-line'));
-      }
-      card.append(inputsBox);
-    }
-
-    if (!isHidden) {
-      const stepList = element('ol', null, 'notes-rec-steps');
-      rec.steps.forEach(st => {
-        const li = element('li', st.expression);
-        li.dataset.stepId = st.step_id || '';
-        stepList.append(li);
-      });
-      card.append(stepList);
-    }
-    secEl.append(card);
-  });
-}
-
-function buildRevisionCards(doc) {
-  const formulas = Array.isArray(doc.formula_sheet) ? doc.formula_sheet : [];
-  const checklist = Array.isArray(doc.learning_checklist) ? doc.learning_checklist : [];
-  if (formulas.length || checklist.length) {
-    const revGrid = element('div', null, 'notes-revision');
-    if (formulas.length) {
-      const fCard = element('section', null, 'notes-rev-card');
-      fCard.id = 'notes-formula-sheet';
-      fCard.append(element('h3', 'Formula sheet'));
-      formulas.forEach(f => {
-        const row = element('div', null, 'notes-formula-item');
-        row.append(element('strong', f.label));
-        if (f.math && f.math.expr) row.append(renderMathBlock(f.math));
-        if (f.conditions) row.append(element('small', `Conditions: ${f.conditions}`));
-        const linkRow = element('div', null, 'exp-sources');
-        if (f.section_id) {
-          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
-          jumpSec.type = 'button';
-          jumpSec.onclick = () => openNotesSection(f.section_id);
-          linkRow.append(jumpSec);
-        }
-        (f.sources || []).slice(0, 1).forEach(src => {
-          const btnId = `notes-fsrc-${f.id}`;
-          linkRow.append(makeSourceButton(src, {
-            id: btnId,
-            labelPrefix: 'Source',
-            origin: { fromMode: 'notes', sectionId: f.section_id, focusId: btnId, title: f.label },
-          }));
-        });
-        row.append(linkRow);
-        fCard.append(row);
-      });
-      revGrid.append(fCard);
-    }
-    if (checklist.length) {
-      const cCard = element('section', null, 'notes-rev-card');
-      cCard.id = 'notes-checklist';
-      cCard.append(element('h3', 'Learning checklist'));
-      const tickState = currentNotes.checklist_state || {};
-      checklist.forEach(ch => {
-        const row = element('label', null, 'notes-check-item');
-        const box = element('input');
-        box.type = 'checkbox';
-        box.checked = Boolean(tickState[ch.id]);
-        box.onchange = () => send({ action: 'toggle_checklist', lecture: chapter.id, item_id: ch.id, checked: box.checked });
-        const body = element('div', null, 'notes-check-body');
-        body.append(element('span', ch.text));
-        const linkRow = element('div', null, 'exp-sources');
-        if (ch.section_id) {
-          const jumpSec = element('button', 'Go to section', 'exp-source-btn');
-          jumpSec.type = 'button';
-          jumpSec.onclick = e => {
-            e.preventDefault();
-            openNotesSection(ch.section_id);
-          };
-          linkRow.append(jumpSec);
-        }
-        (ch.sources || []).slice(0, 1).forEach(src => {
-          const btnId = `notes-csrc-${ch.id}`;
-          linkRow.append(makeSourceButton(src, {
-            id: btnId,
-            labelPrefix: 'Source',
-            origin: { fromMode: 'notes', sectionId: ch.section_id, focusId: btnId, title: 'Learning checklist' },
-          }));
-        });
-        body.append(linkRow);
-        row.append(box, body);
-        cCard.append(row);
-      });
-      revGrid.append(cCard);
-    }
-    return revGrid;
-  }
-  return null;
-}
-
-function inlineMath(mathObj) {
-  const math = mEl('math');
-  math.setAttribute('display', 'inline');
-  math.setAttribute('aria-label', mathObj.spoken || mathObj.text || 'Equation');
-  math.append(buildMathNode(mathObj.expr, 0));
-  return math;
-}
-
-function appendRuns(parent, runs) {
-  (Array.isArray(runs) ? runs : [runs]).forEach(part => {
-    if (typeof part === 'string') parent.append(document.createTextNode(part));
-    else if (part && part.math && part.math.expr) parent.append(inlineMath(part.math));
-  });
-  return parent;
-}
-
-function runsWithBoldLabel(parent, runs) {
-  const list = Array.isArray(runs) ? runs.slice() : [runs];
-  const first = list[0];
-  const match = typeof first === 'string' ? first.match(/^([^:]{1,40}):\s+([\s\S]*)$/) : null;
-  if (match) {
-    parent.append(element('strong', `${match[1]}: `));
-    list[0] = match[2];
-  }
-  return appendRuns(parent, list);
 }
 
 function rangeLabel(range) {
@@ -1133,298 +885,593 @@ function rangeLabel(range) {
   return range.end != null && range.end > range.start ? `${from}–${time(range.end)}` : from;
 }
 
-function renderFormulaBlock(block) {
-  const wrap = element('div', null, 'nv2-formula' + (block.boxed ? ' boxed' : '') + ((block.lines || []).length > 1 ? ' multiline' : ''));
-  (block.lines || []).forEach(line => {
-    const math = mEl('math');
-    math.setAttribute('display', 'block');
-    math.setAttribute('aria-label', line.spoken || line.text || 'Equation');
-    math.append(buildMathNode(line.expr, 0));
-    wrap.append(math);
+const SCRIPT_DIGITS = '₀₁₂₃₄₅₆₇₈₉';
+const SCRIPT_LETTERS = { 'ₙ': 'n', 'ₘ': 'm', 'ₖ': 'k', 'ᵢ': 'i', 'ⱼ': 'j' };
+
+// Symbols typed into a sentence, such as a₀ or f′(x), are drawn like every other formula instead of in the text font.
+function appendText(parent, text) {
+  text.split(/((?<![A-Za-z])[A-Za-z][′″‴]?(?:[₀-₉ₙₘₖᵢⱼ]+|(?<=[′″‴])(?:\([^()\s]{1,6}\))?))/).forEach((part, i) => {
+    if (i % 2 === 0) return parent.append(document.createTextNode(part));
+    const latex = part.replace(/[₀-₉ₙₘₖᵢⱼ]+/g, s => `_{${[...s].map(c => SCRIPT_LETTERS[c] ?? SCRIPT_DIGITS.indexOf(c)).join('')}}`).replace(/[′″‴]/g, c => PRIMES[c]);
+    parent.append(drawMath(latex, { fallback: part }));
   });
-  const plain = (block.lines || []).map(l => l.text).filter(Boolean);
-  if (plain.length) {
-    const details = element('details', null, 'exp-math-fallback');
-    details.append(element('summary', 'Plain text'), element('code', plain.join('\n')));
-    wrap.append(details);
-  }
-  if (Array.isArray(block.caption) && block.caption.length) {
-    wrap.append(appendRuns(element('p', null, 'nv2-caption'), block.caption));
-  }
-  return wrap;
 }
 
-const NOTE_LABELS = { caveat: 'Note', gap: 'Gap in the lecture', unclear: 'Unclear wording' };
+const appendTitle = (parent, item) => appendRuns(parent, item.title_runs || [item.title]);
 
-function renderBlockV2(block, sec, index) {
-  let node;
+function appendRuns(parent, runs) {
+  (Array.isArray(runs) ? runs : [runs]).forEach(part => {
+    if (typeof part === 'string') return appendText(parent, part);
+    const math = readMath(part && part.math);
+    if (!math) return;
+    const node = drawMath(math.latex, math);
+    if (math.matched === false) {
+      node.classList.add('math-unmatched');
+    }
+    parent.append(node);
+  });
+  return parent;
+}
+
+function runsWithBoldLabel(parent, runs) {
+  const list = Array.isArray(runs) ? runs.slice() : [runs];
+  const match = typeof list[0] === 'string' ? list[0].match(/^([^:]{1,40}):\s+([\s\S]*)$/) : null;
+  if (match) {
+    parent.append(element('strong', `${match[1]}: `));
+    list[0] = match[2];
+  }
+  return appendRuns(parent, list);
+}
+
+let showSources = false;
+
+function applySourcesMode() {
+  for (const sel of ['#study-notes', '#explanation']) $(sel).classList.toggle('show-sources', showSources);
+  document.querySelectorAll('.sources-toggle').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(showSources));
+    btn.textContent = showSources ? 'Hide sources' : 'Show sources';
+  });
+}
+
+function sourcesToggle() {
+  const btn = element('button', 'Show sources', 'sources-toggle');
+  btn.type = 'button';
+  btn.onclick = () => {
+    showSources = !showSources;
+    applySourcesMode();
+  };
+  return btn;
+}
+
+function makeSourceButton(span, { id, origin }) {
+  const target = rows.find(r => r.id === span.passage_id);
+  const btn = element('button', null, 'source-btn');
+  btn.type = 'button';
+  btn.id = id;
+  const untimed = target ? `Note ${rows.indexOf(target) + 1}` : 'Untimed';
+  btn.append(element('time', span.start != null ? time(span.start) : untimed));
+  if (span.quote) btn.append(element('span', `“${span.quote}”`));
+  btn.disabled = !span.verified || !target;
+  if (!btn.disabled) btn.onclick = () => viewSource(target, span.start, { ...origin, focusId: id });
+  return btn;
+}
+
+// The exact quotes behind a block: read on hover, or shown in place by Show sources, which keyboard and touch can reach.
+function attachSources(node, sources, idPrefix, origin, extra = []) {
+  const usable = (sources || []).filter(s => s.verified);
+  if (!usable.length && !extra.length) return node;
+  const box = element('div', null, 'nt-sources');
+  usable.slice(0, 4).forEach((src, i) => box.append(makeSourceButton(src, { id: `${idPrefix}-${i}`, origin })));
+  extra.forEach(text => box.append(element('small', text)));
+  node.classList.add('has-sources');
+  node.append(box);
+  return node;
+}
+
+// One button for the whole stretch of the lecture a topic covers.
+function rangeButton(range, id, origin) {
+  const target = rows.find(r => r.id === range?.start_passage_id);
+  if (!target) return element('span', rangeLabel(range), 'nt-when');
+  const btn = element('button', rangeLabel(range), 'nt-when');
+  btn.type = 'button';
+  btn.id = id;
+  btn.setAttribute('aria-label', `Open the transcript at ${rangeLabel(range)}`);
+  btn.onclick = () => viewSource(target, range.start, { ...origin, focusId: id });
+  return btn;
+}
+
+function spansRange(spans) {
+  const timed = (spans || []).filter(s => s.verified && rows.some(r => r.id === s.passage_id));
+  if (!timed.length) return null;
+  const first = timed.reduce((a, b) => ((b.start ?? 0) < (a.start ?? 0) ? b : a));
+  return { start_passage_id: first.passage_id, start: first.start, end: Math.max(...timed.map(s => s.end ?? s.start ?? 0)) };
+}
+
+const ORIGIN_LABELS = {
+  standard: 'Added: standard knowledge, not said in the lecture',
+  uncertain: 'Could not be recovered from the recording',
+  unmatched: "Not matched to the lecture's words",
+};
+
+const originOf = item => (item.origin === 'lecture' && item.matched === false ? 'unmatched' : item.origin || 'lecture');
+
+// Neighbours with one origin share one side rule, and only a topic's first rule of a kind shows its caption, so nothing is labelled line by line.
+function groupByOrigin(pieces) {
+  const out = [];
+  const captioned = new Set();
+  let group = null, current = '';
+  pieces.forEach(({ origin, node }) => {
+    if (origin === 'lecture') {
+      current = '';
+      out.push(node);
+      return;
+    }
+    if (origin !== current) {
+      current = origin;
+      group = element('div', null, `nt-origin ${origin}`);
+      group.append(element('span', ORIGIN_LABELS[origin], 'nt-origin-label' + (captioned.has(origin) ? ' repeat' : '')));
+      captioned.add(origin);
+      out.push(group);
+    }
+    group.append(node);
+  });
+  return out;
+}
+
+const REMARK_LABELS = { exam_hint: 'Exam hint: ', opinion: 'Opinion: ', announcement: 'Announcement: ', note: 'Note: ' };
+
+function blockBody(block) {
   switch (block.type) {
-    case 'paragraph':
-      node = appendRuns(element('p', null, 'nv2-p'), block.text);
-      break;
-    case 'main_idea':
-      node = element('div', null, 'nv2-main-idea');
-      node.append(element('strong', 'Main idea'), appendRuns(element('p'), block.text));
-      break;
-    case 'note':
-      node = element('div', null, 'nv2-note ' + (block.kind || 'caveat'));
-      node.append(element('span', NOTE_LABELS[block.kind] || 'Note', 'nv2-note-label'), appendRuns(element('span'), block.text));
-      break;
-    case 'formula':
-      node = renderFormulaBlock(block);
-      break;
+    case 'idea': return appendRuns(element('p', null, 'nt-idea'), block.text);
+    case 'paragraph': return appendRuns(element('p'), block.text);
+    case 'remark': {
+      const p = element('p');
+      p.append(element('strong', REMARK_LABELS[block.kind] || ''));
+      return appendRuns(p, block.text);
+    }
+    case 'heading': return appendRuns(element('h4'), block.text);
+    case 'formula': {
+      const node = element('div');
+      if (block.name?.length) node.append(appendRuns(element('p', null, 'nt-formula-name'), block.name));
+      node.append(mathBlock(block, block.key_result));
+      if (block.conditions?.length) node.append(appendRuns(element('p', null, 'nt-conditions'), block.conditions));
+      return node;
+    }
     case 'bullets':
     case 'numbered': {
-      node = element('div', null, 'nv2-list-block');
-      if (Array.isArray(block.title) && block.title.length) node.append(appendRuns(element('p', null, 'nv2-list-title'), block.title));
+      const node = element('div');
+      if (block.title?.length) node.append(appendRuns(element('p', null, 'nt-list-title'), block.title));
       const list = element(block.type === 'bullets' ? 'ul' : 'ol', null, block.style === 'letters' ? 'letters' : '');
-      (block.items || []).forEach(item => list.append(runsWithBoldLabel(element('li'), item)));
+      block.items.forEach(item => list.append(runsWithBoldLabel(element('li'), item)));
       node.append(list);
-      break;
-    }
-    case 'subheading': {
-      node = element('h4', null, 'nv2-subheading');
-      if (block.label) node.append(element('span', block.label, 'nv2-sub-label'));
-      appendRuns(node, block.text);
-      break;
+      return node;
     }
     case 'table': {
-      const table = element('table', null, 'nv2-table');
-      const head = element('tr');
-      (block.headers || []).forEach(h => head.append(appendRuns(element('th'), h)));
-      const thead = element('thead');
-      thead.append(head);
-      const tbody = element('tbody');
-      (block.rows || []).forEach(row => {
+      const table = element('table');
+      const line = (cells, tag) => {
         const tr = element('tr');
-        row.forEach(cell => tr.append(appendRuns(element('td'), cell)));
-        tbody.append(tr);
-      });
-      table.append(thead, tbody);
-      node = element('div', null, 'nv2-table-wrap');
+        cells.forEach(cell => tr.append(appendRuns(element(tag), cell)));
+        return tr;
+      };
+      const head = element('thead'), body = element('tbody');
+      head.append(line(block.headers, 'th'));
+      block.rows.forEach(row => body.append(line(row, 'td')));
+      table.append(head, body);
+      const node = element('div', null, 'nt-table');
       node.append(table);
-      break;
+      return node;
     }
-    case 'cards': {
-      node = element('div', null, 'nv2-cards');
-      (block.cards || []).forEach(card => {
-        const box = element('div', null, 'nv2-coef');
-        box.append(element('h5', card.title));
-        if (card.math && card.math.expr) {
-          const holder = element('div', null, 'nv2-formula boxed');
-          const math = mEl('math');
-          math.setAttribute('display', 'block');
-          math.setAttribute('aria-label', card.math.spoken || card.math.text || 'Equation');
-          math.append(buildMathNode(card.math.expr, 0));
-          holder.append(math);
-          box.append(holder);
+    default: return null;
+  }
+}
+
+// A derivation or example is drawn step by step, because one step may be the lecture's and the next added.
+function workingPieces(block) {
+  const pieces = [];
+  const lead = element('div');
+  const title = block.title?.length ? block.title : [block.type === 'example' ? 'Example' : 'Derivation'];
+  lead.append(appendRuns(element('h4'), title));
+  if (block.setup?.length) lead.append(appendRuns(element('p'), block.setup));
+  pieces.push({ origin: originOf(block), node: lead });
+  block.steps.forEach((step, i) => {
+    const node = element('div', null, 'nt-step');
+    if (step.why?.length) node.append(appendRuns(element('p'), step.why));
+    if (step.latex) node.append(mathBlock(step, block.key_result && i === block.steps.length - 1));
+    // Speech breaks a step's words up, so many a sound step matches no quote: it goes with the added ones, and Show sources says why.
+    const heard = originOf(step) !== 'unmatched';
+    if (!heard) node.append(element('small', ORIGIN_LABELS.unmatched, 'nt-check'));
+    pieces.push({ origin: heard ? originOf(step) : 'standard', node });
+  });
+  return pieces;
+}
+
+function topicPieces(blocks, id, origin) {
+  const pieces = [];
+  blocks.forEach((block, i) => {
+    let mine;
+    if (block.steps) mine = workingPieces(block);
+    else {
+      const body = blockBody(block);
+      if (!body) return;
+      const node = element('div', null, 'nt-block');
+      node.append(body);
+      mine = [{ origin: originOf(block), node }];
+    }
+    mine.forEach(p => p.node.classList.add('nt-block'));
+    attachSources(mine[mine.length - 1].node, block.sources, `notes-src-${id}-${i}`, origin, block.checks);
+    pieces.push(...mine);
+  });
+  return pieces;
+}
+
+function appendReconstructions(secEl, sec) {
+  (Array.isArray(sec.reconstructions) ? sec.reconstructions : []).forEach(rec => {
+    if (!rec.allowed || !Array.isArray(rec.steps) || !rec.steps.length) {
+      secEl.append(element('small', 'An AI reconstruction of a skipped step was left out by the checks.', 'nt-check'));
+      return;
+    }
+    const key = `${chapter ? chapter.id : 0}:${rec.id}`;
+    const isHidden = hiddenReconstructions.has(key);
+    const card = element('aside', null, 'nt-origin reconstruction');
+    card.setAttribute('aria-label', rec.label || 'AI reconstruction · not spoken');
+    const head = element('div', null, 'nt-rec-head');
+    head.append(element('span', `${rec.label || 'AI reconstruction · not spoken'} · structure checked, maths not verified`, 'nt-origin-label'));
+    const toggle = element('button', isHidden ? 'Show reconstruction' : 'Hide reconstruction', 'nt-link');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!isHidden));
+    toggle.onclick = () => {
+      if (hiddenReconstructions.has(key)) hiddenReconstructions.delete(key);
+      else hiddenReconstructions.add(key);
+      renderStudyNotes();
+    };
+    head.append(toggle);
+    card.append(head);
+    if (!isHidden) {
+      const ki = rec.known_inputs || {};
+      if (ki.start?.expression) card.append(element('p', `From: ${ki.start.expression}`));
+      const list = element('ol');
+      rec.steps.forEach(st => list.append(element('li', st.expression)));
+      card.append(list);
+      if (ki.end?.expression) card.append(element('p', `To: ${ki.end.expression}`));
+    }
+    secEl.append(card);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Every saved release of the notes becomes one shape here, so old notes open in the current look.
+// ---------------------------------------------------------------------------------------------------------------
+
+function viewV3(doc) {
+  return {
+    ...doc,
+    topics: doc.topics.map(t => ({
+      ...t,
+      blocks: [
+        ...(t.idea ? [{ type: 'idea', ...t.idea }] : []),
+        ...(t.main_formula ? [t.main_formula] : []),
+        ...t.meaning,
+        ...t.working,
+        ...(t.principle ? [
+          { type: 'heading', text: ['Principle: ', ...t.principle.name], origin: t.principle.origin, matched: t.principle.matched },
+          { type: 'paragraph', text: t.principle.why, origin: t.principle.origin, matched: t.principle.matched, sources: t.principle.sources },
+        ] : []),
+        ...t.remarks,
+      ],
+    })),
+    formulas: doc.formula_sheet,
+    checks: [...doc.withheld.map(w => `Left out (${w.what}): ${w.text}. Reason: ${w.reason}.`), ...doc.shortfalls],
+  };
+}
+
+function blocksV2(block) {
+  const base = {
+    origin: ['gap', 'unclear'].includes(block.kind) ? 'uncertain' : 'lecture',
+    matched: block.type === 'subheading' || block.verified !== false,
+    sources: block.sources,
+    checks: block.issues,
+  };
+  const formula = (math, name, conditions) => ({ ...base, type: 'formula', ...readMath(math), matched: base.matched, name, conditions, key_result: Boolean(math.boxed) });
+  switch (block.type) {
+    case 'main_idea': return [{ ...base, type: 'idea', text: block.text }];
+    case 'note': return [base.origin === 'uncertain' ? { ...base, type: 'paragraph', text: block.text } : { ...base, type: 'remark', kind: 'note', text: block.text }];
+    case 'subheading': return [{ ...base, type: 'heading', text: [block.label ? `${block.label}: ` : '', ...block.text] }];
+    case 'formula': return (block.lines || []).map((line, i, all) => ({
+      ...formula(line, null, i === all.length - 1 ? block.caption : null),
+      sources: i === all.length - 1 ? block.sources : [],
+    }));
+    case 'cards': return (block.cards || []).flatMap((card, i, all) => {
+      const own = i === all.length - 1 ? base : { ...base, sources: [], checks: [] };
+      return card.math ? [{ ...formula(card.math, [card.title], card.text), ...own }] : [{ ...own, type: 'paragraph', text: [`${card.title}: `, ...(card.text || [])] }];
+    });
+    default: return [{ ...block, ...base }];
+  }
+}
+
+function viewV2(doc) {
+  const section = sec => ({
+    ...sec,
+    blocks: [
+      ...(sec.blocks || []).flatMap(blocksV2),
+      ...((sec.revise || []).length ? [{ type: 'bullets', title: ['Concepts to revise'], items: sec.revise, origin: 'lecture' }] : []),
+    ],
+  });
+  const nodes = ((doc.map || {}).levels || []).flatMap((level, row) => level.cards.map((card, i) => ({
+    id: `${row}-${i}`, title: card.title, subtitle: card.subtitle, topic_id: card.topic_id, level: row, central: Boolean(card.math?.boxed), ...readMath(card.math),
+  })));
+  return {
+    ...doc,
+    main_topic: doc.main_topic ? [doc.main_topic] : [],
+    overview: doc.overview ? [doc.overview] : [],
+    topics: [...(doc.topics || []), ...(doc.highlights || [])].map(section),
+    map: { nodes, links: [] },
+    formulas: (doc.formula_sheet || []).map(f => ({ ...f, name: [f.label], conditions: f.conditions ? [f.conditions] : [], topic_id: f.section_id, origin: 'lecture', ...readMath(f.math) })),
+    learning_checklist: (doc.learning_checklist || []).map(c => ({ ...c, text: [c.text], topic_id: c.section_id })),
+    checks: (doc.withheld || []).map(w => `Left out (${w.what}): ${w.text}. Reason: ${w.reason}.`),
+  };
+}
+
+function viewV1(doc) {
+  const blocks = item => {
+    if (item.withheld) return [];
+    const base = {
+      origin: ['gap', 'unclear', 'conflict'].includes(item.kind) ? 'uncertain' : 'lecture',
+      sources: item.sources,
+      checks: item.issues,
+    };
+    const out = [];
+    if (item.text) out.push({ ...base, type: 'paragraph', text: [item.text] });
+    const { transcript_reading: text, audio_reading: heard } = item.conflict || {};
+    if (text || heard) out.push({ ...base, type: 'bullets', items: [[`Transcript: ${text || 'nothing'}`], [`Audio: ${heard || 'nothing'}`]] });
+    const math = readMath(item.math);
+    if (math) out.push({ ...base, type: 'formula', ...math, key_result: Boolean(item.math.boxed) });
+    out.slice(0, -1).forEach(b => { b.sources = []; b.checks = []; });
+    return out;
+  };
+  const sections = doc.sections || [];
+  const titleOf = id => sections.find(s => s.id === id)?.title || id;
+  return {
+    ...doc,
+    main_topic: [],
+    overview: [],
+    topics: sections.map(sec => ({
+      ...sec,
+      range: spansRange((sec.items || []).flatMap(it => it.sources || [])),
+      blocks: [...(sec.summary ? [{ type: 'idea', text: [sec.summary], origin: 'lecture' }] : []), ...(sec.items || []).flatMap(blocks)],
+    })),
+    map: { nodes: [], links: [] },
+    connections: (doc.concept_relations || []).map(r => `${titleOf(r.from)} → ${titleOf(r.to)}${r.note ? `: ${r.note}` : ''}`),
+    formulas: (doc.formula_sheet || []).filter(f => f.math).map(f => ({ ...f, name: [f.label], conditions: f.conditions ? [f.conditions] : [], topic_id: f.section_id, origin: 'lecture', ...readMath(f.math) })),
+    learning_checklist: (doc.learning_checklist || []).map(c => ({ ...c, text: [c.text], topic_id: c.section_id })),
+    checks: sections.flatMap(s => s.items || []).filter(it => it.withheld).map(() => 'Left out: a note whose source could not be matched to this lecture.'),
+  };
+}
+
+const notesView = doc => (doc.version === 3 ? viewV3 : doc.version === 2 ? viewV2 : viewV1)(doc);
+
+function topicLink(topicId, label) {
+  const btn = element('button', label, 'nt-link');
+  btn.type = 'button';
+  btn.onclick = e => {
+    e.preventDefault();
+    openNotesSection(topicId);
+  };
+  return btn;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Lines run from the idea needed first to the one that depends on it. Drawn from where the text landed, so they are redrawn when it moves.
+function drawMapLinks(canvas, links) {
+  const svg = canvas.querySelector('svg');
+  const area = canvas.getBoundingClientRect();
+  svg.setAttribute('viewBox', `0 0 ${area.width || 1} ${area.height || 1}`);
+  const boxes = new Map([...canvas.querySelectorAll('[data-node]')].map(cell => {
+    const r = cell.getBoundingClientRect();
+    return [cell.dataset.node, { left: r.left - area.left, right: r.right - area.left, top: r.top - area.top, bottom: r.bottom - area.top }];
+  }));
+  // A row that wraps is several lines of boxes; each is an obstacle for links passing it.
+  const lines = [];
+  [...boxes.values()].sort((a, b) => a.top - b.top).forEach(cell => {
+    const line = lines.at(-1);
+    if (line && cell.top < line.bottom) {
+      line.cells.push(cell);
+      line.bottom = Math.max(line.bottom, cell.bottom);
+    } else lines.push({ top: cell.top, bottom: cell.bottom, cells: [cell] });
+  });
+  // The free spot on a line nearest to where the link would have crossed it.
+  const passage = (line, x) => {
+    const cells = [...line.cells].sort((a, b) => a.left - b.left);
+    const edges = [0, ...cells.flatMap(c => [c.left, c.right]), area.width];
+    let best = x, distance = Infinity;
+    for (let i = 0; i < edges.length; i += 2) {
+      const pad = Math.min(8, (edges[i + 1] - edges[i]) / 2);
+      if (pad < 3) continue;
+      const spot = Math.min(Math.max(x, edges[i] + pad), edges[i + 1] - pad);
+      if (Math.abs(spot - x) < distance) [best, distance] = [spot, Math.abs(spot - x)];
+    }
+    return best;
+  };
+  const middle = cell => (cell.left + cell.right) / 2;
+  svg.replaceChildren(...links.map(link => {
+    const from = boxes.get(link.from), to = boxes.get(link.to);
+    let x = middle(from), y = from.bottom + 2;
+    const start = { x, y }, end = { x: middle(to), y: to.top - 4 };
+    let d = `M${x} ${y}`;
+    const curve = (nx, ny) => {
+      const bend = (ny - y) / 2;
+      d += `C${x} ${y + bend} ${nx} ${ny - bend} ${nx} ${ny}`;
+      [x, y] = [nx, ny];
+    };
+    lines.filter(line => line.top >= from.bottom && line.bottom <= to.top).forEach(line => {
+      const straight = start.x + (end.x - start.x) * ((line.top + line.bottom) / 2 - start.y) / (end.y - start.y);
+      curve(passage(line, straight), line.top - 4);
+      y = line.bottom + 4;
+      d += `V${y}`;
+    });
+    curve(end.x, end.y);
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', `${d}m-4 -6l4 6l4 -6`);
+    return path;
+  }));
+}
+
+function renderNotesMap(view) {
+  const { nodes, links } = view.map;
+  const wrap = element('div', null, 'nt-map');
+  if (nodes.length) {
+    const canvas = element('div', null, 'nt-map-canvas' + (links.length ? '' : ' unlinked'));
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    canvas.append(svg);
+    const depth = Math.max(...nodes.map(n => n.level));
+    for (let row = 0; row <= depth; row++) {
+      const line = element('div', null, 'nt-map-row');
+      nodes.filter(n => n.level === row).forEach(node => {
+        const cell = element(node.topic_id ? 'button' : 'div', null, 'nt-map-node' + (node.central ? ' key-result' : ''));
+        if (node.topic_id) {
+          cell.type = 'button';
+          cell.onclick = () => openNotesSection(node.topic_id);
         }
-        if (Array.isArray(card.text) && card.text.length) box.append(appendRuns(element('p'), card.text));
-        node.append(box);
+        cell.dataset.node = node.id;
+        cell.append(appendTitle(element('strong'), node));
+        if (node.subtitle) cell.append(element('span', node.subtitle, 'nt-map-sub'));
+        if (node.latex) cell.append(drawMath(node.latex, node));
+        line.append(cell);
       });
-      break;
+      canvas.append(line);
+      if (!links.length && row < depth) canvas.append(element('div', '↓', 'nt-map-arrow'));
     }
-    default:
-      return null;
+    wrap.append(canvas);
+    if (links.length) new ResizeObserver(() => drawMapLinks(canvas, links)).observe(canvas);
   }
-  const wrap = element('div', null, 'nv2-block' + (block.verified === false && block.type !== 'note' ? ' unverified' : ''));
-  wrap.append(node);
-  const verified = (block.sources || []).filter(s => s.verified);
-  const failed = (block.sources || []).filter(s => !s.verified);
-  if (verified.length || failed.length) {
-    const row = element('div', null, 'exp-sources');
-    verified.slice(0, 2).forEach((src, sIdx) => {
-      const btnId = `notes-src-${sec.id}-${index}-${sIdx}`;
-      row.append(makeSourceButton(src, {
-        id: btnId,
-        labelPrefix: 'Source',
-        origin: { fromMode: 'notes', sectionId: sec.id, focusId: btnId, title: sec.title },
-      }));
+  const nodeOf = id => nodes.find(n => n.id === id);
+  const reasons = links.filter(l => l.why.length).map(l => {
+    const lead = appendTitle(element('strong'), nodeOf(l.from));
+    lead.append(' → ');
+    appendTitle(lead, nodeOf(l.to)).append(': ');
+    return [lead, l.why];
+  });
+  const older = (view.connections || []).map(text => [null, [text]]);
+  if (reasons.length || older.length) {
+    wrap.append(element('h3', 'How the ideas connect'));
+    const list = element('ul');
+    [...reasons, ...older].forEach(([lead, runs]) => {
+      const li = element('li');
+      if (lead) li.append(lead);
+      list.append(appendRuns(li, runs));
     });
-    failed.slice(0, 2).forEach((src, fIdx) => {
-      row.append(makeSourceButton(src, { id: `notes-bad-${sec.id}-${index}-${fIdx}`, labelPrefix: 'Source', origin: null }));
-    });
-    wrap.append(row);
-    if (failed.length) wrap.append(element('small', `${failed.length} cited quote${failed.length === 1 ? '' : 's'} failed the check against the transcript.`, 'warn-text'));
+    wrap.append(list);
   }
-  if (!verified.length && block.verified === false && block.type !== 'note' && block.type !== 'subheading') {
-    wrap.append(element('small', 'Unverified: no exact lecture quote backs this block.', 'warn-text'));
-  }
-  (block.issues || []).forEach(issue => wrap.append(element('small', issue, 'warn-text')));
   return wrap;
 }
 
-function sectionHeading(number, title, range, timeNote) {
-  const head = element('div', null, 'nv2-section-head');
-  const h = element('h2');
+function renderTopic(topic) {
+  const el = element('section', null, 'nt-topic' + (activeSectionId === topic.id ? ' active' : ''));
+  el.id = `notes-sec-${topic.id}`;
+  el.dataset.sectionId = topic.id;
+  const origin = { fromMode: 'notes', sectionId: topic.id, title: topic.title };
+  const head = element('div', null, 'nt-topic-head');
+  const h = appendTitle(element('h3'), topic);
   h.tabIndex = -1;
-  h.append(element('span', `${number}.`, 'nv2-num'), document.createTextNode(` ${title}`));
   head.append(h);
-  const when = [range && range.start != null ? rangeLabel(range) : '', timeNote || ''].filter(Boolean).join(' · ');
-  if (when) head.append(element('span', when, 'nv2-when'));
-  return head;
-}
-
-function renderMapV2(doc) {
-  const map = doc.map || {};
-  const levels = Array.isArray(map.levels) ? map.levels : [];
-  const wrap = element('div', null, 'nv2-map');
-  if (map.intro) wrap.append(element('p', map.intro, 'muted-small'));
-  levels.forEach((level, lIdx) => {
-    const row = element('div', null, 'nv2-level' + (level.cards.length > 1 ? ' branch' : ''));
-    level.cards.forEach(card => {
-      const box = element(card.topic_id ? 'button' : 'div', null, `nv2-card tone-${card.tone || 'plain'} size-${card.size || 'wide'}`);
-      if (card.topic_id) {
-        box.type = 'button';
-        box.onclick = () => openNotesSection(card.topic_id);
-        box.setAttribute('aria-label', `${card.title}: go to its topic`);
-      }
-      box.append(element('strong', card.title));
-      if (card.subtitle) box.append(element('span', card.subtitle, 'nv2-card-sub'));
-      if (card.math && card.math.expr) {
-        const math = mEl('math');
-        math.setAttribute('display', 'block');
-        math.setAttribute('aria-label', card.math.spoken || card.math.text || 'Equation');
-        math.append(buildMathNode(card.math.expr, 0));
-        box.append(math);
-      }
-      row.append(box);
-    });
-    wrap.append(row);
-    if (lIdx < levels.length - 1) wrap.append(element('div', '↓', 'nv2-arrow'));
-  });
-  const connections = Array.isArray(doc.connections) ? doc.connections : [];
-  if (connections.length) {
-    wrap.append(element('h3', 'How the concepts connect', 'nv2-subtitle'));
-    const ol = element('ol', null, 'nv2-connect');
-    connections.forEach(text => ol.append(element('li', text)));
-    wrap.append(ol);
-  }
-  return wrap;
-}
-
-function renderTimelineV2(doc) {
-  const wrap = element('div');
-  const list = element('ol', null, 'nv2-timeline');
-  (doc.timeline || []).forEach(row => {
-    const li = element('li');
-    li.append(element('span', rangeLabel(row.range), 'nv2-time'), element('strong', row.title));
-    if ((row.points || []).length) {
-      const ul = element('ul');
-      row.points.forEach(p => ul.append(appendRuns(element('li'), p)));
-      li.append(ul);
-    }
-    list.append(li);
-  });
-  wrap.append(list);
-  const gaps = Array.isArray(doc.timeline_gaps) ? doc.timeline_gaps : [];
-  if (gaps.length) {
-    wrap.append(element('p', `Not covered by the timeline: ${gaps.map(g => rangeLabel(g)).join(', ')}`, 'muted-small'));
-  }
-  return wrap;
-}
-
-function renderTopicV2(sec, number) {
-  const el = element('section', null, 'nv2-topic' + (activeSectionId === sec.id ? ' active' : ''));
-  el.id = `notes-sec-${sec.id}`;
-  el.dataset.sectionId = sec.id;
-  const head = element('div', null, 'nv2-topic-head');
-  const h = element('h3');
-  h.tabIndex = -1;
-  h.append(element('span', `Topic ${number}`, 'nv2-topic-num'), document.createTextNode(` — ${sec.title}`));
-  head.append(h);
-  const when = [rangeLabel(sec.range), sec.time_note || ''].filter(Boolean).join(' · ');
-  if (sec.range || sec.time_note) head.append(element('span', when, 'nv2-when'));
-  el.append(head);
-  if (sec.emphasis) el.append(element('p', sec.emphasis, 'nv2-emphasis'));
-  (sec.issues || []).forEach(issue => el.append(element('small', issue, 'warn-text')));
-  (sec.blocks || []).forEach((block, idx) => {
-    const node = renderBlockV2(block, sec, idx);
-    if (node) el.append(node);
-  });
-  if ((sec.revise || []).length) {
-    const box = element('div', null, 'nv2-revise');
-    box.append(element('h4', 'Concepts to revise'));
-    const ul = element('ul');
-    sec.revise.forEach(item => ul.append(appendRuns(element('li'), item)));
-    box.append(ul);
-    el.append(box);
-  }
-  appendReconstructions(el, sec);
+  if (topic.range) head.append(rangeButton(topic.range, `notes-when-${topic.id}`, origin));
+  el.append(head, ...groupByOrigin(topicPieces(topic.blocks, topic.id, origin)));
+  appendReconstructions(el, topic);
   return el;
 }
 
-function renderHighlightV2(sec, number) {
-  const el = element('section', null, 'nv2-highlight' + (activeSectionId === sec.id ? ' active' : ''));
-  el.id = `notes-sec-${sec.id}`;
-  el.dataset.sectionId = sec.id;
-  el.append(sectionHeading(number, sec.title, sec.range, sec.time_note));
-  (sec.issues || []).forEach(issue => el.append(element('small', issue, 'warn-text')));
-  (sec.blocks || []).forEach((block, idx) => {
-    const node = renderBlockV2(block, sec, idx);
-    if (node) el.append(node);
-  });
-  appendReconstructions(el, sec);
-  return el;
-}
-
-function renderDocumentV2(doc) {
+function renderRevision(view) {
   const out = [];
-  const head = element('header', null, 'nv2-head');
-  head.append(element('h1', doc.title));
-  const chips = element('div', null, 'nv2-chips');
-  chips.append(element('span', 'Lecture mapped', 'nv2-chip ok'));
-  if (doc.day) chips.append(element('span', day(doc.day), 'nv2-chip'));
-  if (doc.course) chips.append(element('span', doc.course, 'nv2-chip'));
-  head.append(chips);
-  if (doc.main_topic) {
-    const main = element('p', null, 'nv2-main-topic');
-    main.append(element('strong', 'Main topic: '), document.createTextNode(doc.main_topic));
-    head.append(main);
-  }
-  if ((doc.progression || []).length) {
-    const ol = element('ol', null, 'nv2-progression');
-    doc.progression.forEach(step => ol.append(appendRuns(element('li'), step)));
-    head.append(ol);
-  }
-  if (doc.closing_note) head.append(element('p', doc.closing_note, 'nv2-closing'));
-  if (doc.overview) head.append(element('p', doc.overview, 'nv2-overview'));
-  head.append(element('p', doc.source_note, 'nv2-source-note'));
-  out.push(head);
-
-  let number = 0;
-  if ((doc.timeline || []).length) {
-    const sec = element('section', null, 'nv2-section');
-    sec.id = 'notes-timeline';
-    sec.append(sectionHeading(++number, 'Timeline of the lecture'), renderTimelineV2(doc));
+  if (view.formulas.length) {
+    const sec = element('section', null, 'nt-section');
+    sec.id = 'notes-formula-sheet';
+    sec.append(element('h2', 'Formula sheet'));
+    view.formulas.forEach((f, i) => {
+      const row = element('div', null, 'nt-sheet-row nt-block');
+      const name = appendRuns(element('p'), f.name);
+      if (f.origin === 'standard') name.append(element('span', ' (added)', 'nt-muted'));
+      row.append(name, mathBlock(f, false));
+      if (f.conditions.length) row.append(appendRuns(element('p', null, 'nt-conditions'), f.conditions));
+      if (f.topic_id) row.append(topicLink(f.topic_id, 'Go to topic'));
+      sec.append(attachSources(row, f.sources, `notes-fsrc-${i}`, { fromMode: 'notes', sectionId: f.topic_id, title: 'Formula sheet' }));
+    });
     out.push(sec);
   }
-  if (((doc.map || {}).levels || []).length) {
-    const sec = element('section', null, 'nv2-section');
-    sec.id = 'notes-map';
-    sec.append(sectionHeading(++number, 'Concept map'), renderMapV2(doc));
+  if (view.learning_checklist.length) {
+    const sec = element('section', null, 'nt-section');
+    sec.id = 'notes-checklist';
+    sec.append(element('h2', 'Learning checklist'));
+    const ticks = currentNotes.checklist_state || {};
+    view.learning_checklist.forEach(ch => {
+      const row = element('div', null, 'nt-check-row');
+      const label = element('label');
+      const box = element('input');
+      box.type = 'checkbox';
+      box.checked = Boolean(ticks[ch.id]);
+      box.onchange = () => send({ action: 'toggle_checklist', lecture: chapter.id, item_id: ch.id, checked: box.checked });
+      label.append(box, appendRuns(element('span'), ch.text));
+      row.append(label);
+      if (ch.topic_id) row.append(topicLink(ch.topic_id, 'Go to topic'));
+      sec.append(row);
+    });
     out.push(sec);
-  }
-  if ((doc.topics || []).length) {
-    const sec = element('section', null, 'nv2-section');
-    sec.append(sectionHeading(++number, 'Topics in detail'));
-    doc.topics.forEach((topic, idx) => sec.append(renderTopicV2(topic, idx + 1)));
-    out.push(sec);
-  }
-  (doc.highlights || []).forEach(h => out.push(renderHighlightV2(h, ++number)));
-  const rev = buildRevisionCards(doc);
-  if (rev) out.push(rev);
-  const withheld = Array.isArray(doc.withheld) ? doc.withheld : [];
-  if (withheld.length) {
-    const details = element('details', null, 'nv2-withheld');
-    details.append(element('summary', `${withheld.length} item${withheld.length === 1 ? '' : 's'} withheld by the checks`));
-    const ul = element('ul');
-    withheld.forEach(w => ul.append(element('li', `${w.what}: ${w.reason}${w.text ? ` (${w.text})` : ''}`)));
-    details.append(ul);
-    out.push(details);
   }
   return out;
 }
+
+function renderNotesDocument(doc) {
+  const view = notesView(doc);
+  const out = [];
+  const head = element('div', null, 'nt-head');
+  if (doc.title && doc.title !== chapter?.title) head.append(element('h2', doc.title));
+  if (!view.overview.length && view.main_topic.length) head.append(appendRuns(element('p', null, 'nt-idea'), view.main_topic));
+  if (view.overview.length) head.append(appendRuns(element('p'), view.overview));
+  if (head.childNodes.length) out.push(head);
+
+  if (view.timeline?.length) {
+    const sec = element('section', null, 'nt-section');
+    sec.id = 'notes-timeline';
+    sec.append(element('h2', 'Timeline of the lecture'));
+    const list = element('ol', null, 'nt-timeline');
+    view.timeline.forEach(row => {
+      const li = element('li');
+      li.append(element('span', rangeLabel(row.range), 'nt-when'), appendTitle(element('strong'), row));
+      if (row.points?.length) {
+        const ul = element('ul');
+        row.points.forEach(p => ul.append(appendRuns(element('li'), p)));
+        li.append(ul);
+      }
+      list.append(li);
+    });
+    sec.append(list);
+    out.push(sec);
+  }
+  if (view.map.nodes.length || view.connections?.length) {
+    const sec = element('section', null, 'nt-section');
+    sec.id = 'notes-map';
+    sec.append(element('h2', 'Concept map'), renderNotesMap(view));
+    out.push(sec);
+  }
+  const topics = element('section', null, 'nt-section');
+  topics.append(element('h2', 'Topics'), ...view.topics.map(renderTopic));
+  out.push(topics, ...renderRevision(view));
+
+  if (doc.source_note) out.push(element('p', doc.source_note, 'nt-about'));
+  const gaps = (doc.timeline_gaps || []).map(rangeLabel).filter(label => label !== 'Untimed');
+  const checks = [...view.checks, ...(gaps.length ? [`Not covered by any topic: ${gaps.join(', ')}.`] : [])];
+  if (checks.length) {
+    const box = element('section', null, 'nt-section nt-checks');
+    box.append(element('h2', 'What the checks found'));
+    const list = element('ul');
+    checks.forEach(text => list.append(element('li', text)));
+    box.append(list);
+    out.push(box);
+  }
+  return out;
+}
+
+const PROVIDER_NAMES = { claude_code: 'Claude Code', codex: 'Codex', chatgpt_plan: 'ChatGPT plan', claude_api: 'Claude API key' };
 
 function renderStudyNotes() {
   const container = $('#study-notes');
@@ -1449,116 +1496,17 @@ function renderStudyNotes() {
   const doc = currentNotes.document;
   const cov = currentNotes.coverage || doc.coverage || {};
   const isPartial = Boolean(cov.missing_ranges && cov.missing_ranges.length > 0);
-  const exclCount = (cov.excluded_ranges || []).length;
-  const parts = [
-    element('span', `${doc.label || 'Audio + transcript'} · v${currentNotes.version} · ${currentNotes.provider}`),
-  ];
-  if (isPartial) {
-    parts.push(element('span', `Partial coverage (${Math.round(cov.covered_seconds || 0)}s / ${Math.round(cov.allowed_seconds || 0)}s)`, 'warn-text'));
-  } else if (exclCount) {
-    parts.push(element('span', `${exclCount} excluded audio range${exclCount === 1 ? '' : 's'}`));
-  }
-  const banner = element('div', null, 'notes-banner' + (isPartial ? ' partial' : ''));
-  const left = element('div', null, 'notes-banner-actions');
-  left.append(...parts);
+  const banner = element('div', null, 'notes-banner');
+  const left = element('span', `${doc.label || 'Audio + transcript'} · v${currentNotes.version} · ${PROVIDER_NAMES[currentNotes.provider] || currentNotes.provider}`);
+  if (isPartial) left.append(element('span', ` · covers ${Math.round(cov.covered_seconds || 0)} of ${Math.round(cov.allowed_seconds || 0)} seconds`, 'warn-text'));
   const right = element('div', null, 'notes-banner-actions');
   const regen = element('button', 'Update notes');
   regen.type = 'button';
   regen.onclick = openNotesConsentDialog;
-  const openTx = element('button', 'Open transcript');
-  openTx.type = 'button';
-  openTx.onclick = () => setReaderMode('transcript');
-  right.append(regen, openTx);
+  right.append(sourcesToggle(), regen);
   banner.append(left, right);
-
-  const items = [banner];
-  if (doc.version === 2) {
-    items.push(...renderDocumentV2(doc));
-    container.replaceChildren(...items);
-    return;
-  }
-
-  const relations = Array.isArray(doc.concept_relations) ? doc.concept_relations : [];
-  if (relations.length) {
-    const relCard = element('section', null, 'notes-relations');
-    relCard.append(element('h3', 'Concept progression (class order)'));
-    relations.forEach(rel => {
-      const row = element('div', null, 'notes-rel-row');
-      row.append(
-        element('span', rel.from),
-        element('span', rel.relation.replace('_', ' '), 'notes-rel-badge' + (rel.relation === 'sequence' ? ' sequence' : '')),
-        element('span', rel.to)
-      );
-      if (rel.note) row.append(element('small', `· ${rel.note}`));
-      relCard.append(row);
-    });
-    items.push(relCard);
-  }
-
-  const sections = Array.isArray(doc.sections) ? doc.sections : [];
-  sections.forEach(sec => {
-    const secEl = element('section', null, 'notes-section' + (activeSectionId === sec.id ? ' active' : ''));
-    secEl.id = `notes-sec-${sec.id}`;
-    secEl.dataset.sectionId = sec.id;
-    const head = element('div', null, 'notes-section-head');
-    const h3 = element('h3', sec.title);
-    h3.tabIndex = -1;
-    head.append(h3);
-    if (sec.depends_on && sec.depends_on.length) {
-      head.append(element('span', `Follows: ${sec.depends_on.join(', ')}`, 'notes-section-link'));
-    }
-    secEl.append(head);
-    if (sec.summary) secEl.append(element('p', sec.summary));
-
-    (sec.items || []).forEach((it, idx) => {
-      const isWithheld = Boolean(it.withheld);
-      const cls = 'notes-item ' + (isWithheld ? 'withheld' : (it.kind || 'explanation'));
-      const box = element('div', null, cls);
-      const top = element('div', null, 'exp-step-top');
-      top.append(element('span', it.kind || 'note', 'tag' + ((it.kind === 'gap' || it.kind === 'unclear' || it.kind === 'conflict' || it.kind === 'caveat' || isWithheld) ? ' caveat' : '')));
-      top.append(element('span', isWithheld ? 'Source unverified · withheld' : attrLabel(it.attribution), 'exp-attr ' + (isWithheld ? 'gap' : (it.attribution || 'paraphrase'))));
-      box.append(top);
-      if (isWithheld) {
-        box.append(element('p', 'This note item was withheld because its source link could not be verified against this lecture.'));
-      } else {
-        if (it.text) box.append(element('p', it.text));
-        if (it.conflict && (it.conflict.transcript_reading || it.conflict.audio_reading)) {
-          const grid = element('div', null, 'notes-conflict-grid');
-          const txBox = element('div', null, 'notes-conflict-box');
-          txBox.append(element('strong', 'Transcript: '), document.createTextNode(it.conflict.transcript_reading || '—'));
-          const auBox = element('div', null, 'notes-conflict-box');
-          auBox.append(element('strong', 'Audio candidate: '), document.createTextNode(it.conflict.audio_reading || '—'));
-          grid.append(txBox, auBox);
-          box.append(grid);
-        }
-        if (it.math && it.math.expr) box.append(renderMathBlock(it.math));
-      }
-      (it.sources || []).forEach((src, sIdx) => {
-        if (src.verified && src.quote && !isWithheld && it.attribution !== 'verbatim' && it.attribution !== 'excerpt') {
-          box.append(element('blockquote', `“${src.quote}”`, 'exp-quote'));
-        }
-        const row = element('div', null, 'exp-sources');
-        const btnId = `notes-src-${sec.id}-${idx}-${sIdx}`;
-        row.append(makeSourceButton(src, {
-          id: btnId,
-          labelPrefix: it.kind === 'conflict' ? 'Replay & check source' : 'View source',
-          origin: { fromMode: 'notes', sectionId: sec.id, focusId: btnId, title: sec.title },
-        }));
-        box.append(row);
-      });
-      (it.issues || []).forEach(issue => box.append(element('small', issue, 'warn-text')));
-      secEl.append(box);
-    });
-
-    appendReconstructions(secEl, sec);
-
-    items.push(secEl);
-  });
-
-  const revGrid = buildRevisionCards(doc);
-  if (revGrid) items.push(revGrid);
-
-  container.replaceChildren(...items);
+  container.replaceChildren(banner, ...renderNotesDocument(doc));
+  applySourcesMode();
 }
 
 function legacyMapButton() {
@@ -1567,6 +1515,16 @@ function legacyMapButton() {
   btn.id = 'open-legacy-map';
   btn.onclick = openLegacyMapDialog;
   return btn;
+}
+
+// What a saved explanation step is, once its internal labels are set aside.
+function stepBlock(step) {
+  return {
+    origin: ['gap', 'unclear'].includes(step.kind) ? 'uncertain' : 'lecture',
+    matched: !step.withheld,
+    sources: step.sources,
+    checks: step.issues,
+  };
 }
 
 function renderExplanation() {
@@ -1579,106 +1537,50 @@ function renderExplanation() {
     return;
   }
   const hasSteps = currentMap.nodes.some(n => Array.isArray(n.steps) && n.steps.length > 0);
-  const isOffline = currentMap.provider === 'offline';
-  const summaryText = hasSteps
-    ? `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged · Lecture-only steps (jumps flagged)`
-    : `${currentMap.provider} · ${currentMap.model} · Older map without worked steps. Re-run the plain map below to add lecture-only steps.`;
-  const items = [element('div', summaryText, 'exp-summary'), legacyMapButton()];
+  const banner = element('div', null, 'notes-banner');
+  const actions = element('div', null, 'notes-banner-actions');
+  actions.append(sourcesToggle(), legacyMapButton());
+  const who = currentMap.provider === 'offline' ? 'Excerpts from the lecture' : `Paraphrased from the lecture by ${currentMap.model}`;
+  banner.append(element('span', hasSteps ? who : `${who} · for worked steps, run the plain map`), actions);
 
-  currentMap.nodes.forEach((node, cIdx) => {
-    const sec = element('section', null, 'exp-section' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : '') + (activeConceptIndex === cIdx ? ' active' : ''));
+  const topics = currentMap.nodes.map((node, cIdx) => {
+    const sec = element('section', null, 'nt-topic' + (activeConceptIndex === cIdx ? ' active' : ''));
     sec.id = `exp-concept-${cIdx}`;
     sec.dataset.conceptIndex = String(cIdx);
-
-    const head = element('div', null, 'exp-section-head');
-    const h3 = element('h3', node.title);
+    const origin = { fromMode: 'explanation', conceptIndex: cIdx, title: node.title };
+    const head = element('div', null, 'nt-topic-head');
+    const h3 = appendTitle(element('h3'), node);
     h3.tabIndex = -1;
     head.append(h3);
-    head.append(element('span', node.verified ? node.kind : 'unverified', 'tag' + (!node.verified || node.kind === 'caveat' || node.kind === 'gap' ? ' caveat' : '')));
+    const steps = Array.isArray(node.steps) ? node.steps : [];
+    const range = spansRange([...(node.spans || []), ...steps.flatMap(s => s.sources || [])]);
+    if (range) head.append(rangeButton(range, `exp-when-${cIdx}`, origin));
     sec.append(head);
 
-    const steps = Array.isArray(node.steps) ? node.steps : [];
-    if (steps.length > 0) {
-      steps.forEach((step, sIdx) => {
-        const isWithheld = Boolean(step.withheld);
-        const stepCls = 'exp-step'
-          + (isWithheld ? ' withheld' : step.kind === 'result' ? ' result' : (step.kind === 'gap' || step.kind === 'unclear') ? ' ' + step.kind : '');
-        const stepEl = element('div', null, stepCls);
-        const top = element('div', null, 'exp-step-top');
-        if (step.kind === 'result' && !isWithheld) {
-          top.append(element('span', 'RESULT', 'exp-result-kicker'));
+    const blocks = [];
+    if (steps.length) {
+      steps.forEach(step => {
+        const base = stepBlock(step);
+        if (step.withheld) {
+          blocks.push({ ...base, type: 'paragraph', text: ['One step is left out here: its source could not be matched to this lecture.'] });
+          return;
         }
-        const aClass = isWithheld ? 'gap' : (step.attribution || 'paraphrase');
-        const aLabel = isWithheld ? 'Source unverified · withheld' : attrLabel(step.attribution);
-        top.append(element('span', aLabel, 'exp-attr ' + aClass));
-        stepEl.append(top);
-
-        if (isWithheld) {
-          stepEl.append(element('p', 'This claim or result was withheld because its source link could not be verified against this lecture.'));
-        } else {
-          if (step.text) stepEl.append(element('p', step.text));
-          if (step.math && step.math.expr) stepEl.append(renderMathBlock(step.math));
-        }
-
-        const sources = Array.isArray(step.sources) ? step.sources : [];
-        sources.forEach((src, srcIdx) => {
-          if (src.verified && src.quote && !isWithheld && step.attribution !== 'verbatim' && step.attribution !== 'excerpt') {
-            stepEl.append(element('blockquote', `“${src.quote}”`, 'exp-quote'));
-          }
-          const srcRow = element('div', null, 'exp-sources');
-          srcRow.append(makeSourceButton(src, {
-            id: `exp-src-${cIdx}-${sIdx}-${srcIdx}`,
-            labelPrefix: 'View source',
-            origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-src-${cIdx}-${sIdx}-${srcIdx}`, title: node.title },
-          }));
-          stepEl.append(srcRow);
-        });
-
-        (step.issues || []).forEach(issue => stepEl.append(element('small', issue, 'warn-text')));
-        sec.append(stepEl);
+        const math = readMath(step.math);
+        if (step.text) blocks.push({ ...base, type: 'paragraph', text: [step.text], ...(math ? { sources: [], checks: [] } : {}) });
+        if (math) blocks.push({ ...base, type: 'formula', ...math, matched: base.matched, key_result: step.kind === 'result' || Boolean(step.math.boxed) });
       });
-    } else {
-      if (node.summary) {
-        const meta = element('div', null, 'exp-step-top');
-        meta.append(element('span', isOffline ? 'Source excerpt' : 'AI paraphrase of lecture', 'exp-attr ' + (isOffline ? 'excerpt' : 'paraphrase')));
-        sec.append(meta, element('p', node.summary));
-      }
-      const srcRow = element('div', null, 'exp-sources');
-      (node.spans || []).forEach((span, sIdx) => {
-        srcRow.append(makeSourceButton(span, {
-          id: `exp-span-${cIdx}-${sIdx}`,
-          labelPrefix: 'View source',
-          origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-span-${cIdx}-${sIdx}`, title: node.title },
-        }));
-      });
-      if (srcRow.childNodes.length) sec.append(srcRow);
+    } else if (node.summary) {
+      blocks.push({ type: 'paragraph', text: node.summary_runs || [node.summary], origin: node.origin || 'lecture', matched: node.verified, sources: node.spans, checks: node.issues });
     }
-
-    (node.qualifications || []).forEach((q, qIdx) => {
-      const qualWrap = element('div', null, 'exp-sources');
-      qualWrap.append(makeSourceButton(q, {
-        id: `exp-qual-${cIdx}-${qIdx}`,
-        labelPrefix: `Later qualification: ${q.quote.slice(0, 40)}${q.quote.length > 40 ? '…' : ''}`,
-        isQual: true,
-        origin: { fromMode: 'explanation', conceptIndex: cIdx, focusId: `exp-qual-${cIdx}-${qIdx}`, title: node.title },
-      }));
-      sec.append(qualWrap);
+    (node.qualifications || []).filter(q => q.verified).forEach(q => {
+      blocks.push({ type: 'remark', kind: 'note', text: [`the lecture qualifies this later: “${q.quote}”`], origin: 'lecture', sources: [q] });
     });
-
-    (node.gaps || []).forEach(g => {
-      sec.append(element('small', `Gap flag: ${g.note || 'Missing material'}${g.verified === false ? ' (unverified)' : ''}`, 'warn-text'));
-    });
-
-    (node.issues || []).forEach(issue => {
-      if (!steps.some(st => (st.issues || []).includes(issue))) {
-        sec.append(element('small', issue, 'warn-text'));
-      }
-    });
-
-    items.push(sec);
+    (node.gaps || []).filter(g => g.verified !== false && g.note).forEach(g => blocks.push({ type: 'paragraph', text: [g.note], origin: 'uncertain' }));
+    sec.append(...groupByOrigin(topicPieces(blocks, `exp-${cIdx}`, origin)));
+    return sec;
   });
-
-  container.replaceChildren(...items);
+  container.replaceChildren(banner, ...topics);
+  applySourcesMode();
 }
 
 function renderTimeline() {
@@ -1702,6 +1604,30 @@ function renderTimeline() {
   $('#context').scrollTop = 0;
 }
 
+// The side map beside notes that carry dependencies: each idea and what it needs first.
+function renderDependencyList(map) {
+  return [...map.nodes].sort((a, b) => a.level - b.level).map(node => {
+    const item = element('div', null, 'map-node');
+    const title = appendTitle(element(node.topic_id ? 'button' : 'strong', null, node.topic_id ? 'nt-link' : ''), node);
+    if (node.topic_id) {
+      title.type = 'button';
+      title.onclick = () => openNotesSection(node.topic_id);
+    }
+    item.append(title);
+    if (node.latex) item.append(drawMath(node.latex, node));
+    const needs = map.links.filter(l => l.to === node.id).map(l => map.nodes.find(n => n.id === l.from));
+    if (needs.length) {
+      const line = element('small', 'Needs: ');
+      needs.forEach((need, i) => {
+        if (i) line.append(', ');
+        appendTitle(line, need);
+      });
+      item.append(line);
+    }
+    return item;
+  });
+}
+
 function renderConceptMap() {
   const container = $('#concept-map');
   if (!currentMap || !currentMap.nodes?.length) {
@@ -1710,60 +1636,38 @@ function renderConceptMap() {
     );
     return;
   }
-  const summary = element('div', null, 'map-summary');
-  summary.append(element('small', `${currentMap.provider} · ${currentMap.model} · ${currentMap.verified_count} verified · ${currentMap.flagged_count} flagged`));
-  const items = [summary];
-  currentMap.nodes.forEach((node, idx) => {
-    const card = element('div', null, 'map-node' + (!node.verified ? ' flagged' : node.kind === 'gap' ? ' gap' : ''));
-    const top = element('div', null, 'map-node-top');
-    top.append(element('strong', node.title));
-    top.append(element('span', node.verified ? node.kind : 'unverified', 'tag' + (!node.verified || node.kind === 'caveat' || node.kind === 'gap' ? ' caveat' : '')));
-    card.append(top);
-    if (node.summary) card.append(element('p', node.summary));
-    if (currentNotes && currentNotes.document && Array.isArray(currentNotes.document.sections)) {
-      const matchSec = currentNotes.document.sections[idx]
-        || currentNotes.document.sections.find(s => s.title.toLowerCase() === String(node.title || '').toLowerCase());
-      if (matchSec) {
-        const notesBtn = element('button', 'Open in notes', 'map-read-btn');
-        notesBtn.type = 'button';
-        notesBtn.onclick = () => openNotesSection(matchSec.id);
-        card.append(notesBtn);
-      }
-    }
+  const doc = currentNotes?.document;
+  // A plain map made after the notes is the newer one, so it is shown instead.
+  if (doc?.version === 3 && currentNotes.consent_sha256 === currentMap.consent_sha256) {
+    container.replaceChildren(...renderDependencyList(doc.map));
+    return;
+  }
+  const topics = doc ? [...(doc.topics || doc.sections || [])] : [];
+  container.replaceChildren(...currentMap.nodes.map((node, idx) => {
+    const card = element('div', null, 'map-node');
+    card.append(appendTitle(element('strong'), node));
+    if (node.summary) card.append(appendRuns(element('p'), node.summary_runs || [node.summary]));
+    if (!node.verified) card.append(element('small', ORIGIN_LABELS.unmatched));
+    const links = element('div', null, 'map-node-links');
+    const topic = topics.find(t => t.title.toLowerCase() === String(node.title || '').toLowerCase());
+    if (topic) links.append(topicLink(topic.id, 'Open in notes'));
     const isReading = readerMode === 'explanation' && activeConceptIndex === idx;
-    const readBtn = element('button', isReading ? 'Reading explanation' : 'Read explanation', 'map-read-btn' + (isReading ? ' active' : ''));
+    const readBtn = element('button', isReading ? 'Reading explanation' : 'Read explanation', 'nt-link map-read-btn' + (isReading ? ' active' : ''));
     readBtn.type = 'button';
     readBtn.dataset.conceptIndex = String(idx);
     readBtn.onclick = () => openExplanationForConcept(idx);
-    card.append(readBtn);
-    node.spans.forEach(span => {
-      const target = rows.find(r => r.id === span.passage_id);
-      const btn = element('button', null, 'span-link');
-      btn.append(element('time', time(span.start)));
-      btn.append(element('span', span.verified ? 'Verified source' : 'Flagged span'));
-      // Never activate invented/flagged links; seek exact displayed span time when verified.
-      btn.disabled = !span.verified || !target;
-      if (span.verified && target) btn.onclick = () => jump(target, span.start);
-      card.append(btn);
-    });
-    (node.qualifications || []).forEach(q => {
-      const target = rows.find(r => r.id === q.passage_id);
-      const btn = element('button', null, 'span-link qual');
-      btn.append(element('time', time(q.start)));
-      btn.append(element('span', `Qualification: ${q.quote.slice(0, 44)}${q.quote.length > 44 ? '…' : ''}`));
-      btn.disabled = !q.verified || !target;
-      if (q.verified && target) btn.onclick = () => jump(target, q.start);
-      card.append(btn);
-    });
-    (node.gaps || []).forEach(g => {
-      card.append(element('small', `Gap flag: ${g.note || 'Missing material'}${g.verified === false ? ' (unverified)' : ''}`, 'warn-text'));
-    });
-    (node.issues || []).forEach(issue => {
-      card.append(element('small', issue, 'warn-text'));
-    });
-    items.push(card);
-  });
-  container.replaceChildren(...items);
+    links.append(readBtn);
+    const range = spansRange(node.spans);
+    if (range) {
+      const when = element('button', rangeLabel(range), 'nt-when');
+      when.type = 'button';
+      when.setAttribute('aria-label', `Open the transcript at ${rangeLabel(range)}`);
+      when.onclick = () => jump(rows.find(r => r.id === range.start_passage_id), range.start);
+      links.append(when);
+    }
+    card.append(links);
+    return card;
+  }));
 }
 
 function showPassages() {
@@ -1957,10 +1861,12 @@ function requestNotesPreview() {
     notesBinding = null;
     $('#notes-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
     $('#notes-consent-preview').textContent = 'No provider selected yet.';
+    $('#notes-second-preview').textContent = '';
     updateNotesApproveButton();
     return;
   }
   $('#notes-consent-preview').textContent = 'Loading preview…';
+  $('#notes-second-preview').textContent = '';
   const includeReconstruction = $('#include-reconstruction').checked;
   const reqId = ++notesPreviewRequest;
   notesBinding = {
@@ -2714,6 +2620,7 @@ window.receive = message => {
     $('#notes-preview-stats').textContent = `${notesPreview.passage_count} passages · ${notesPreview.char_count} chars · ${totalRedacted} redacted`;
     $('#notes-preview-digest').textContent = `sha256: ${notesPreview.sha256.slice(0, 16)}…`;
     $('#notes-consent-preview').textContent = notesPreview.outgoing_text;
+    $('#notes-second-preview').textContent = `${notesPreview.follow_up_instructions}\n\n[The checked list of topics, times, claims and short quotes from the first reply goes here.]`;
     $('#notes-cost-retention').textContent = [notesPreview.estimated_cost, notesPreview.retention_note].filter(Boolean).join(' ');
     updateNotesApproveButton();
   } else if (message.event === 'notes_consent_error') {

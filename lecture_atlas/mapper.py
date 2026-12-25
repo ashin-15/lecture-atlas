@@ -565,9 +565,11 @@ def _retention_note(provider: str) -> str:
     return "Transcript text only, no audio. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
 
 
-def destination_notes(provider: str, model: str, outgoing_text: str, max_cost_usd: object) -> tuple[str, str]:
+def destination_notes(
+    provider: str, model: str, outgoing_text: str, max_cost_usd: object, *, follow_up_bytes: int = 0
+) -> tuple[str, str]:
     """(cost line, retention line) that a review dialog shows before consent."""
-    estimate = estimate_cost(provider, model, outgoing_text)
+    estimate = estimate_cost(provider, model, outgoing_text, follow_up_bytes=follow_up_bytes)
     cost_line = estimate["summary"]
     if estimate["billable"]:
         cost_line += f" Your cap for this lecture: ${parse_cap(max_cost_usd):.2f}."

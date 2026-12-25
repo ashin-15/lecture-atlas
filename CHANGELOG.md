@@ -28,9 +28,20 @@ approved.
   reported and never swapped for another.
 - A plain map or a sample test can be cancelled. Claude Code and Codex stop at once; the other
   routes discard the reply when it arrives.
+- Study notes mark each block as said in the lecture, added standard knowledge, or uncertain. Standard
+  knowledge can correct a garbled transcript and is never presented as said in the lecture.
+- A **Show sources** switch in the study notes lists the exact quotes and times behind each block.
 
 ### Changed
 
+- Study notes teach the lecture's material: the idea, main formula, meaning, derivation or example and
+  underlying principle of each topic. The concept map follows what each idea depends on.
+- Study notes are written in two requests to the same provider and model, so they use about twice as
+  much of a plan or key as before. You approve both together, the spending cap covers both, and a
+  failure or cancel in either keeps the notes and map you had.
+- Formulas are drawn with a bundled copy of KaTeX 0.19.1, offline. The notes page shows one time range
+  per topic, boxes only key results and keeps checking messages under **Show sources**. Notes saved by
+  earlier versions open in the new layout; an earlier version of the app shows new notes as empty.
 - A refused ChatGPT plan request says why where OpenAI gives a reason, and keeps only the error code.
   Free and other plans are not ruled out in advance; OpenAI decides which accounts may share their plan.
 

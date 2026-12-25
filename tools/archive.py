@@ -11,6 +11,35 @@ from pathlib import Path, PurePosixPath
 TARGET = "linux-x86_64"
 ROOT_FILES = ("CHANGELOG.md", "README.md", "pyproject.toml", "setup-asr")
 EXECUTABLE = ("setup-asr",)
+# KaTeX 0.19.1, unmodified: the script, stylesheet, licence and the fonts the stylesheet names.
+KATEX_FONTS = (
+    "KaTeX_AMS-Regular",
+    "KaTeX_Caligraphic-Bold",
+    "KaTeX_Caligraphic-Regular",
+    "KaTeX_Fraktur-Bold",
+    "KaTeX_Fraktur-Regular",
+    "KaTeX_Main-Bold",
+    "KaTeX_Main-BoldItalic",
+    "KaTeX_Main-Italic",
+    "KaTeX_Main-Regular",
+    "KaTeX_Math-BoldItalic",
+    "KaTeX_Math-Italic",
+    "KaTeX_SansSerif-Bold",
+    "KaTeX_SansSerif-Italic",
+    "KaTeX_SansSerif-Regular",
+    "KaTeX_Script-Regular",
+    "KaTeX_Size1-Regular",
+    "KaTeX_Size2-Regular",
+    "KaTeX_Size3-Regular",
+    "KaTeX_Size4-Regular",
+    "KaTeX_Typewriter-Regular",
+)
+KATEX_FILES = (
+    "lecture_atlas/web/katex/LICENSE",
+    "lecture_atlas/web/katex/katex.min.css",
+    "lecture_atlas/web/katex/katex.min.js",
+    *(f"lecture_atlas/web/katex/fonts/{name}.woff2" for name in KATEX_FONTS),
+)
 # Data is limited to the named samples and web assets: a stray credential or personal recording
 # under lecture_atlas must fail the build rather than ship.
 DATA_FILES = (
@@ -22,6 +51,7 @@ DATA_FILES = (
     "lecture_atlas/web/app.js",
     "lecture_atlas/web/index.html",
     "lecture_atlas/web/style.css",
+    *KATEX_FILES,
 )
 REQUIRED = (
     "CHANGELOG.md",
@@ -38,6 +68,7 @@ REQUIRED = (
     "lecture_atlas/web/app.js",
     "lecture_atlas/web/index.html",
     "lecture_atlas/web/style.css",
+    *KATEX_FILES,
 )
 # A model file or oversized blob under the app directory is a mistake, not a feature.
 MAX_FILE = 4 * 1024 * 1024

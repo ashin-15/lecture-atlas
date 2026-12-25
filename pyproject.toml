@@ -5,4 +5,4 @@ description = "Offline Linux desktop lecture replay and chronological chapter re
 requires-python = ">=3.12"
 
 [tool.setuptools.package-data]
-lecture_atlas = ["samples/*", "web/*"]
+lecture_atlas = ["samples/*", "web/*", "web/katex/*", "web/katex/fonts/*"]

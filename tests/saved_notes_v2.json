@@ -1,0 +1,1601 @@
+{
+ "document": {
+  "version": 2,
+  "mode": "notes_cloud",
+  "label": "Cloud notes · transcript only",
+  "title": "Discrete and continuous distributions",
+  "course": "STAT 120",
+  "day": "2026-11-03",
+  "main_topic": "How the mean, the spread and the density condition are defined for each kind of variable.",
+  "progression": [
+   [
+    "Define the mean as a weighted sum"
+   ],
+   [
+    "Define the variance and see why it is never negative"
+   ],
+   [
+    "Move to a density that integrates to ",
+    {
+     "math": {
+      "expr": {
+       "type": "mn",
+       "value": "1"
+      },
+      "text": "1",
+      "spoken": "1",
+      "boxed": false
+     }
+    }
+   ],
+   [
+    "Normalise a flat density"
+   ]
+  ],
+  "closing_note": "Next class continues with the expectation of functions of a random variable.",
+  "overview": "The lecture first fixes the discrete quantities, then repeats the idea for a continuous density.",
+  "source_note": "Written by Synthetic account (synthetic-model) from this lecture's transcript exactly as you reviewed it before sending. No audio was sent, so the model did not hear the recording. Unclear or unsupported wording is flagged instead of being treated as verified, and formulas appear only where the transcript's words support them.",
+  "timeline": [
+   {
+    "title": "Plan and the mean",
+    "range": {
+     "start_passage_id": 11,
+     "end_passage_id": 12,
+     "start": 0.0,
+     "end": 20.0
+    },
+    "points": [
+     [
+      "The mean is a weighted average"
+     ],
+     [
+      "Written ",
+      {
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "μ"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "sum",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "x"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             },
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "p"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             }
+            ]
+           },
+           "lower": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "i"
+             },
+             {
+              "type": "mo",
+              "value": "="
+             },
+             {
+              "type": "mn",
+              "value": "1"
+             }
+            ]
+           },
+           "upper": {
+            "type": "mi",
+            "value": "n"
+           }
+          }
+         ]
+        },
+        "text": "μ = Σ_{i=1}^{n} x_i p_i",
+        "spoken": "mu equals the sum from i equals one to n of x i times p i",
+        "boxed": true
+       }
+      }
+     ]
+    ]
+   },
+   {
+    "title": "Variance and spread",
+    "range": {
+     "start_passage_id": 13,
+     "end_passage_id": 15,
+     "start": 20.5,
+     "end": 58.0
+    },
+    "points": [
+     [
+      "Variance is never negative"
+     ],
+     [
+      "Part of the shortcut derivation was not audible"
+     ]
+    ]
+   },
+   {
+    "title": "Densities and normalising",
+    "range": {
+     "start_passage_id": 16,
+     "end_passage_id": 19,
+     "start": 58.5,
+     "end": 115.0
+    },
+    "points": [
+     [
+      "A density integrates to one"
+     ],
+     [
+      "A flat density needs a finite width"
+     ]
+    ]
+   },
+   {
+    "title": "Where the next class picks up",
+    "range": {
+     "start_passage_id": 20,
+     "end_passage_id": 20,
+     "start": 115.5,
+     "end": 126.0
+    },
+    "points": []
+   }
+  ],
+  "timeline_gaps": [],
+  "map": {
+   "intro": "Read top to bottom: each card builds on the one above.",
+   "levels": [
+    {
+     "cards": [
+      {
+       "title": "Distributions",
+       "subtitle": "Discrete and continuous",
+       "tone": "primary",
+       "size": "wide",
+       "topic_id": "t-discrete"
+      }
+     ]
+    },
+    {
+     "cards": [
+      {
+       "title": "Mean",
+       "subtitle": "",
+       "tone": "accent",
+       "size": "wide",
+       "topic_id": "t-discrete",
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "μ"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "sum",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "x"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             },
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "p"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             }
+            ]
+           },
+           "lower": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "i"
+             },
+             {
+              "type": "mo",
+              "value": "="
+             },
+             {
+              "type": "mn",
+              "value": "1"
+             }
+            ]
+           },
+           "upper": {
+            "type": "mi",
+            "value": "n"
+           }
+          }
+         ]
+        },
+        "text": "μ = Σ_{i=1}^{n} x_i p_i",
+        "spoken": "mu equals the sum from i equals one to n of x i times p i",
+        "boxed": true
+       }
+      }
+     ]
+    },
+    {
+     "cards": [
+      {
+       "title": "Variance",
+       "subtitle": "",
+       "tone": "plain",
+       "size": "small",
+       "topic_id": "t-discrete",
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "msup",
+           "base": {
+            "type": "mi",
+            "value": "σ"
+           },
+           "sup": {
+            "type": "mn",
+            "value": "2"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "sum",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "msup",
+              "base": {
+               "type": "parens",
+               "inner": {
+                "type": "mrow",
+                "items": [
+                 {
+                  "type": "msub",
+                  "base": {
+                   "type": "mi",
+                   "value": "x"
+                  },
+                  "sub": {
+                   "type": "mi",
+                   "value": "i"
+                  }
+                 },
+                 {
+                  "type": "mo",
+                  "value": "−"
+                 },
+                 {
+                  "type": "mi",
+                  "value": "μ"
+                 }
+                ]
+               }
+              },
+              "sup": {
+               "type": "mn",
+               "value": "2"
+              }
+             },
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "p"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             }
+            ]
+           },
+           "lower": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "i"
+             },
+             {
+              "type": "mo",
+              "value": "="
+             },
+             {
+              "type": "mn",
+              "value": "1"
+             }
+            ]
+           },
+           "upper": {
+            "type": "mi",
+            "value": "n"
+           }
+          }
+         ]
+        },
+        "text": "σ² = Σ (x_i − μ)² p_i",
+        "spoken": "sigma squared equals the sum of x i minus mu squared times p i",
+        "boxed": false
+       }
+      },
+      {
+       "title": "Density",
+       "subtitle": "",
+       "tone": "plain",
+       "size": "small",
+       "topic_id": "t-continuous",
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "int",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "f"
+             },
+             {
+              "type": "parens",
+              "inner": {
+               "type": "mi",
+               "value": "x"
+              }
+             },
+             {
+              "type": "mi",
+              "value": "dx"
+             }
+            ]
+           },
+           "lower": {
+            "type": "mn",
+            "value": "0"
+           },
+           "upper": {
+            "type": "mi",
+            "value": "∞"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mn",
+           "value": "1"
+          }
+         ]
+        },
+        "text": "∫_0^∞ f(x) dx = 1",
+        "spoken": "the integral from zero to infinity of f of x dx equals one",
+        "boxed": false
+       }
+      },
+      {
+       "title": "Flat case",
+       "subtitle": "",
+       "tone": "plain",
+       "size": "small",
+       "topic_id": "t-continuous",
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "f"
+          },
+          {
+           "type": "parens",
+           "inner": {
+            "type": "mi",
+            "value": "x"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "cases",
+           "rows": [
+            {
+             "expr": {
+              "type": "mi",
+              "value": "c"
+             },
+             "cond": {
+              "type": "mtext",
+              "value": "0 ≤ x ≤ a"
+             }
+            },
+            {
+             "expr": {
+              "type": "mn",
+              "value": "0"
+             },
+             "cond": {
+              "type": "mtext",
+              "value": "otherwise"
+             }
+            }
+           ]
+          }
+         ]
+        },
+        "text": "f(x) = c if 0 ≤ x ≤ a, otherwise 0",
+        "spoken": "f of x equal to c when x is between zero and a and zero otherwise",
+        "boxed": false
+       }
+      }
+     ]
+    },
+    {
+     "cards": [
+      {
+       "title": "Normalising constant",
+       "subtitle": "",
+       "tone": "outline",
+       "size": "wide",
+       "topic_id": "t-continuous",
+       "math": {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "c"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mfrac",
+           "num": {
+            "type": "mn",
+            "value": "1"
+           },
+           "den": {
+            "type": "mi",
+            "value": "a"
+           }
+          }
+         ]
+        },
+        "text": "c = 1/a",
+        "spoken": "c equals one over a",
+        "boxed": true
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "connections": [
+   "The mean and the variance share one weighted-sum shape.",
+   "The density replaces the sum with an integral."
+  ],
+  "topics": [
+   {
+    "id": "t-discrete",
+    "title": "Discrete quantities",
+    "emphasis": "A weighted sum defines both quantities.",
+    "time_note": "",
+    "range": {
+     "start_passage_id": 12,
+     "end_passage_id": 15,
+     "start": 8.5,
+     "end": 58.0
+    },
+    "blocks": [
+     {
+      "type": "paragraph",
+      "sources": [
+       {
+        "passage_id": 12,
+        "start": 8.5,
+        "end": 20.0,
+        "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "text": [
+       "The lecturer defines ",
+       {
+        "math": {
+         "expr": {
+          "type": "mi",
+          "value": "μ"
+         },
+         "text": "μ",
+         "spoken": "μ",
+         "boxed": false
+        }
+       },
+       " as a weighted average of the values."
+      ]
+     },
+     {
+      "type": "main_idea",
+      "sources": [
+       {
+        "passage_id": 12,
+        "start": 8.5,
+        "end": 20.0,
+        "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "text": [
+       "Each value is weighted by how likely it is."
+      ]
+     },
+     {
+      "type": "formula",
+      "sources": [
+       {
+        "passage_id": 12,
+        "start": 8.5,
+        "end": 20.0,
+        "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "lines": [
+       {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "μ"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "sum",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "x"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             },
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "p"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             }
+            ]
+           },
+           "lower": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "i"
+             },
+             {
+              "type": "mo",
+              "value": "="
+             },
+             {
+              "type": "mn",
+              "value": "1"
+             }
+            ]
+           },
+           "upper": {
+            "type": "mi",
+            "value": "n"
+           }
+          }
+         ]
+        },
+        "text": "μ = Σ_{i=1}^{n} x_i p_i",
+        "spoken": "mu equals the sum from i equals one to n of x i times p i",
+        "boxed": true
+       }
+      ],
+      "boxed": true
+     },
+     {
+      "type": "formula",
+      "sources": [
+       {
+        "passage_id": 13,
+        "start": 20.5,
+        "end": 33.0,
+        "quote": "The variance sigma squared equals the sum of x i minus mu squared times p i.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "lines": [
+       {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "msup",
+           "base": {
+            "type": "mi",
+            "value": "σ"
+           },
+           "sup": {
+            "type": "mn",
+            "value": "2"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "sum",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "msup",
+              "base": {
+               "type": "parens",
+               "inner": {
+                "type": "mrow",
+                "items": [
+                 {
+                  "type": "msub",
+                  "base": {
+                   "type": "mi",
+                   "value": "x"
+                  },
+                  "sub": {
+                   "type": "mi",
+                   "value": "i"
+                  }
+                 },
+                 {
+                  "type": "mo",
+                  "value": "−"
+                 },
+                 {
+                  "type": "mi",
+                  "value": "μ"
+                 }
+                ]
+               }
+              },
+              "sup": {
+               "type": "mn",
+               "value": "2"
+              }
+             },
+             {
+              "type": "msub",
+              "base": {
+               "type": "mi",
+               "value": "p"
+              },
+              "sub": {
+               "type": "mi",
+               "value": "i"
+              }
+             }
+            ]
+           },
+           "lower": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "i"
+             },
+             {
+              "type": "mo",
+              "value": "="
+             },
+             {
+              "type": "mn",
+              "value": "1"
+             }
+            ]
+           },
+           "upper": {
+            "type": "mi",
+            "value": "n"
+           }
+          }
+         ]
+        },
+        "text": "σ² = Σ (x_i − μ)² p_i",
+        "spoken": "sigma squared equals the sum of x i minus mu squared times p i",
+        "boxed": false
+       }
+      ],
+      "boxed": false,
+      "caption": [
+       "Variance written out"
+      ]
+     },
+     {
+      "type": "bullets",
+      "sources": [
+       {
+        "passage_id": 14,
+        "start": 33.5,
+        "end": 45.0,
+        "quote": "Notice that variance measures spread and is never negative.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "items": [
+       [
+        "Spread: variance is never negative"
+       ],
+       [
+        "Weights: the probabilities add to one"
+       ]
+      ],
+      "style": "decimal",
+      "title": [
+       "What to remember"
+      ]
+     },
+     {
+      "type": "table",
+      "sources": [
+       {
+        "passage_id": 12,
+        "start": 8.5,
+        "end": 20.0,
+        "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "headers": [
+       [
+        "Quantity"
+       ],
+       [
+        "Meaning"
+       ]
+      ],
+      "rows": [
+       [
+        [
+         "Mean"
+        ],
+        [
+         "Centre of the distribution"
+        ]
+       ],
+       [
+        [
+         "Variance"
+        ],
+        [
+         "Spread around the centre"
+        ]
+       ]
+      ]
+     },
+     {
+      "type": "note",
+      "sources": [
+       {
+        "passage_id": 15,
+        "start": 45.5,
+        "end": 58.0,
+        "quote": "[Chalkboard derivation of the shortcut formula is not audible.]",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "text": [
+       "The shortcut derivation was not audible."
+      ],
+      "kind": "gap"
+     }
+    ],
+    "issues": [],
+    "revise": [
+     [
+      "What a probability is"
+     ],
+     [
+      "How a weighted sum behaves"
+     ]
+    ]
+   },
+   {
+    "id": "t-continuous",
+    "title": "Continuous densities",
+    "emphasis": "",
+    "time_note": "",
+    "range": {
+     "start_passage_id": 16,
+     "end_passage_id": 19,
+     "start": 58.5,
+     "end": 115.0
+    },
+    "blocks": [
+     {
+      "type": "formula",
+      "sources": [
+       {
+        "passage_id": 16,
+        "start": 58.5,
+        "end": 72.0,
+        "quote": "For a continuous variable the density f of x must satisfy the integral from zero to infinity of f of x dx equals one.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "lines": [
+       {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "int",
+           "body": {
+            "type": "mrow",
+            "items": [
+             {
+              "type": "mi",
+              "value": "f"
+             },
+             {
+              "type": "parens",
+              "inner": {
+               "type": "mi",
+               "value": "x"
+              }
+             },
+             {
+              "type": "mi",
+              "value": "dx"
+             }
+            ]
+           },
+           "lower": {
+            "type": "mn",
+            "value": "0"
+           },
+           "upper": {
+            "type": "mi",
+            "value": "∞"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mn",
+           "value": "1"
+          }
+         ]
+        },
+        "text": "∫_0^∞ f(x) dx = 1",
+        "spoken": "the integral from zero to infinity of f of x dx equals one",
+        "boxed": false
+       }
+      ],
+      "boxed": false
+     },
+     {
+      "type": "formula",
+      "sources": [
+       {
+        "passage_id": 17,
+        "start": 72.5,
+        "end": 88.0,
+        "quote": "A flat density has f of x equal to c when x is between zero and a and zero otherwise.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "lines": [
+       {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "f"
+          },
+          {
+           "type": "parens",
+           "inner": {
+            "type": "mi",
+            "value": "x"
+           }
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "cases",
+           "rows": [
+            {
+             "expr": {
+              "type": "mi",
+              "value": "c"
+             },
+             "cond": {
+              "type": "mtext",
+              "value": "0 ≤ x ≤ a"
+             }
+            },
+            {
+             "expr": {
+              "type": "mn",
+              "value": "0"
+             },
+             "cond": {
+              "type": "mtext",
+              "value": "otherwise"
+             }
+            }
+           ]
+          }
+         ]
+        },
+        "text": "f(x) = c if 0 ≤ x ≤ a, otherwise 0",
+        "spoken": "f of x equal to c when x is between zero and a and zero otherwise",
+        "boxed": false
+       }
+      ],
+      "boxed": false
+     },
+     {
+      "type": "numbered",
+      "sources": [
+       {
+        "passage_id": 18,
+        "start": 88.5,
+        "end": 101.0,
+        "quote": "So c times a equals one, which gives c equals one over a.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "items": [
+       [
+        "Require the area to be one"
+       ],
+       [
+        "Solve for ",
+        {
+         "math": {
+          "expr": {
+           "type": "mi",
+           "value": "c"
+          },
+          "text": "c",
+          "spoken": "c",
+          "boxed": false
+         }
+        }
+       ]
+      ],
+      "style": "letters",
+      "title": [
+       "Normalising the flat density"
+      ]
+     },
+     {
+      "type": "cards",
+      "sources": [
+       {
+        "passage_id": 18,
+        "start": 88.5,
+        "end": 101.0,
+        "quote": "So c times a equals one, which gives c equals one over a.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "cards": [
+       {
+        "title": "Area condition",
+        "math": {
+         "expr": {
+          "type": "mrow",
+          "items": [
+           {
+            "type": "mi",
+            "value": "c"
+           },
+           {
+            "type": "mi",
+            "value": "a"
+           },
+           {
+            "type": "mo",
+            "value": "="
+           },
+           {
+            "type": "mn",
+            "value": "1"
+           }
+          ]
+         },
+         "text": "c a = 1",
+         "spoken": "c times a equals one",
+         "boxed": false
+        }
+       },
+       {
+        "title": "Constant",
+        "math": {
+         "expr": {
+          "type": "mrow",
+          "items": [
+           {
+            "type": "mi",
+            "value": "c"
+           },
+           {
+            "type": "mo",
+            "value": "="
+           },
+           {
+            "type": "mfrac",
+            "num": {
+             "type": "mn",
+             "value": "1"
+            },
+            "den": {
+             "type": "mi",
+             "value": "a"
+            }
+           }
+          ]
+         },
+         "text": "c = 1/a",
+         "spoken": "c equals one over a",
+         "boxed": true
+        }
+       }
+      ]
+     },
+     {
+      "type": "subheading",
+      "sources": [],
+      "verified": true,
+      "text": [
+       "A finite width is required"
+      ],
+      "label": "Limit"
+     },
+     {
+      "type": "paragraph",
+      "sources": [
+       {
+        "passage_id": 19,
+        "start": 101.5,
+        "end": 115.0,
+        "quote": "This only works when a is finite, so we cannot use a flat density on the whole line.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "text": [
+       "The flat density cannot cover the whole line."
+      ]
+     }
+    ],
+    "issues": [],
+    "revise": [
+     [
+      "What an integral measures"
+     ]
+    ]
+   }
+  ],
+  "highlights": [
+   {
+    "id": "h-key",
+    "title": "The most important idea: weights add to one",
+    "emphasis": "",
+    "time_note": "",
+    "range": {
+     "start_passage_id": 12,
+     "end_passage_id": 13,
+     "start": 8.5,
+     "end": 33.0
+    },
+    "blocks": [
+     {
+      "type": "paragraph",
+      "sources": [
+       {
+        "passage_id": 12,
+        "start": 8.5,
+        "end": 20.0,
+        "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "text": [
+       "Everything above depends on the weights adding to one."
+      ]
+     }
+    ],
+    "issues": [],
+    "revise": []
+   },
+   {
+    "id": "h-problems",
+    "title": "The normalising rule, needed for problems",
+    "emphasis": "",
+    "time_note": "Used throughout the problem set",
+    "range": null,
+    "blocks": [
+     {
+      "type": "formula",
+      "sources": [
+       {
+        "passage_id": 18,
+        "start": 88.5,
+        "end": 101.0,
+        "quote": "So c times a equals one, which gives c equals one over a.",
+        "verified": true,
+        "issues": []
+       }
+      ],
+      "verified": true,
+      "lines": [
+       {
+        "expr": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "c"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mfrac",
+           "num": {
+            "type": "mn",
+            "value": "1"
+           },
+           "den": {
+            "type": "mi",
+            "value": "a"
+           }
+          }
+         ]
+        },
+        "text": "c = 1/a",
+        "spoken": "c equals one over a",
+        "boxed": true
+       }
+      ],
+      "boxed": true
+     }
+    ],
+    "issues": [],
+    "revise": []
+   }
+  ],
+  "formula_sheet": [
+   {
+    "id": "formula-1",
+    "label": "Mean",
+    "conditions": "Discrete values",
+    "section_id": "t-discrete",
+    "math": {
+     "expr": {
+      "type": "mrow",
+      "items": [
+       {
+        "type": "mi",
+        "value": "μ"
+       },
+       {
+        "type": "mo",
+        "value": "="
+       },
+       {
+        "type": "sum",
+        "body": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "msub",
+           "base": {
+            "type": "mi",
+            "value": "x"
+           },
+           "sub": {
+            "type": "mi",
+            "value": "i"
+           }
+          },
+          {
+           "type": "msub",
+           "base": {
+            "type": "mi",
+            "value": "p"
+           },
+           "sub": {
+            "type": "mi",
+            "value": "i"
+           }
+          }
+         ]
+        },
+        "lower": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "i"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mn",
+           "value": "1"
+          }
+         ]
+        },
+        "upper": {
+         "type": "mi",
+         "value": "n"
+        }
+       }
+      ]
+     },
+     "text": "μ = Σ_{i=1}^{n} x_i p_i",
+     "spoken": "mu equals the sum from i equals one to n of x i times p i",
+     "boxed": true
+    },
+    "sources": [
+     {
+      "passage_id": 12,
+      "start": 8.5,
+      "end": 20.0,
+      "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "verified": true
+   },
+   {
+    "id": "formula-2",
+    "label": "Variance",
+    "conditions": "Discrete values",
+    "section_id": "t-discrete",
+    "math": {
+     "expr": {
+      "type": "mrow",
+      "items": [
+       {
+        "type": "msup",
+        "base": {
+         "type": "mi",
+         "value": "σ"
+        },
+        "sup": {
+         "type": "mn",
+         "value": "2"
+        }
+       },
+       {
+        "type": "mo",
+        "value": "="
+       },
+       {
+        "type": "sum",
+        "body": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "msup",
+           "base": {
+            "type": "parens",
+            "inner": {
+             "type": "mrow",
+             "items": [
+              {
+               "type": "msub",
+               "base": {
+                "type": "mi",
+                "value": "x"
+               },
+               "sub": {
+                "type": "mi",
+                "value": "i"
+               }
+              },
+              {
+               "type": "mo",
+               "value": "−"
+              },
+              {
+               "type": "mi",
+               "value": "μ"
+              }
+             ]
+            }
+           },
+           "sup": {
+            "type": "mn",
+            "value": "2"
+           }
+          },
+          {
+           "type": "msub",
+           "base": {
+            "type": "mi",
+            "value": "p"
+           },
+           "sub": {
+            "type": "mi",
+            "value": "i"
+           }
+          }
+         ]
+        },
+        "lower": {
+         "type": "mrow",
+         "items": [
+          {
+           "type": "mi",
+           "value": "i"
+          },
+          {
+           "type": "mo",
+           "value": "="
+          },
+          {
+           "type": "mn",
+           "value": "1"
+          }
+         ]
+        },
+        "upper": {
+         "type": "mi",
+         "value": "n"
+        }
+       }
+      ]
+     },
+     "text": "σ² = Σ (x_i − μ)² p_i",
+     "spoken": "sigma squared equals the sum of x i minus mu squared times p i",
+     "boxed": false
+    },
+    "sources": [
+     {
+      "passage_id": 13,
+      "start": 20.5,
+      "end": 33.0,
+      "quote": "The variance sigma squared equals the sum of x i minus mu squared times p i.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "verified": true
+   }
+  ],
+  "learning_checklist": [
+   {
+    "id": "c1",
+    "text": "State the mean as a weighted sum",
+    "section_id": "t-discrete",
+    "sources": [
+     {
+      "passage_id": 12,
+      "start": 8.5,
+      "end": 20.0,
+      "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "verified": true
+   },
+   {
+    "id": "c2",
+    "text": "Normalise a flat density",
+    "section_id": "t-continuous",
+    "sources": [
+     {
+      "passage_id": 18,
+      "start": 88.5,
+      "end": 101.0,
+      "quote": "So c times a equals one, which gives c equals one over a.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "verified": true
+   }
+  ],
+  "reconstructions": [],
+  "reconstructions_enabled": false,
+  "withheld": [],
+  "verified_items": 14,
+  "flagged_items": 0
+ },
+ "map": {
+  "nodes": [
+   {
+    "title": "Discrete quantities",
+    "summary": "The lecturer defines μ as a weighted average of the values.",
+    "kind": "claim",
+    "spans": [
+     {
+      "passage_id": 12,
+      "start": 8.5,
+      "end": 20.0,
+      "quote": "The mean mu equals the sum from i equals one to n of x i times p i, a weighted average of the values.",
+      "verified": true,
+      "issues": []
+     },
+     {
+      "passage_id": 13,
+      "start": 20.5,
+      "end": 33.0,
+      "quote": "The variance sigma squared equals the sum of x i minus mu squared times p i.",
+      "verified": true,
+      "issues": []
+     },
+     {
+      "passage_id": 14,
+      "start": 33.5,
+      "end": 45.0,
+      "quote": "Notice that variance measures spread and is never negative.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "qualifications": [],
+    "gaps": [],
+    "verified": true,
+    "issues": []
+   },
+   {
+    "title": "Continuous densities",
+    "summary": "The flat density cannot cover the whole line.",
+    "kind": "claim",
+    "spans": [
+     {
+      "passage_id": 16,
+      "start": 58.5,
+      "end": 72.0,
+      "quote": "For a continuous variable the density f of x must satisfy the integral from zero to infinity of f of x dx equals one.",
+      "verified": true,
+      "issues": []
+     },
+     {
+      "passage_id": 17,
+      "start": 72.5,
+      "end": 88.0,
+      "quote": "A flat density has f of x equal to c when x is between zero and a and zero otherwise.",
+      "verified": true,
+      "issues": []
+     },
+     {
+      "passage_id": 18,
+      "start": 88.5,
+      "end": 101.0,
+      "quote": "So c times a equals one, which gives c equals one over a.",
+      "verified": true,
+      "issues": []
+     }
+    ],
+    "qualifications": [],
+    "gaps": [],
+    "verified": true,
+    "issues": []
+   }
+  ],
+  "verified_count": 2,
+  "flagged_count": 0
+ }
+}
