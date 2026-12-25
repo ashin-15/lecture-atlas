@@ -139,6 +139,17 @@ form label { display: grid; gap: 6px; margin: 14px 0; font-size: 13px; }
 form input { min-width: 0; }
 .actions { justify-content: flex-end; gap: 10px; margin-top: 22px; }
 dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
+#speech-dialog { width: min(480px, 95vw); }
+/* Progress and the buttons stay in view when the list is taller than a small window. */
+#speech-foot { position: sticky; bottom: -24px; margin-bottom: -24px; padding-bottom: 24px; background: var(--rail); }
+#speech-foot .actions { margin-top: 16px; }
+#speech-items { margin: 0; padding-left: 18px; }
+#speech-items li { margin-bottom: 10px; }
+#speech-items small { display: block; }
+#speech-progress { margin-top: 16px; }
+#speech-progress p { margin: 0 0 6px; }
+#speech-bar { width: 100%; accent-color: var(--accent); }
+#speech-detail { min-height: 1.5em; }
 #notes-consent-dialog .actions { position: sticky; bottom: -24px; margin: 12px 0 -24px; padding: 14px 0 24px; background: var(--rail); }
 .dialog-head, .row-between, .preview-meta, .account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog-head p { margin: 4px 0 0; }

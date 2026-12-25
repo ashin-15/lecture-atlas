@@ -1,6 +1,7 @@
 """Explicit, consented setup of the optional English transcription environment.
 
-Runs with plain system Python and only the standard library, never inside the desktop app. It
+Runs with plain system Python and only the standard library, from a terminal or as a child process
+of the desktop app after the person confirms there; the app never downloads in its own process. It
 creates `bin/python` (a uv-managed Python 3.12 environment holding the locked faster-whisper 1.2.1
 dependencies) and `base.en/` (four pinned files from the MIT-licensed Systran/faster-whisper-base.en)
 under one destination: the checkout's `.venv`, or the installed speech directory.
@@ -8,19 +9,25 @@ under one destination: the checkout's `.venv`, or the installed speech directory
 
 import argparse
 import hashlib
+import http.client
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "speech.lock"
 REPO = "Systran/faster-whisper-base.en"
 REVISION = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
-HOSTS = frozenset({"huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co",
+HOSTS = frozenset({"files.pythonhosted.org", "huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co",
                    "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co"})
 # name -> (size, sha256). The sizes sum to the 147,769,510 bytes shown before consent.
 FILES = {
@@ -29,9 +36,15 @@ FILES = {
     "tokenizer.json": (2128466, "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df"),
     "vocabulary.txt": (422309, "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf"),
 }
+# Used only when no uv is installed: the uv project's own x86-64 Linux wheel, as published on PyPI.
+UV_VERSION = "0.14.0"
+UV_URL = ("https://files.pythonhosted.org/packages/82/2e/71128f4d8235d7d82560f0c9ab305f26880a2122e4402f464dff7aae14f1/"
+          f"uv-{UV_VERSION}-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl")
+UV_BYTES = 17_846_710
+UV_SHA256 = "db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66"
 MODEL_BYTES = sum(size for size, _ in FILES.values())
 RUNTIME_BYTES = 114_101_695  # sum of the locked wheels for CPython 3.12 on x86-64 Linux
-PYTHON_BYTES = 40_000_000  # uv fetches its own Python 3.12 only when none is installed (estimate)
+PYTHON_BYTES = 31_010_528  # uv fetches its own Python 3.12 only when none is installed
 FREE_BYTES = 1024**3
 CHUNK = 1024 * 1024
 MAX_REDIRECTS = 5
@@ -50,9 +63,31 @@ def mb(n: int) -> str:
     return f"{n / 1_000_000:.0f} MB"
 
 
+def downloads(dest: Path) -> list[dict]:
+    """What setup may fetch here, for the person to read before agreeing."""
+    items = []
+    if not shutil.which("uv"):
+        items.append({"name": f"uv {UV_VERSION}, the installer for the parts below (removed afterwards)",
+                      "size": mb(UV_BYTES), "host": "files.pythonhosted.org", "licence": "MIT or Apache 2.0"})
+    if not (dest / "bin/python").is_file():
+        items.append({"name": "Python 3.12, only if this computer has none (kept in your uv folder)",
+                      "size": mb(PYTHON_BYTES), "host": "releases.astral.sh or github.com",
+                      "licence": "Python Software Foundation licence"})
+    items.append({"name": "faster-whisper 1.2.1 and the Python packages it needs", "size": mb(RUNTIME_BYTES),
+                  "host": "pypi.org and files.pythonhosted.org",
+                  "licence": "faster-whisper is MIT; each package has its own open-source licence"})
+    items.append({"name": "English speech model base.en", "size": mb(MODEL_BYTES),
+                  "host": "huggingface.co and its hf.co download servers", "licence": "MIT"})
+    return items
+
+
 def describe(dest: Path) -> str:
+    uv = "" if shutil.which("uv") else (
+        f"  Installer: uv {UV_VERSION}, about {mb(UV_BYTES)} from files.pythonhosted.org (MIT or Apache 2.0), "
+        "because none is installed; verified by size and SHA-256 and removed afterwards\n")
     return (
-        "Optional English transcription setup (explicit; the app itself never downloads this):\n"
+        "Optional English transcription setup (downloads only after you confirm):\n"
+        f"{uv}"
         f"  Python packages: about {mb(RUNTIME_BYTES)} from PyPI via uv, locked and hash-checked "
         f"(faster-whisper 1.2.1, plus about {mb(PYTHON_BYTES)} if uv must fetch Python 3.12)\n"
         f"  Model: {len(FILES)} files, {MODEL_BYTES:,} bytes ({mb(MODEL_BYTES)}), MIT licence, "
@@ -90,13 +125,12 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return urllib.request.Request(target, method="GET")
 
 
-def fetch(name: str, target: Path, base: str, loopback: bool = False) -> None:
+def _download(url: str, size: int, digest: str, target: Path, loopback: bool, progress) -> None:
     """Download one pinned file to `target`, publishing it only if size and SHA-256 match."""
-    size, digest = FILES[name]
-    url = f"{base}/{REPO}/resolve/{REVISION}/{name}"
+    name = target.name
     _check_host(url, loopback)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects(loopback))
-    part = target.with_name(target.name + ".part")
+    part = target.with_name(name + ".part")
     part.unlink(missing_ok=True)
     hasher, total = hashlib.sha256(), 0
     try:
@@ -108,11 +142,31 @@ def fetch(name: str, target: Path, base: str, loopback: bool = False) -> None:
                     raise SetupError(f"{name} is larger than its pinned size")
                 hasher.update(chunk)
                 out.write(chunk)
+                progress(len(chunk))
         if total != size or hasher.hexdigest() != digest:
             raise SetupError(f"{name} does not match its pinned size and SHA-256")
         os.replace(part, target)
     finally:
         part.unlink(missing_ok=True)
+
+
+def fetch(name: str, target: Path, base: str, loopback: bool = False, progress=lambda n: None) -> None:
+    """Download one pinned model file."""
+    size, digest = FILES[name]
+    _download(f"{base}/{REPO}/resolve/{REVISION}/{name}", size, digest, target, loopback, progress)
+
+
+def fetch_uv(folder: Path, loopback: bool = False, progress=lambda n: None) -> str:
+    """Put the pinned uv program in `folder` and return its path."""
+    if os.uname().machine != "x86_64":
+        raise SetupError("install uv (https://docs.astral.sh/uv/), then run this again")
+    wheel = folder / "uv.whl"
+    _download(UV_URL, UV_BYTES, UV_SHA256, wheel, loopback, progress)
+    target = folder / "uv"
+    with zipfile.ZipFile(wheel) as archive:
+        target.write_bytes(archive.read(f"uv-{UV_VERSION}.data/scripts/uv"))
+    target.chmod(0o700)
+    return str(target)
 
 
 def verify_model(model_dir: Path) -> bool:
@@ -125,19 +179,48 @@ def verify_model(model_dir: Path) -> bool:
     return True
 
 
-def run(dest: Path, base: str = "https://huggingface.co", *, run_cmd=subprocess.run, loopback: bool = False) -> None:
-    uv = shutil.which("uv")
-    if not uv:
-        raise SetupError("uv is required (https://docs.astral.sh/uv/); install it, then run this again")
+def _counter(progress, step: str, total: int):
+    done = 0
+    progress(step, 0, total)
+
+    def add(n: int) -> None:
+        nonlocal done
+        done += n
+        progress(step, done, total)
+
+    return add
+
+
+def run(dest: Path, base: str = "https://huggingface.co", *, run_cmd=subprocess.run, loopback: bool = False,
+        progress=lambda step, done=0, total=0: None) -> None:
     parent = dest.parent
     parent.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(parent).free
     if free < FREE_BYTES:
         raise SetupError(f"{free // 1024**2} MiB free; {FREE_BYTES // 1024**2} MiB are required")
-    if not (dest / "bin/python").is_file():
-        run_cmd([uv, "venv", "--python", "3.12", str(dest)], check=True)
-    run_cmd([uv, "pip", "install", "--python", str(dest / "bin/python"), "--require-hashes",
-             "--no-deps", "-r", str(LOCK)], check=True)
+    created = not dest.exists()
+    try:
+        _install(dest, base, run_cmd, loopback, progress)
+    except (KeyboardInterrupt, SystemExit):
+        # Cancelled: leave nothing this run made. A failure keeps it, so another try has less to fetch.
+        if created:
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+
+
+def _install(dest: Path, base: str, run_cmd, loopback: bool, progress) -> None:
+    with tempfile.TemporaryDirectory(prefix=".uv-", dir=dest.parent) as tools:
+        uv, options = shutil.which("uv"), {}
+        if not uv:
+            uv = fetch_uv(Path(tools), loopback, _counter(progress, "uv", UV_BYTES))
+            # A fetched uv is removed afterwards, so its download cache goes with it.
+            options = {"env": {**os.environ, "UV_CACHE_DIR": str(Path(tools) / "cache")}}
+        if not (dest / "bin/python").is_file():
+            progress("python")
+            run_cmd([uv, "venv", "--python", "3.12", str(dest)], check=True, **options)
+        progress("packages")
+        run_cmd([uv, "pip", "install", "--python", str(dest / "bin/python"), "--require-hashes",
+                 "--no-deps", "-r", str(LOCK)], check=True, **options)
     model = dest / "base.en"
     if verify_model(model):
         return
@@ -146,12 +229,33 @@ def run(dest: Path, base: str = "https://huggingface.co", *, run_cmd=subprocess.
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True)
     try:
+        add = _counter(progress, "model", sum(size for size, _ in FILES.values()))
         for name in FILES:
-            fetch(name, stage / name, base, loopback)
+            fetch(name, stage / name, base, loopback, add)
         shutil.rmtree(model, ignore_errors=True)
         os.replace(stage, model)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _emit(step: str, done: int = 0, total: int = 0) -> None:
+    print("@progress " + json.dumps({"step": step, "done": done, "total": total}), flush=True)
+
+
+def _follow_parent() -> None:
+    """The app holds our stdin open; when it goes away, however it goes, stop this process group."""
+
+    def stop(*_):
+        raise SystemExit(130)
+
+    def watch():
+        while os.read(0, 1024):
+            pass
+        os.killpg(0, signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, stop)
+    if os.getpgrp() == os.getpid():
+        threading.Thread(target=watch, daemon=True).start()
 
 
 def main(argv=None) -> int:
@@ -159,7 +263,10 @@ def main(argv=None) -> int:
     parser.add_argument("--dest", type=Path, default=None)
     parser.add_argument("--yes", action="store_true", help="confirm the downloads shown above")
     parser.add_argument("--check", action="store_true", help="only report what exists")
+    parser.add_argument("--progress", action="store_true", help=argparse.SUPPRESS)  # for the desktop app
     args = parser.parse_args(argv)
+    if args.progress:
+        _follow_parent()
     dest = (args.dest or default_dest()).resolve()
     print(describe(dest))
     ready = (dest / "bin/python").is_file() and verify_model(dest / "base.en")
@@ -177,8 +284,11 @@ def main(argv=None) -> int:
             print("Nothing was downloaded.")
             return 2
     try:
-        run(dest)
-    except (SetupError, subprocess.CalledProcessError, OSError) as error:
+        run(dest, **({"progress": _emit} if args.progress else {}))
+    except subprocess.CalledProcessError:
+        print("Setup stopped: uv could not finish installing.", file=sys.stderr)
+        return 1
+    except (SetupError, OSError, http.client.HTTPException) as error:
         print(f"Setup stopped: {error}", file=sys.stderr)
         return 1
     print("Done. Transcription now runs offline.")

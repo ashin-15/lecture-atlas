@@ -73,13 +73,15 @@ Every mapped concept, span, qualification and gap is checked against real lectur
 
 ## Enable English audio import
 
-Once, with internet access and `uv` installed, run (installed copies: `lecture-atlas --setup-asr`):
+Once, with internet access. Choose an audio file with **Import**: if transcription is not set up, the app first lists each download with its size, host and licence. Nothing is downloaded until you choose **Download and set up**. It shows progress and has **Cancel**, and opens the import form when it finishes.
+
+The same setup runs from a terminal (installed copies: `lecture-atlas --setup-asr`), which also shows the list and asks you to confirm:
 
 ```sh
 ./setup-asr
 ```
 
-This separate setup step shows the sizes, licence and hosts and asks you to confirm. It then installs the locked, hash-checked faster-whisper 1.2.1 packages in the project's `.venv` and downloads the four pinned `Systran/faster-whisper-base.en` files (147,769,510 bytes, MIT) from Hugging Face, each verified by SHA-256, without a sign-in. The desktop app never downloads speech transcription weights. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
+Setup installs the locked, hash-checked faster-whisper 1.2.1 packages (in a checkout, in the project's `.venv`) and downloads the four pinned `Systran/faster-whisper-base.en` files (147,769,510 bytes, MIT) from Hugging Face, each verified by SHA-256, without a sign-in. It uses your `uv`; only if none is installed, it first downloads a pinned, hash-checked `uv` from PyPI and removes it afterwards. The app never downloads speech files without that click. On an offline machine, provision the same environment and model directory (`.venv/base.en`, including `tokenizer.json`) before importing audio.
 
 WAV, MP3 and M4A imports need FFmpeg with the `fd` input protocol. Lecture Atlas makes a temporary mono 16 kHz WAV copy (about 115 MB per hour), runs the English model on it locally on the CPU, then keeps a 24 kbit/s Opus copy for replay (about 10 MB per hour, with a slight loss of sound quality). If FFmpeg cannot encode Opus, the WAV copy is kept instead. Recordings imported by earlier versions stay as WAV. You can keep reading during transcription. The app adds the chapter only after transcription succeeds. The original stays untouched.
 

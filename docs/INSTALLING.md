@@ -56,11 +56,14 @@ system package. Saved sign-ins stay until you disconnect them in the app.
 
 ## Optional parts (never automatic)
 
-- **English transcription:** `lecture-atlas --setup-asr` (or `./setup-asr` in a checkout). It shows
-  the sizes, licence and hosts first and asks for confirmation: locked, hash-checked faster-whisper
-  1.2.1 packages (about 114 MB, plus about 40 MB if uv must fetch Python 3.12) through `uv`, and the four
-  MIT-licensed `Systran/faster-whisper-base.en` files at a pinned revision (147,769,510 bytes), each
-  verified by size and SHA-256. Installed copies keep this environment under
+- **English transcription:** choose an audio file with **Import** and the app offers setup, or run
+  `lecture-atlas --setup-asr` (`./setup-asr` in a checkout). Both show the sizes, licence and hosts
+  first and download only after you confirm: locked, hash-checked faster-whisper 1.2.1 packages (about
+  114 MB, plus about 31 MB if uv must fetch Python 3.12) through `uv`, and the four MIT-licensed
+  `Systran/faster-whisper-base.en` files at a pinned revision (147,769,510 bytes), each verified by size
+  and SHA-256. You do not need `uv` first: if none is installed, setup downloads a pinned, hash-checked
+  copy (about 18 MB) from PyPI and removes it afterwards. Python fetched by uv stays in uv's folder
+  (normally `~/.local/share/uv`). Installed copies keep this environment under
   `$XDG_DATA_HOME/lecture-atlas/speech/`, outside the replaceable code, so updates and rollbacks do not
   touch it. FFmpeg with `fd` input is needed for audio import.
 - **Study notes:** use the cloud provider you select in the app. Saving a Claude API key needs the Secret 1 keyring typelib (`gir1.2-secret-1` on Ubuntu, `libsecret` on CachyOS); the installer reports it as optional and does not install it; the installer downloads no models and sends nothing. Downloaded Gemma files from older releases are never touched by the installer.

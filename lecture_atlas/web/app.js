@@ -12,6 +12,7 @@ const renameForm = $('#rename-form');
 const renameTitleInput = $('#rename-title-input');
 const renameCourseInput = $('#rename-course-input');
 const deleteDialog = $('#delete-dialog');
+const speechDialog = $('#speech-dialog');
 const fields = $('#details').elements;
 const MAX_TITLE_UTF16 = 240;
 const MAX_COURSE_UTF16 = 80;
@@ -529,7 +530,7 @@ function patchChapterLabels(updated) {
 }
 
 function hasActiveHandoff() {
-  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open;
+  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open || speechDialog.open;
 }
 
 function busyReasonForDelete() {
@@ -2194,6 +2195,77 @@ $('#empty-refresh-btn').onclick = () => {
 };
 $('#cancel').onclick = () => importDialog.close();
 
+const SPEECH_STEPS = {
+  uv: 'Downloading uv', python: 'Preparing Python 3.12', packages: 'Installing the Python packages',
+  model: 'Downloading the speech model',
+};
+let speechRunning = false;
+
+function showSpeechDialog({ downloads, dest }) {
+  $('#speech-items').replaceChildren(...downloads.map(item => {
+    const row = element('li');
+    row.append(element('strong', `${item.name} · about ${item.size}`),
+      element('small', `From ${item.host} · ${item.licence}`));
+    return row;
+  }));
+  $('#speech-dest').textContent = `Installed in ${dest}. Needs 1 GB of free space.`;
+  setSpeechRunning(false);
+  dialogFeedback('#speech-feedback', '');
+  $('#start-speech').textContent = 'Download and set up';
+  speechDialog.showModal();
+}
+
+function setSpeechRunning(running) {
+  speechRunning = running;
+  $('#speech-progress').hidden = !running;
+  $('#start-speech').hidden = running;
+  $('#cancel-speech').disabled = false;
+  $('#cancel-speech').textContent = running ? 'Cancel' : 'Not now';
+}
+
+function showSpeechProgress({ step, done, total, detail }) {
+  if (detail) {
+    $('#speech-detail').textContent = detail;
+    return;
+  }
+  const bytes = total ? ` · ${Math.floor(done / 1e6)} of ${Math.round(total / 1e6)} MB` : '';
+  const text = `${SPEECH_STEPS[step]}${bytes}`;
+  if (!$('#speech-step').textContent.startsWith(SPEECH_STEPS[step])) $('#speech-detail').textContent = '';
+  $('#speech-step').textContent = text;
+  // A progress bar without a value draws as busy, for the steps uv does not report.
+  if (total) {
+    $('#speech-bar').max = total;
+    $('#speech-bar').value = done;
+  } else {
+    $('#speech-bar').removeAttribute('value');
+  }
+}
+
+$('#start-speech').onclick = () => {
+  setSpeechRunning(true);
+  dialogFeedback('#speech-feedback', '');
+  $('#speech-step').textContent = 'Starting…';
+  $('#speech-detail').textContent = '';
+  $('#speech-bar').removeAttribute('value');
+  send({ action: 'speech_setup' });
+};
+
+function cancelSpeech() {
+  send({ action: 'cancel_speech_setup' });
+  if (!speechRunning) {
+    speechDialog.close();
+    return;
+  }
+  // The dialog stays until the app confirms the processes are gone, so a second run cannot overlap.
+  $('#cancel-speech').disabled = true;
+  $('#speech-step').textContent = 'Cancelling…';
+}
+$('#cancel-speech').onclick = cancelSpeech;
+speechDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  if (!$('#cancel-speech').disabled) cancelSpeech();
+});
+
 function restoreFocusTo(elementId, fallbackId) {
   const candidate = elementId ? document.getElementById(elementId) : null;
   if (candidate && !candidate.hidden && !candidate.disabled) {
@@ -2654,7 +2726,18 @@ $('#details').onsubmit = event => {
 };
 
 window.receive = message => {
-  if (message.event === 'selected') {
+  if (message.event === 'speech_needed') {
+    showSpeechDialog(message.value);
+  } else if (message.event === 'speech_progress') {
+    if (speechRunning && !$('#cancel-speech').disabled) showSpeechProgress(message.value);
+  } else if (message.event === 'speech_done' || message.event === 'speech_cancelled') {
+    speechRunning = false;
+    speechDialog.close();
+  } else if (message.event === 'speech_error') {
+    setSpeechRunning(false);
+    $('#start-speech').textContent = 'Try again';
+    dialogFeedback('#speech-feedback', message.value, true);
+  } else if (message.event === 'selected') {
     $('#filename').textContent = message.name;
     fields.title.value = message.title;
     fields.course.value = (!chapter || chapter.sample) ? '' : chapter.course;

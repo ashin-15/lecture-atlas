@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 
 import gi
 
@@ -25,7 +27,7 @@ GLib.set_prgname("lecture-atlas")
 
 from gi.repository import Gdk, Gtk, WebKit2
 
-from .asr import FasterWhisper
+from . import asr, speech_setup
 from .cloud_notes import (
     NOTES_PROVIDERS,
     held_reply,
@@ -85,6 +87,61 @@ class ImportJob:
             self.cancelled = True
             if self.process:
                 self.process.kill()
+
+
+class SetupJob:
+    """The speech setup child. It leads its own process group, so cancelling also stops uv."""
+
+    def __init__(self, command):
+        self.command = command
+        self.lock = Lock()
+        self.process = None
+        self.cancelled = False
+
+    def run(self, on_progress) -> str:
+        """Run to the end; returns "" on success, otherwise what stopped it."""
+        # UV_* settings and uv.toml files could send downloads to other hosts than the person was shown.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
+        env["UV_NO_CONFIG"] = "1"
+        with self.lock:
+            if self.cancelled:
+                return ""
+            self.process = subprocess.Popen(
+                self.command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace", start_new_session=True,
+            )
+        said = []
+        with self.process.stdin, self.process.stdout:
+            for line in self.process.stdout:
+                line = line.strip()
+                if line.startswith("@progress "):
+                    on_progress(json.loads(line.removeprefix("@progress ")))
+                elif line:
+                    said = [*said[-40:], line]
+                    if line.startswith(("Downloading ", "Downloaded ")):
+                        on_progress({"detail": line})
+        if not self.process.wait():
+            return ""
+        stopped = next((l for l in reversed(said) if l.startswith("Setup stopped:")), "Setup stopped.")
+        # uv explains itself in an "error:" line and then "Caused by:" lines, the last one the most exact.
+        why = next((l for l in reversed(said) if l.startswith(("error:", "Caused by:"))), "")
+        return f"{stopped} {why}".strip()
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            if not self.process or self.process.poll() is not None:
+                return
+            self._signal(signal.SIGTERM)
+        timer = Timer(3.0, self._signal, [signal.SIGKILL])
+        timer.start()
+        Thread(target=lambda: (self.process.wait(), timer.cancel())).start()
+
+    def _signal(self, number):
+        try:
+            os.killpg(self.process.pid, number)
+        except ProcessLookupError:
+            pass
 
 
 SIGNIN_TIMEOUT_SECONDS = 180.0
@@ -171,6 +228,8 @@ class Desktop:
     chatgpt_config = None
     # (lecture, second) as the page last reported it, and as last written to the library.
     reading = saved_reading = None
+    setup_command = (sys.executable, "-I", speech_setup.__file__)
+    setup_job = None
 
     def __init__(self, library, url, vault=None):
         self.library = library
@@ -266,6 +325,42 @@ class Desktop:
         finally:
             chooser.destroy()
 
+    def _speech_ready(self) -> bool:
+        try:
+            asr.FasterWhisper().check_ready()
+        except ValueError:
+            return False
+        return True
+
+    def _notify_selected(self):
+        self.notify(
+            "selected",
+            name=self.pending.name,
+            title=self.pending.stem,
+            day=date.today().isoformat(),
+            audio=self.pending.suffix.lower() in AUDIO,
+        )
+
+    def _handle_speech_setup(self, job):
+        try:
+            error = job.run(lambda progress: self._idle_notify("speech_progress", progress))
+        except OSError as failure:
+            error = f"Setup stopped: {failure}"
+
+        def _finish():
+            self.setup_job = None
+            if job.cancelled:
+                self.pending = None
+                self.notify("speech_cancelled")
+            elif error or not self._speech_ready():
+                self.notify("speech_error", error or "Setup finished, but transcription is still not ready.")
+            else:
+                self.notify("speech_done")
+                self._notify_selected()
+            return False
+
+        GLib.idle_add(_finish)
+
     def accounts_payload(self) -> dict:
         try:
             state = self.vault.public_state()
@@ -290,17 +385,25 @@ class Desktop:
         if action == "last_read":
             self._note_reading(message.get("lecture"), message.get("position"))
         elif action == "choose":
-            if self.job or self.delete_busy or self.rename_busy:
+            if self.job or self.setup_job or self.delete_busy or self.rename_busy:
                 return
             self.pending = self.choose()
-            if self.pending:
-                self.notify(
-                    "selected",
-                    name=self.pending.name,
-                    title=self.pending.stem,
-                    day=date.today().isoformat(),
-                    audio=self.pending.suffix.lower() in AUDIO,
-                )
+            if not self.pending:
+                return
+            if self.pending.suffix.lower() in AUDIO and not self._speech_ready():
+                self.notify("speech_needed", {"downloads": speech_setup.downloads(asr.VENV), "dest": str(asr.VENV)})
+            else:
+                self._notify_selected()
+        elif action == "speech_setup":
+            if self.pending and not self.setup_job and not self.job:
+                command = [*self.setup_command, "--yes", "--progress", "--dest", str(asr.VENV)]
+                self.setup_job = SetupJob(command)
+                self._start_critical_thread(self._handle_speech_setup, self.setup_job)
+        elif action == "cancel_speech_setup":
+            if self.setup_job:
+                self.setup_job.cancel()
+            else:
+                self.pending = None
         elif action == "import" and self.pending and not self.job and not self.delete_busy and not self.rename_busy:
             # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None
@@ -1484,7 +1587,7 @@ class Desktop:
                 message["course"],
                 message["title"],
                 message["day"],
-                FasterWhisper(job.run),
+                asr.FasterWhisper(job.run),
                 run=job.run,
             )
         except ValueError as error:
@@ -1517,6 +1620,8 @@ class Desktop:
             owner.destroy()
         if self.job:
             self.job.cancel()
+        if self.setup_job:
+            self.setup_job.cancel()
         notes_cancel = getattr(self, "_notes_cancel", None)
         if notes_cancel is not None:
             notes_cancel.set()

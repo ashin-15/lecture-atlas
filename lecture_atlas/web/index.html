@@ -142,6 +142,25 @@
     </form>
   </dialog>
 
+  <dialog id="speech-dialog" aria-labelledby="speech-title">
+    <h1 id="speech-title">Set up transcription</h1>
+    <p>Lecture Atlas turns recordings into text on this computer, and never uploads your audio. It needs these downloads once:</p>
+    <ul id="speech-items"></ul>
+    <p id="speech-dest" class="muted-small"></p>
+    <div id="speech-foot">
+      <div id="speech-progress" hidden>
+        <p id="speech-step" role="status"></p>
+        <progress id="speech-bar" aria-labelledby="speech-step"></progress>
+        <p id="speech-detail" class="muted-small"></p>
+      </div>
+      <p id="speech-feedback" class="dialog-feedback error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" id="cancel-speech">Not now</button>
+        <button type="button" id="start-speech" class="primary">Download and set up</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="accounts-dialog" class="wide">
     <div class="dialog-head">
       <div>

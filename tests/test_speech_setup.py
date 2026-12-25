@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -136,16 +137,96 @@ class DownloadTests(unittest.TestCase):
             speech_setup.run(dest, server.base, run_cmd=uv, loopback=True)
             self.assertEqual(len(server.hits), hits, "a verified model is not downloaded again")
 
-    def test_failed_model_download_leaves_no_partial_model_and_missing_uv_is_reported(self):
+    def test_failed_model_download_leaves_no_partial_model(self):
         server = self.serve({**BODIES, "model.bin": b"corrupt"})
         dest = self.tmp / "speech"
         with mock.patch.object(speech_setup.shutil, "which", return_value="/usr/bin/uv"):
             with self.assertRaises(speech_setup.SetupError):
                 speech_setup.run(dest, server.base, run_cmd=lambda *a, **k: None, loopback=True)
         self.assertEqual(list(dest.glob("*base.en*")) if dest.exists() else [], [])
-        with mock.patch.object(speech_setup.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(speech_setup.SetupError, "uv is required"):
-                speech_setup.run(dest, server.base, loopback=True)
+
+
+class SetupButtonTests(unittest.TestCase):
+    """Intent (the setup button's goal): "fetch a pinned hash-checked uv only when none is installed",
+    "downloading only on that click, with progress and Cancel"."""
+
+    setUp = DownloadTests.setUp
+    serve = DownloadTests.serve
+
+    def pinned_uv(self, served: bytes, pinned: bytes):
+        """The pinned wheel is `pinned`; a loopback server answers with `served` under its name."""
+        server = self.serve({**BODIES, "uv.whl": served})
+        for name, value in (("UV_URL", f"{server.base}/uv.whl"), ("UV_BYTES", len(pinned)),
+                            ("UV_SHA256", hashlib.sha256(pinned).hexdigest())):
+            patch = mock.patch.object(speech_setup, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return server
+
+    @staticmethod
+    def wheel(program: bytes) -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            archive.writestr(f"uv-{speech_setup.UV_VERSION}.data/scripts/uv", program)
+        return out.getvalue()
+
+    def setup(self, server, dest, installed=None):
+        used, steps = [], []
+
+        def uv(argv, check, env=None):
+            used.append((argv[0], Path(argv[0]).read_bytes() if installed is None else None, env))
+            if argv[1] == "venv":
+                (Path(argv[-1]) / "bin").mkdir(parents=True)
+                (Path(argv[-1]) / "bin/python").write_text("")
+
+        with mock.patch.object(speech_setup.shutil, "which", return_value=installed):
+            speech_setup.run(dest, server.base, run_cmd=uv, loopback=True,
+                             progress=lambda step, done=0, total=0: steps.append((step, done, total)))
+        return used, steps
+
+    def test_without_uv_the_pinned_one_is_fetched_used_and_removed(self):
+        wheel = self.wheel(b"pinned uv program")
+        server = self.pinned_uv(wheel, wheel)
+        dest = self.tmp / "speech"
+        used, steps = self.setup(server, dest)
+        self.assertEqual([program for _, program, _ in used], [b"pinned uv program"] * 2)
+        self.assertEqual([p for p in self.tmp.iterdir()], [dest], "the fetched uv and its cache are removed")
+        self.assertTrue(Path(used[0][2]["UV_CACHE_DIR"]).is_relative_to(Path(used[0][0]).parent))
+        self.assertEqual(list(dict.fromkeys(step for step, _, _ in steps)), ["uv", "python", "packages", "model"])
+        total = sum(len(body) for body in BODIES.values())
+        self.assertEqual(steps[-1], ("model", total, total))
+
+    def test_an_installed_uv_is_used_and_none_is_downloaded(self):
+        server = self.pinned_uv(b"", b"never requested")
+        used, _ = self.setup(server, self.tmp / "speech", installed="/usr/bin/uv")
+        self.assertEqual([(path, env) for path, _, env in used], [("/usr/bin/uv", None)] * 2)
+        self.assertNotIn("/uv.whl", server.hits)
+
+    def test_a_uv_that_does_not_match_its_pin_is_never_run(self):
+        pinned = self.wheel(b"pinned uv program")
+        server = self.pinned_uv(self.wheel(b"tampered program!"), pinned)
+        with self.assertRaisesRegex(speech_setup.SetupError, "pinned size and SHA-256"):
+            self.setup(server, self.tmp / "speech")
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_cancel_removes_what_this_run_made_and_keeps_what_was_there(self):
+        wheel = self.wheel(b"uv")
+        server = self.pinned_uv(wheel, wheel)
+        for existed in (False, True):
+            with self.subTest(existed=existed):
+                dest = self.tmp / f"speech-{existed}"
+                if existed:
+                    dest.mkdir()
+
+                def cancelled(argv, **_):
+                    (dest / "bin").mkdir(parents=True)
+                    raise SystemExit(130)
+
+                with mock.patch.object(speech_setup.shutil, "which", return_value=None), \
+                        self.assertRaises(SystemExit):
+                    speech_setup.run(dest, server.base, run_cmd=cancelled, loopback=True)
+                self.assertEqual(dest.exists(), existed)
+        self.assertEqual(list(self.tmp.glob(".uv-*")), [])
 
 
 class ConsentTests(unittest.TestCase):

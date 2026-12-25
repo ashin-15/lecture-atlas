@@ -33,6 +33,9 @@ approved.
 - The first study notes request no longer lists clock times, which the app never read back, so it is
   shorter.
 - The player has 10 seconds back and forward, playback speed from 1× to 2×, and Space to play or pause.
+- Choosing an audio file before transcription is set up now offers to set it up in the app, listing each
+  download's size, host and licence, with progress and Cancel. Nothing downloads until you choose it. Setup,
+  in the app or a terminal, no longer needs `uv` installed first.
 - The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
   the course you are reading starts open.
 - **Edit class…** replaces Rename class and also changes a lecture's course, moving it under that heading
