@@ -36,6 +36,8 @@ approved.
 
 - Study notes teach the lecture's material: the idea, main formula, meaning, derivation or example and
   underlying principle of each topic. The concept map follows what each idea depends on.
+- Study notes can add up to three related topics for ideas the lecture depends on but never explains,
+  labelled as added and placed before first use. The instructions sent for notes are much shorter.
 - Study notes are written in two requests to the same provider and model, so they use about twice as
   much of a plan or key as before. You approve both together, the spending cap covers both, and a
   failure or cancel in either keeps the notes and map you had.

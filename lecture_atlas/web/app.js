@@ -1147,6 +1147,7 @@ function viewV3(doc) {
     ...doc,
     topics: doc.topics.map(t => ({
       ...t,
+      neededBy: t.needed_for?.map(id => doc.topics.find(other => other.id === id)),
       blocks: [
         ...(t.idea ? [{ type: 'idea', ...t.idea }] : []),
         ...(t.main_formula ? [t.main_formula] : []),
@@ -1376,7 +1377,16 @@ function renderTopic(topic) {
   h.tabIndex = -1;
   head.append(h);
   if (topic.range) head.append(rangeButton(topic.range, `notes-when-${topic.id}`, origin));
-  el.append(head, ...groupByOrigin(topicPieces(topic.blocks, topic.id, origin)));
+  el.append(head);
+  if (topic.neededBy) {
+    const line = element('p', 'Needed for: ', 'nt-conditions');
+    topic.neededBy.forEach((other, i) => {
+      if (i) line.append(', ');
+      appendTitle(line, other);
+    });
+    el.append(line);
+  }
+  el.append(...groupByOrigin(topicPieces(topic.blocks, topic.id, origin)));
   appendReconstructions(el, topic);
   return el;
 }

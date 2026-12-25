@@ -3,7 +3,8 @@
 Intent (the person's words): "Use KaTeX for all maths, including inline", "Replace the source buttons with one time range
 per topic, and show exact sources on hover or in a Show sources mode", "Hide internal messages", "Make explanations about
 16px in your main text colour" and "box only the key results". Their approval of KaTeX was for a bundled copy "with no
-network request". The new notes are a real reply for the bundled sample chapter.
+network request". The new notes are a real reply for the bundled sample chapter, with the related topic of
+test_related_topics added.
 """
 
 from __future__ import annotations
@@ -22,11 +23,11 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).parent))
 
 import synthetic_notes as sn
+from test_related_topics import RELATED, sample_notes
 
 import lecture_atlas.server as srv
-from lecture_atlas.cloud_notes import NOTES_MODE, check_topic_list, validate_cloud_notes
+from lecture_atlas.cloud_notes import NOTES_MODE
 from lecture_atlas.library import Library
-from lecture_atlas.redaction import RedactionOptions
 
 UNREADABLE = r"\frac{a_0}{"
 
@@ -83,9 +84,7 @@ class NotesPageTests(unittest.TestCase):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         library = Library(root / "lib")
         cls.new = next(lec["id"] for lec in library.catalog() if "Symmetric matrix" in lec["title"])
-        passages, lecture = library.passages(cls.new), library.get_lecture(cls.new)
-        listed = check_topic_list(sn.SAMPLE_REPLIES["topics"], passages, lecture, RedactionOptions())
-        cls.document, map_data = validate_cloud_notes(sn.SAMPLE_REPLIES["notes"], listed, passages, lecture)
+        cls.document, map_data = sample_notes(library, RELATED)
         cls.document["topics"][0]["meaning"].append(
             {"type": "formula", "name": [], "latex": UNREADABLE, "conditions": [], "key_result": False, "origin": "standard", "matched": True, "sources": []})
         cls.document["shortfalls"].append("No formula is marked as a key result.")
@@ -147,7 +146,9 @@ class NotesPageTests(unittest.TestCase):
 
     def test_one_time_range_per_topic_and_exact_quotes_only_in_show_sources(self):
         page = self.page(self.new)
-        self.assertEqual((page["times"], page["topics"]), (2, 2))
+        # The related topic was not said in the lecture, so it has no time and says what needs it instead.
+        self.assertEqual((page["times"], page["topics"]), (2, 3))
+        self.assertIn("Needed for: The Rayleigh quotient bound and its nonzero condition", page["text"])
         self.assertEqual(page["sourcesAtFirst"], 0)
         self.assertTrue(page["toggleTakesFocus"])
         self.assertTrue(any("For any real symmetric matrix A, all eigenvalues remain real." in s for s in page["sourcesAfter"]))
@@ -156,7 +157,7 @@ class NotesPageTests(unittest.TestCase):
         text = self.page(self.new)["text"]
         self.assertNotIn("No formula is marked as a key result", text)
         self.assertNotIn("Plain text", text)
-        self.assertEqual(self.page(self.new)["addedPerTopic"], [1, 1])
+        self.assertEqual(self.page(self.new)["addedPerTopic"], [1, 1, 1])
 
     def test_explanations_are_16px_in_the_main_colour_and_only_key_results_are_boxed(self):
         page = self.page(self.new)

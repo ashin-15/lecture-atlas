@@ -44,77 +44,80 @@ EXPLANATION_INSTRUCTIONS = (
 )
 
 _LATEX_RULES = (
-    "Write every formula as LaTeX that KaTeX can draw, without surrounding dollar signs in a latex field. Inside a text field put inline "
-    "maths between single dollar signs, such as $a_n$, and write a currency dollar as \\$. The reply is JSON, so write every LaTeX "
-    "backslash twice. Use no markdown and no HTML."
+    "Write maths as LaTeX for KaTeX: between single dollar signs in text, without them in latex fields. "
+    "Double every backslash. No Markdown or HTML."
 )
 
 TOPIC_INSTRUCTIONS = (
-    "This is the first of two passes over ONE lecture. Read the whole timestamped transcript below, then list its topics, their "
-    "passages and what is claimed in each. A second pass writes the study notes from your list alone and never sees the transcript, "
-    "so leave out nothing a student would need. Do not teach or explain here. Return ONLY valid JSON.\n"
-    "- Split the lecture into its topics in the order taught. Each covers one run of passages: give start_passage_id and "
-    "end_passage_id, never a clock time.\n"
-    "- For each topic list every definition, formula, derivation step, worked example, condition, caveat, exam hint, opinion and "
-    "announcement as a separate claim.\n"
-    "- Every claim carries sources: one to three quotes, each copied character for character from a single passage, with that "
-    "passage's id. Never quote a redaction placeholder such as [email redacted].\n"
-    "- Speech recognition garbles mathematics. For a formula or step, quote the words that were spoken even when they are wrong, and "
-    "put your best reading in latex. When the words are garbled, set garbled to true and say in text what was heard and what it most "
-    "likely means.\n"
-    "- Mark work the lecturer skipped, left on the board or set as an exercise with kind \"gap\".\n"
-    "- Add no claim the lecture does not make. The second pass adds standard knowledge.\n"
-    + _LATEX_RULES + "\n"
-    'Schema: {"title": str, "main_topic": str (one sentence), "topics": [{"id": str, "title": str, "start_passage_id": int, '
-    '"end_passage_id": int, "summary": str (one sentence), "emphasis": "high"|"normal"|"brief", "claims": [{"kind": '
-    '"definition"|"formula"|"step"|"example"|"statement"|"condition"|"caveat"|"exam_hint"|"opinion"|"announcement"|"gap", '
-    '"text": str, "latex": str|null, "garbled": bool, "sources": [{"passage_id": int, "quote": str}]}]}]}'
+    "List what this lecture teaches. A second request writes study notes from your list without seeing the "
+    "transcript, so include everything a student needs. Add nothing the lecture does not say.\n"
+    "\n"
+    "- Split the lecture into topics, each covering one run of passages.\n"
+    "- Make each definition, formula, derivation step, example and remark its own claim.\n"
+    "- Support each claim with one to three quotes, each copied exactly from one passage.\n"
+    "- If speech recognition garbled the maths, quote it as heard, set garbled to true and put the likely formula "
+    "in latex.\n"
+    '- Use kind "gap" for work skipped or left on the board.\n'
+    "\n"
+    + _LATEX_RULES
+    + (
+        "\n"
+        "\n"
+        "Return only JSON:\n"
+        '{"title": str, "main_topic": str (one sentence), "topics": [{"id": str, "title": str, "start_passage_id": '
+        'int, "end_passage_id": int, "summary": str (one sentence), "emphasis": "high"|"normal"|"brief", "claims": '
+        '[{"kind": '
+        '"definition"|"formula"|"step"|"example"|"statement"|"condition"|"caveat"|"exam_hint"|"opinion"|"announcement"|"gap", '
+        '"text": str, "latex": str|null, "garbled": bool, "sources": [{"passage_id": int, "quote": str}]}]}]}'
+    )
 )
 
 NOTES_INSTRUCTIONS = (
-    "This is the second of two passes over ONE lecture. The first pass extracted the topics and claims below from its transcript.\n"
-    "Write study notes that teach this lecture's material to a student who missed it. Use the extracted topics for scope, order and "
-    "emphasis.\n\n"
-    "- Explain the subject directly. Do not narrate (\"the lecturer says\") unless it is an exam hint, an opinion or an announcement.\n"
-    "- For each topic: the idea in one sentence, the main formula, its expansion or meaning, then the derivation or an example.\n"
-    "- State every key formula in full LaTeX. Mark final results as key_result.\n"
-    "- Show each derivation step as an equation with a short line between steps.\n"
-    "- If the transcript is garbled but standard knowledge settles the meaning, write the correct version and set origin to "
-    "\"standard\".\n"
-    "- Use \"uncertain\" only when the meaning cannot be recovered. Never invent examples, numbers, applications or remarks and "
-    "attribute them to the lecture.\n"
-    "- Name the underlying principle (e.g. orthogonality) and explain why it matters.\n"
-    "- Build the concept map from dependencies between ideas, not lecture order. Include the central formula.\n\n"
-    "Give each block an origin:\n"
-    "- lecture: said in the transcript. List the ids of the claims it rests on. A formula or step with this origin also needs spoken: "
-    "the words for that whole formula, copied exactly from a quote of one of those claims.\n"
-    "- standard: textbook maths or subject knowledge added to complete the explanation, or a garbled passage corrected. List the "
-    "garbled claim it corrects, if any.\n"
-    "- uncertain: can't be resolved even with subject knowledge. Say in plain words what is missing.\n"
-    "When a derivation mixes both, set origin on each step. Complete a derivation the lecture skipped or garbled with standard steps "
-    "instead of describing the gap. State a correction as plain fact: do not discuss the transcript, the recording or these "
-    "instructions.\n\n"
-    "Return ONLY valid JSON. Use each extracted topic id once. title, overview, topics, map and learning_checklist are required; a "
-    "reply without a usable topic, overview or map is rejected.\n"
-    + _LATEX_RULES + "\n"
-    'ORIGIN = "origin": "lecture"|"standard"|"uncertain", "claims": [str]. '
-    'FORMULA = {"type":"formula","name":str,"latex":str,"spoken":str|null,"conditions":str|null,"key_result":bool,ORIGIN}. '
-    'WORKING = {"type":"derivation"|"example","title":str,"setup":str|null,"steps":[{"why":str (the short line that leads to this '
-    'equation),"latex":str,"spoken":str|null,"origin":str|null (only when it differs)}],"key_result":bool (the last step is a final '
-    'result),ORIGIN}. '
-    'BLOCK = FORMULA, WORKING or one of {"type":"paragraph","text":str,ORIGIN}; '
-    '{"type":"bullets"|"numbered","title":str|null,"items":[str],ORIGIN}; '
-    '{"type":"table","headers":[str],"rows":[[str]],ORIGIN}; '
-    '{"type":"remark","kind":"exam_hint"|"opinion"|"announcement","text":str,"origin":"lecture","claims":[str]} (the only place that '
-    "may narrate).\n"
-    'Schema: {"title": str, "overview": str (two or three sentences), '
-    '"topics": [{"id": str, "idea": {"text": str (one sentence), ORIGIN}, "main_formula": FORMULA|null (null when the topic has none), '
-    '"meaning": [BLOCK] (what the formula or idea means, or its expansion), "working": [BLOCK] (the derivation or an example), '
-    '"principle": {"name": str, "why": str, ORIGIN}|null, "remarks": [BLOCK]}], '
-    '"central_formula": {"name": str, "latex": str, "topic_id": str}|null (the formula the lecture turns on, as written in its topic and in one map node), '
-    '"map": {"nodes": [{"id": str, "title": str, "latex": str|null, "topic_id": str|null}], '
-    '"links": [{"from": str, "to": str, "why": str}]} (from is the idea needed first, to is the idea that depends on it), '
-    '"learning_checklist": [{"id": str, "text": str (a study statement, never a question), "topic_id": str}]}'
+    "Write study notes that teach this lecture to a student who missed it. The topics and claims below come from "
+    "its transcript; follow their order and emphasis.\n"
+    "\n"
+    "- Explain the subject directly. Mention the lecturer or transcript only in a remark.\n"
+    "- Give each topic its idea, main formula, meaning, then a derivation or example. Write each step as an "
+    "equation with a short reason. Name the principle behind the topic and why it matters.\n"
+    "- If a step, formula or condition depends on an idea the lecture never explains, teach that idea once as a "
+    "related topic: what it is, why it matters, its key results and how the lecture uses it. Leave out ideas that "
+    "are only interesting.\n"
+    "- Write key formulas in full. Mark final results as key_result.\n"
+    "- Build the map from what each idea depends on, not lecture order. Include the central formula and every "
+    "related topic.\n"
+    "\n"
+    "Set an origin on every block:\n"
+    '- "lecture": the lecture said it. List its claims. For a formula or step, copy the spoken words from a quote.\n'
+    '- "standard": you added it, filled in a skipped step or corrected garbled words.\n'
+    '- "uncertain": subject knowledge cannot settle it. Say what is missing.\n'
+    "Never credit the lecture with something it did not say.\n"
+    "\n"
+    + _LATEX_RULES
+    + (
+        "\n"
+        "\n"
+        "Return only JSON, built from these parts:\n"
+        'ORIGIN = "origin": "lecture"|"standard"|"uncertain", "claims": [str]\n'
+        'FORMULA = {"type": "formula", "name": str, "latex": str, "spoken": str|null, "conditions": str|null, '
+        '"key_result": bool, ORIGIN}\n'
+        'WORKING = {"type": "derivation"|"example", "title": str, "setup": str|null, "steps": [{"why": str, "latex": '
+        'str, "spoken": str|null, "origin": str|null (if different)}], "key_result": bool, ORIGIN}\n'
+        'BLOCK = FORMULA, WORKING, {"type": "paragraph", "text": str, ORIGIN}, {"type": "bullets"|"numbered", "title": '
+        'str|null, "items": [str], ORIGIN} or {"type": "table", "headers": [str], "rows": [[str]], ORIGIN}\n'
+        'BODY = "idea": {"text": str (one sentence), ORIGIN}, "main_formula": FORMULA|null, "meaning": [BLOCK], '
+        '"working": [BLOCK]\n'
+        "\n"
+        '{"title": str, "overview": str (two or three sentences),\n'
+        '"topics": [{"id": str (from the list), BODY, "principle": {"name": str, "why": str, ORIGIN}|null, "remarks": '
+        '[{"type": "remark", "kind": "exam_hint"|"opinion"|"announcement", "text": str, "origin": "lecture", "claims": '
+        "[str]}]}],\n"
+        '"related": [{"id": "r1"|"r2"|"r3", "title": str, "needed_for": [topic id], BODY}] (at most three; empty if '
+        "none),\n"
+        '"central_formula": {"name": str, "latex": str, "topic_id": str}|null,\n'
+        '"map": {"nodes": [{"id": str, "title": str, "latex": str|null, "topic_id": str|null}], "links": [{"from": str '
+        '(needed first), "to": str, "why": str}]},\n'
+        '"learning_checklist": [{"id": str, "text": str (a statement), "topic_id": str}]}'
+    )
 )
 
 TOPICS_HEADING = "EXTRACTED TOPICS:"

@@ -40,7 +40,7 @@ Before sending, the notes dialog shows the destination, model, redaction toggles
 
 ### What the notes contain
 
-The notes teach the material to a student who missed the lecture. Each topic has the idea in one sentence, its main formula, what it means, a derivation or example, and the principle behind it. A topic shows one time range, and only key results are boxed. The document also has an overview, a concept map built from what each idea depends on, a formula sheet and remarks such as exam hints.
+The notes teach the material to a student who missed the lecture. Each topic has the idea in one sentence, its main formula, what it means, a derivation or example, and the principle behind it. A topic shows one time range, and only key results are boxed. When a step, formula or condition depends on an idea the lecture never explains, such as orthogonality behind Fourier coefficients, the model can teach that idea as a related topic of its own. The app keeps at most three, places each before the first topic that needs it, names those topics, and always labels it as added. The document also has an overview, a concept map built from what each idea depends on, a formula sheet and remarks such as exam hints.
 
 Every block records where it came from:
 

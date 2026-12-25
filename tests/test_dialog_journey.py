@@ -30,6 +30,7 @@ import lecture_atlas.server as srv
 from lecture_atlas.__main__ import Desktop
 from lecture_atlas.library import Library
 from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig
+from lecture_atlas.redaction import NOTES_INSTRUCTIONS
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
 JOURNEY_ACTIONS = {
@@ -281,7 +282,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             first, second = logged["both_requests_shown"]
             self.assertIn(marker, first)
             self.assertIn("from the first reply goes here", second)
-            self.assertIn("teach this lecture's material to a student who missed it", second)
+            self.assertIn(NOTES_INSTRUCTIONS, second)
             self.assertIs(logged["cap_row_below_redaction"], True)
             self.assertIs(logged["cap_field_beside_label"], True)
             self.assertIs(logged['approve_disabled_for_""'], True)

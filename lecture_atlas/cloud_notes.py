@@ -50,6 +50,8 @@ MAX_TOPIC_LIST_BYTES = 120_000
 MAX_RUN_CHARS = 4000
 MAX_LIST_ITEMS = 60
 MAX_TOPICS = 60
+# A related topic is added by the model, not taught in the lecture, so a few essential ones must not crowd out the lecture.
+MAX_RELATED = 3
 MAX_CLAIMS = 120
 MAX_BLOCKS = 40
 MAX_TABLE_COLS = 8
@@ -169,6 +171,11 @@ def _evidence(texts) -> str:
 
 def _slug(value: object) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value).strip()).strip("-") if isinstance(value, (str, int)) else ""
+
+
+def _title_key(title: str) -> str:
+    """Titles compare by their words, so case, spacing and maths dollars do not make a repeat look new."""
+    return _words(plain_text(text_runs(title, 200)))
 
 
 def _time_range(start_id: object, end_id: object, ctx: _Ctx) -> dict | None:
@@ -449,8 +456,11 @@ def _count(block: dict, ctx: _Ctx) -> None:
         ctx.flagged_blocks += 1
 
 
-def _topic(raw: dict, listed: dict, ctx: _Ctx) -> dict | None:
-    """One topic in the fixed order: idea, main formula, meaning, working, principle, remarks."""
+def _topic(raw: dict, listed: dict, ctx: _Ctx, *, related: bool = False) -> dict | None:
+    """One topic in the fixed order: idea, main formula, meaning, working, principle, remarks.
+
+    A related topic is not asked for a derivation or a principle, so neither is reported as missing.
+    """
     title = plain_text(text_runs(listed["title"], 200))
     idea_raw = raw.get("idea") if isinstance(raw.get("idea"), dict) else {}
     first, rest = _first_sentence(_text(idea_raw.get("text")))
@@ -467,7 +477,7 @@ def _topic(raw: dict, listed: dict, ctx: _Ctx) -> dict | None:
             meaning.insert(0, {"type": "paragraph", **idea, "text": _runs(rest, ctx, origin)})
     else:
         ctx.fell_short(f"\"{title}\" has no one-sentence idea.")
-    if not any(b["type"] in ("derivation", "example") for b in working):
+    if not related and not any(b["type"] in ("derivation", "example") for b in working):
         ctx.fell_short(f"\"{title}\" has neither a derivation nor an example.")
 
     principle = None
@@ -476,7 +486,7 @@ def _topic(raw: dict, listed: dict, ctx: _Ctx) -> dict | None:
     if name and why:
         origin, sources = _origin(principle_raw, ctx)
         principle = {"name": name, "why": why, "origin": origin, "matched": origin != "lecture" or bool(sources), "sources": sources}
-    else:
+    elif not related:
         ctx.fell_short(f"\"{title}\" does not name a principle and say why it matters.")
 
     blocks = [b for b in (main, *meaning, *working, *remarks) if b]
@@ -506,6 +516,67 @@ def _topic(raw: dict, listed: dict, ctx: _Ctx) -> dict | None:
     }
 
 
+def _as_added(value: object) -> object:
+    """A related topic was not taught in the lecture, whatever the reply says: no origin of lecture, claim or spoken words."""
+    if isinstance(value, list):
+        return [_as_added(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {key: _as_added(v) for key, v in value.items() if key not in ("claims", "spoken")}
+    # A step with no origin of its own keeps its block's, so only a stated one is replaced.
+    if out.get("origin"):
+        out["origin"] = "uncertain" if str(out["origin"]).strip().lower() == "uncertain" else "standard"
+    return out
+
+
+def _related_topics(raw: object, listed: list[dict], topics: list[dict], ctx: _Ctx) -> tuple[list[dict], dict[str, str]]:
+    """(related topics kept, the reply's related ids mapped to the app's). A dropped one maps to no topic."""
+    listed_ids = {t["id"] for t in listed}
+    titles = {_title_key(t["title"]) for t in listed}
+    kept: list[dict] = []
+    renamed: dict[str, str] = {}
+    for entry in _items(raw):
+        if not isinstance(entry, dict):
+            continue
+        given, title = _slug(entry.get("id")), _text(entry.get("title"), 200)
+        if given in listed_ids:
+            given = ""
+        elif given:
+            renamed.setdefault(given, "")
+        wanted = {_slug(i) for i in _items(entry.get("needed_for"))}
+        needed_for = [t["id"] for t in topics if t["id"] in wanted]
+        topic = None
+        if not title:
+            reason = "it has no title"
+        elif _title_key(title) in titles:
+            reason = "it repeats a topic already in the notes"
+        elif not needed_for:
+            reason = "it names no topic in these notes that needs it"
+        elif len(kept) == MAX_RELATED:
+            reason = f"only {MAX_RELATED} related topics are kept"
+        else:
+            own = {"id": f"r{len(kept) + 1}", "title": title, "range": None, "emphasis": "normal"}
+            topic = _topic(_as_added(entry), own, ctx, related=True)
+            reason = "it explains nothing"
+        if topic is None:
+            ctx.withhold("related topic", title, reason)
+            continue
+        titles.add(_title_key(title))
+        if given:
+            renamed[given] = topic["id"]
+        kept.append({**topic, "needed_for": needed_for})
+    return kept, renamed
+
+
+def _before_first_use(topics: list[dict], related: list[dict]) -> list[dict]:
+    """Each related topic sits just before the first topic that needs it."""
+    out: list[dict] = []
+    for topic in topics:
+        out.extend(r for r in related if r["needed_for"][0] == topic["id"])
+        out.append(topic)
+    return out
+
+
 def _formula_sheet(topics: list[dict]) -> list[dict]:
     """Main formulas and key results, collected by the app so the sheet can never disagree with the notes."""
     out, seen = [], set()
@@ -532,7 +603,7 @@ def _formula_sheet(topics: list[dict]) -> list[dict]:
     return out
 
 
-def _checklist(raw: object, ctx: _Ctx, topic_ids: list[str]) -> list[dict]:
+def _checklist(raw: object, ctx: _Ctx, topic_ids: list[str], renamed: dict[str, str]) -> list[dict]:
     out: list[dict] = []
     for entry in _items(raw):
         text = _text(entry.get("text"), 400) if isinstance(entry, dict) else ""
@@ -542,12 +613,16 @@ def _checklist(raw: object, ctx: _Ctx, topic_ids: list[str]) -> list[dict]:
         if not cid or any(c["id"] == cid for c in out):
             cid = f"check-{len(out) + 1}"
         topic = _slug(entry.get("topic_id"))
+        topic = renamed.get(topic, topic)
         out.append({"id": cid, "text": _runs(text, ctx), "topic_id": topic if topic in topic_ids else ""})
     return out
 
 
-def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]) -> dict:
-    """Ideas and what each depends on. Rows come from the links, so lecture order cannot leak in through the reply's order."""
+def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict], renamed: dict[str, str]) -> dict:
+    """Ideas and what each depends on. Rows come from the links, so lecture order cannot leak in through the reply's order.
+
+    Every related topic gets a node linked to each topic that needs it, whether or not the reply drew them.
+    """
     raw = raw if isinstance(raw, dict) else {}
     topic_ids = {t["id"] for t in topics}
     nodes: list[dict] = []
@@ -574,9 +649,31 @@ def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]
     for entry in _items(raw.get("nodes"), MAX_MAP_NODES):
         title = _text(entry.get("title"), 160) if isinstance(entry, dict) else ""
         if title:
-            add(_slug(entry.get("id")), title, clean_latex(entry.get("latex")), _slug(entry.get("topic_id")))
+            topic_id = _slug(entry.get("topic_id"))
+            add(_slug(entry.get("id")), title, clean_latex(entry.get("latex")), renamed.get(topic_id, topic_id))
     if not nodes:
         return {"nodes": [], "links": []}
+
+    def topic_node(topic: dict) -> dict:
+        main = topic["main_formula"]
+        return add(topic["id"], topic["title"], main["latex"] if main else "", topic["id"])
+
+    by_id = {t["id"]: t for t in topics}
+    reply_links = [e for e in _items(raw.get("links"), MAX_MAP_NODES * 3) if isinstance(e, dict)]
+    drawn = {(_slug(e.get("from")), _slug(e.get("to"))) for e in reply_links}
+    needed_links: list[dict] = []
+    for topic in (t for t in topics if "needed_for" in t):
+        mine = [n for n in nodes if n["topic_id"] == topic["id"]]
+        if not mine:
+            same = next((n for n in nodes if not n["topic_id"] and _title_key(n["title"]) == _title_key(topic["title"])), None)
+            mine = [same or topic_node(topic)]
+            mine[0]["topic_id"] = topic["id"]
+        for node in mine:
+            node["origin"] = "standard"
+        for needed in topic["needed_for"]:
+            theirs = [n for n in nodes if n["topic_id"] == needed] or [topic_node(by_id[needed])]
+            if not any((a["id"], b["id"]) in drawn for a in mine for b in theirs):
+                needed_links.append({"from": mine[0]["id"], "to": theirs[0]["id"]})
 
     needs: dict[str, set[str]] = {n["id"]: set() for n in nodes}
     links: list[dict] = []
@@ -592,9 +689,8 @@ def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]
                 stack.extend(needs[at])
         return False
 
-    for entry in _items(raw.get("links"), MAX_MAP_NODES * 3):
-        if not isinstance(entry, dict):
-            continue
+    # The app's links go first, so a reply link pointing the other way is the one left out as a circle.
+    for entry in (*needed_links, *reply_links):
         start, end = _slug(entry.get("from")), _slug(entry.get("to"))
         if start not in ids or end not in ids or start in needs[end]:
             continue
@@ -603,7 +699,7 @@ def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]
             continue
         needs[end].add(start)
         links.append({"from": start, "to": end, "why": _runs(entry.get("why"), ctx, limit=400)})
-    if not links and len(nodes) > 1:
+    if len(links) <= len(needed_links) and len(nodes) > 1:
         ctx.fell_short("The concept map shows no dependencies between its ideas.")
 
     central = central_raw if isinstance(central_raw, dict) else {}
@@ -617,6 +713,7 @@ def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]
             node = next((n for n in nodes if n["latex"] and n["title"].lower() == name), None)
         if node is None:
             topic_id = _slug(central.get("topic_id"))
+            topic_id = renamed.get(topic_id, topic_id)
             node = add("central-formula", _text(central.get("name"), 160) or "Central formula", latex, topic_id)
             needs[node["id"]] = set()
         node["central"] = True
@@ -704,7 +801,9 @@ def validate_cloud_notes(
     if not title:
         raise ValueError("Study notes had no title. Existing notes were kept.")
     overview = _runs(raw.get("overview"), ctx, limit=2000)
-    concept_map = _concept_map(raw.get("map"), raw.get("central_formula"), ctx, topics)
+    related, renamed = _related_topics(raw.get("related"), topic_list["topics"], topics, ctx)
+    in_notes = _before_first_use(topics, related)
+    concept_map = _concept_map(raw.get("map"), raw.get("central_formula"), ctx, in_notes, renamed)
     missing = [
         name for name, present in (("topics", topics), ("overview", overview), ("concept map", concept_map["nodes"])) if not present
     ]
@@ -760,9 +859,9 @@ def validate_cloud_notes(
         "source_note": build_source_note(provider_label, model),
         "timeline_gaps": _uncovered([t["range"] for t in topic_list["topics"]], ctx),
         "map": concept_map,
-        "topics": topics,
-        "formula_sheet": _formula_sheet(topics),
-        "learning_checklist": _checklist(raw.get("learning_checklist"), ctx, topic_ids),
+        "topics": in_notes,
+        "formula_sheet": _formula_sheet(in_notes),
+        "learning_checklist": _checklist(raw.get("learning_checklist"), ctx, [t["id"] for t in in_notes], renamed),
         "reconstructions": reconstructions,
         "reconstructions_enabled": effective_reconstruction,
         "withheld": ctx.withheld,
