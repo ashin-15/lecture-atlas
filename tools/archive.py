@@ -50,6 +50,7 @@ DATA_FILES = (
     "lecture_atlas/samples/math.wav",
     "lecture_atlas/web/app.js",
     "lecture_atlas/web/index.html",
+    "lecture_atlas/web/lecture-atlas.svg",
     "lecture_atlas/web/style.css",
     *KATEX_FILES,
 )
@@ -67,6 +68,7 @@ REQUIRED = (
     "lecture_atlas/speech.lock",
     "lecture_atlas/web/app.js",
     "lecture_atlas/web/index.html",
+    "lecture_atlas/web/lecture-atlas.svg",
     "lecture_atlas/web/style.css",
     *KATEX_FILES,
 )

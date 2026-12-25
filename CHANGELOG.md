@@ -17,6 +17,8 @@ approved.
 
 ### Added
 
+- A Lecture Atlas logo in the app header, as the window icon and at the top of the README. The window now
+  identifies itself as `lecture-atlas`.
 - The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
   the course you are reading starts open.
 - **Edit class…** replaces Rename class and also changes a lecture's course, moving it under that heading

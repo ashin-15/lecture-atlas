@@ -3,6 +3,7 @@ import json
 import secrets
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.parse
 import wave
@@ -17,7 +18,12 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import Gdk, GLib, Gtk, WebKit2
+from gi.repository import GLib
+
+# Must run before Gtk is imported, or GTK names the window "__main__.py" and no launcher entry matches it.
+GLib.set_prgname("lecture-atlas")
+
+from gi.repository import Gdk, Gtk, WebKit2
 
 from .asr import FasterWhisper
 from .cloud_notes import (
@@ -1500,6 +1506,11 @@ class Desktop:
 
 
 def main():
+    try:
+        Gtk.Window.set_default_icon_from_file(str(Path(__file__).parent / "web" / "lecture-atlas.svg"))
+    except GLib.Error as error:
+        # A system without an SVG image loader still gets a working app, only without the icon.
+        print(f"Window icon not set: {error.message}", file=sys.stderr)
     library = Library(Path(GLib.get_user_data_dir()) / "lecture-atlas")
     with serve(library) as url:
         Desktop(library, url)

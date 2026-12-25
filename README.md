@@ -1,3 +1,5 @@
+<img src="lecture_atlas/web/lecture-atlas.svg" alt="Lecture Atlas logo" width="96">
+
 # Lecture Atlas
 
 Read English lectures in class order, search the original words and replay the recording at a passage. This Linux desktop app keeps its library and audio transcription on the device. Optional cloud study notes and concept maps are written by one selected provider (your Claude plan or a Claude API key, or a ChatGPT plan) from approved transcript text only.

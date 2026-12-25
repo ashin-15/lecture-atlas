@@ -28,7 +28,8 @@ svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.6; fill: 
 header, .brand, .tools, #notice, h2, .actions, #player { display: flex; align-items: center; }
 header, #notice { justify-content: space-between; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--rail); }
 .brand { font-size: 18px; font-weight: 660; letter-spacing: -.5px; gap: 10px; white-space: nowrap; }
-.brand svg { width: 26px; height: 26px; color: var(--accent); }
+/* The logo is a filled drawing; undo the outline-icon defaults that the svg rule sets. */
+.brand svg { width: 26px; height: 26px; color: var(--accent); fill: currentColor; stroke: none; stroke-linecap: butt; }
 .badge, .tag, #kicker { text-transform: uppercase; font: 600 11px/1.5 var(--mono); letter-spacing: .07em; }
 .badge { padding: 3px 8px; border-radius: 20px; font-size: 10px; background: var(--tint); color: var(--accent); white-space: nowrap; flex-shrink: 0; }
 .tools { gap: 8px; font-size: 13px; color: var(--muted); }

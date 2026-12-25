@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Lecture Atlas</title>
+  <rect width="128" height="128" rx="28" fill="#7fdcff"/>
+  <path d="M32 96 64 32l32 64M46 72h36" fill="none" stroke="#0a2233" stroke-width="13" stroke-linejoin="round"/>
+  <g fill="#0a2233"><circle cx="64" cy="32" r="20"/><circle cx="31" cy="98" r="16"/><circle cx="97" cy="98" r="16"/></g>
+  <circle cx="64" cy="32" r="10" fill="#fff"/>
+</svg>
