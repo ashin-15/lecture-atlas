@@ -792,6 +792,31 @@ class EquationEvidenceTests(ReplyCase):
             {"type": "paragraph", "text": f"Compare ${sn.DENSITY}$.", "origin": "lecture", "claims": ["c3"]}))
         self.assertNotIn("matched", doc["topics"][0]["meaning"][-1]["text"][1]["math"])
 
+    def test_a_long_derivation_is_checked_against_every_quote_it_cites(self):
+        # Intent: a lecture step whose words are in any quote its block cites is confirmed, and no other step is.
+        # A recorded derivation cited 9 claims with 21 quotes; this one cites more claims than that, one quote each.
+        topics = sn.topic_reply(self.passages)
+        words = self.passages[7]["text"].split()
+        fillers = [sn._claim("statement", f"Part {n}.", {**self.passages[7], "text": " ".join(words[:n])}) for n in range(1, 13)]
+        topics["topics"][1]["claims"][2:2] = fillers
+        cited = [f"c{n}" for n in range(7, 20)]
+
+        # The bare variance would pass as a repeat of topic one's matched formula, so "+ 0" keeps it a formula of its own.
+        def edit(notes):
+            notes["topics"][1]["working"] = [{
+                "type": "derivation", "title": "Normalising", "key_result": True, "origin": "lecture", "claims": cited,
+                "steps": [
+                    {"why": "Not said.", "latex": "c = 2a", "spoken": "c equals two a", "origin": None},
+                    {"why": "Said, but not cited.", "latex": sn.VARIANCE + " + 0", "spoken": sn.VARIANCE_WORDS, "origin": None},
+                    {"why": "Divide by $a$.", "latex": sn.CONSTANT, "spoken": sn.CONSTANT_WORDS, "origin": None},
+                ]}]
+
+        doc, _ = self.validate(edit, topics=topics)
+        derivation = doc["topics"][1]["working"][0]
+        self.assertEqual([s["matched"] for s in derivation["steps"]], [False, False, True])
+        self.assertTrue(derivation["key_result"])
+        self.assertIn(sn.CONSTANT, [f["latex"] for f in doc["formula_sheet"]])
+
     def test_a_repeat_must_match_the_supported_equation_exactly_including_case(self):
         self.assertTrue(self.lecture_formula(sn.MEAN, None)["matched"])
         self.assertFalse(self.lecture_formula(sn.MEAN.replace("p_i", "P_i"), None)["matched"])

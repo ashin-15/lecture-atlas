@@ -292,10 +292,10 @@ def notes_request_text(preview: RedactedPreview, topic_list: dict) -> str:
 def _origin(raw: dict, ctx: _Ctx) -> tuple[str, list[dict]]:
     """(origin, verified sources). A block without an origin is never taken as said in the lecture."""
     sources, seen = [], set()
-    for cid in _items(raw.get("claims"), 12):
+    for cid in _items(raw.get("claims"), MAX_CLAIMS):
         for src in ctx.claims.get(str(cid).strip(), {}).get("sources", []):
             key = (src["passage_id"], src["quote"])
-            if key in seen or len(sources) >= 6:
+            if key in seen:
                 continue
             seen.add(key)
             passage = ctx.by_id[src["passage_id"]]
