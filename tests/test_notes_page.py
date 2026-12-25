@@ -45,6 +45,7 @@ READER = """
     const shown = sel => [...notes.querySelectorAll(sel)].filter(e => e.getClientRects().length);
     const page = {
       katex: notes.querySelectorAll('.katex').length,
+      addedNodes: [...notes.querySelectorAll('.nt-map-node strong')].map(e => e.innerText).filter(t => t.endsWith('(added)')),
       mapKatex: notes.querySelectorAll('.nt-map-node .katex').length,
       unreadable: [...notes.querySelectorAll('.math-source')].map(e => e.textContent),
       text: notes.innerText,
@@ -63,6 +64,7 @@ READER = """
     page.sourcesAfter = shown('.source-btn').map(e => e.innerText);
     notes.querySelector('.sources-toggle').click();
     page.sideMath = $('#concept-map').querySelectorAll('.katex').length;
+    page.sideText = $('#concept-map').textContent;
     return page;
   };
   try {
@@ -140,6 +142,12 @@ class NotesPageTests(unittest.TestCase):
         self.assertGreater(page["sideMath"], 0)
         self.assertTrue(self.seen["mathFont"])
         self.assertEqual([r for r in self.seen["requests"] if urlsplit(r).netloc != urlsplit(self.url).netloc], [])
+
+    def test_only_the_related_node_is_marked_added_and_the_side_map_leaves_it_out(self):
+        page = self.page(self.new)
+        self.assertEqual(page["addedNodes"], [f"{RELATED['title']} (added)"])
+        self.assertNotIn(RELATED["title"], page["sideText"])
+        self.assertIn("Rayleigh quotient lower bound", page["sideText"])
 
     def test_a_formula_katex_cannot_read_stays_readable(self):
         self.assertEqual(self.page(self.new)["unreadable"], [UNREADABLE])

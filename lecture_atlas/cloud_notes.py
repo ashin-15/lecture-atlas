@@ -706,11 +706,14 @@ def _concept_map(raw: object, central_raw: object, ctx: _Ctx, topics: list[dict]
     latex = clean_latex(central.get("latex"))
     if latex:
         key = same_formula_key(latex)
-        node = next((n for n in nodes if n["latex"] and same_formula_key(n["latex"]) == key), None)
+        # A related topic may restate the central formula, so the lecture's own node is looked for first.
+        added = {t["id"] for t in topics if "needed_for" in t}
+        ranked = sorted(nodes, key=lambda n: n["topic_id"] in added)
+        node = next((n for n in ranked if n["latex"] and same_formula_key(n["latex"]) == key), None)
         if node is None:
             # A node may state the same formula with its condition added or left out; its name still says which it is.
             name = plain_text(text_runs(central.get("name"), 160)).lower()
-            node = next((n for n in nodes if n["latex"] and n["title"].lower() == name), None)
+            node = next((n for n in ranked if n["latex"] and n["title"].lower() == name), None)
         if node is None:
             topic_id = _slug(central.get("topic_id"))
             topic_id = renamed.get(topic_id, topic_id)
@@ -860,7 +863,8 @@ def validate_cloud_notes(
         "timeline_gaps": _uncovered([t["range"] for t in topic_list["topics"]], ctx),
         "map": concept_map,
         "topics": in_notes,
-        "formula_sheet": _formula_sheet(in_notes),
+        # The sheet keeps a formula's first copy, so the lecture's topics come before the added ones.
+        "formula_sheet": _formula_sheet([*topics, *related]),
         "learning_checklist": _checklist(raw.get("learning_checklist"), ctx, [t["id"] for t in in_notes], renamed),
         "reconstructions": reconstructions,
         "reconstructions_enabled": effective_reconstruction,

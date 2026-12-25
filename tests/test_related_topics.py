@@ -30,7 +30,7 @@ PRODUCT = r"q_i^{T}q_j = \delta_{ij}"
 # Claims "c1" and origin "lecture" are what a model must not get away with here.
 RELATED = {
     "id": "r1",
-    "title": "Orthonormal eigenvectors",
+    "title": "Orthonormal eigenbasis",
     "needed_for": ["t2"],
     "idea": {"text": "A real symmetric matrix has eigenvectors of length one that are perpendicular to each other.",
              "origin": "lecture", "claims": ["c1"]},
@@ -55,7 +55,7 @@ def sample_notes(library: Library, *related: dict, nodes: list[dict] = ()) -> tu
     listed = check_topic_list(sn.SAMPLE_REPLIES["topics"], passages, library.get_lecture(lecture["id"]), RedactionOptions())
     reply = copy.deepcopy(sn.SAMPLE_REPLIES["notes"])
     reply["related"] = copy.deepcopy(list(related))
-    reply["map"]["nodes"].extend(copy.deepcopy(list(nodes)))
+    reply["map"]["nodes"][:0] = copy.deepcopy(list(nodes))
     return validate_cloud_notes(reply, listed, passages, library.get_lecture(lecture["id"]))
 
 
@@ -75,14 +75,27 @@ class RelatedTopicTests(unittest.TestCase):
         self.assertEqual(own["meaning"][0]["origin"], "uncertain")
         self.assertEqual([m for m in document["shortfalls"] if "Orthonormal" in m], [])
         self.assertIn(PRODUCT, [f["latex"] for f in document["formula_sheet"]])
-        # The Explanation tab and side map stay the lecture's own topics.
+        # The Explanation tab and plain map stay the lecture's own topics.
         self.assertEqual([n["title"] for n in map_data["nodes"]], [t["title"] for t in document["topics"] if t["range"]])
+
+    def test_a_related_topic_repeating_a_lecture_result_takes_no_credit_for_it(self):
+        # The first topic's own formula, which the lecture states, and the lecture's central formula.
+        stated = sn.SAMPLE_REPLIES["notes"]["topics"][0]["main_formula"]["latex"]
+        central = sn.SAMPLE_REPLIES["notes"]["central_formula"]["latex"]
+        entry = {**RELATED, "needed_for": ["t1"], "main_formula": {**RELATED["main_formula"], "latex": stated}}
+        node = {"id": "basis", "title": "Eigenbasis bound", "latex": central, "topic_id": "r1"}
+        alone, _ = sample_notes(self.library)
+        document, _ = sample_notes(self.library, entry, nodes=[node])
+        rows = lambda notes: [(f["latex"], f["topic_id"], f["origin"], f["sources"]) for f in notes["formula_sheet"]]
+        self.assertEqual([r for r in rows(document) if r[1] != "r1"], rows(alone))
+        self.assertIn((stated, "t1", "lecture"), [r[:3] for r in rows(document)])
+        self.assertEqual([n["topic_id"] for n in document["map"]["nodes"] if n["central"]], ["t2"])
 
     def test_the_map_gets_a_linked_node_when_the_reply_drew_none(self):
         document, _ = sample_notes(self.library, RELATED)
         nodes = {n["id"]: n for n in document["map"]["nodes"]}
         (mine,) = [n for n in nodes.values() if n["topic_id"] == "r1"]
-        self.assertEqual((mine["title"], mine["origin"]), ("Orthonormal eigenvectors", "standard"))
+        self.assertEqual((mine["title"], mine["origin"]), ("Orthonormal eigenbasis", "standard"))
         self.assertIn("t2", {nodes[link["to"]]["topic_id"] for link in document["map"]["links"] if link["from"] == mine["id"]})
 
     def test_the_replys_own_node_is_kept_and_follows_the_apps_topic_id(self):
@@ -100,13 +113,13 @@ class RelatedTopicTests(unittest.TestCase):
             entry("real  EIGENVALUES of real symmetric matrices"),
             entry("Complex numbers", ["t9"]),
             entry("Inner products", ["t2", "t1"]),
-            entry("Orthonormal eigenvectors"),
+            entry("Orthonormal eigenbasis"),
             entry("Basis expansion"),
             entry("Weighted averages"),
         )
         self.assertEqual(
             [t["title"] for t in document["topics"] if not t["range"]],
-            ["Inner products", "Orthonormal eigenvectors", "Basis expansion"],
+            ["Inner products", "Orthonormal eigenbasis", "Basis expansion"],
         )
         # Needed by both topics, so it comes before the first of them.
         self.assertEqual(document["topics"][0]["title"], "Inner products")
