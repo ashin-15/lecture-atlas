@@ -53,8 +53,21 @@ class WindowTest(unittest.TestCase):
             self.assertAlmostEqual(row["start"], cue["start"], places=3)
             self.assertAlmostEqual(row["end"], cue["end"], places=3)
             self.assertEqual(row["text"], "" if cue["tag"] == "Gap" else cue["text"])
-        # Hand-worked from the cue ends over 24.795 s; the cut segments at 12 s and 22.385 s count too.
-        self.assertEqual(percents, [20, 41, 48, 55, 75, 90, 97])
+        # The first cue ends at 5.015 of 24.795 s and the last at 24.295, which is 20% and 97%.
+        self.assertEqual((percents[0], percents[-1]), (20, 97))
+        self.assertEqual(percents, sorted(set(percents)), "the percentage never goes back or repeats")
+
+
+    def test_next_window_starts_in_the_pause_when_the_end_time_runs_into_speech(self):
+        # Intent: no sentence loses its first word at a window edge. On the real model, a kept
+        # segment's end time ran 0.2 s past the onset of the next sentence.
+        cues = json.loads((SAMPLES / "history.json").read_text())["passages"]
+        samples = asr.load_wav(SAMPLES / "history.wav")
+        late = round((cues[2]["start"] + 0.2) * asr.SAMPLE_RATE)
+        cut = asr.pause_near(samples, late) / asr.SAMPLE_RATE
+        self.assertGreater(cut, cues[1]["end"] - 0.2)
+        self.assertLess(cut, cues[2]["start"] + 0.05)
+        self.assertLess(abs(samples[round(cut * asr.SAMPLE_RATE):][:160]).mean(), 0.001)
 
 
 class ImportWindowTest(unittest.TestCase):

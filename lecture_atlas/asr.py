@@ -95,6 +95,20 @@ def load_wav(audio: Path, start: int = 0, limit: int | None = None):
     return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
+def pause_near(samples, end: int) -> int:
+    """The quietest instant around frame `end`, the latest one if several are silent.
+
+    Whisper's end times often run a fraction of a second into the next sentence, and a window that
+    starts there loses its first word.
+    """
+    step = SAMPLE_RATE // 20
+    first, last = max(0, end - SAMPLE_RATE * 7 // 10), min(len(samples), end + SAMPLE_RATE * 3 // 10)
+    spots = range(first, last - step + 1, step)
+    if not spots:
+        return end
+    return min(reversed(spots), key=lambda at: abs(samples[at:at + step]).mean()) + step // 2
+
+
 def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[dict]:
     from faster_whisper import WhisperModel
 
@@ -121,7 +135,7 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
                 shown = percent
                 progress(percent)
         # A window can end mid-sentence, so its last segment is heard again from the next window,
-        # which starts where the last kept one ended.
+        # which starts at the pause where the last kept one ended.
         resume = length
         if not final and found:
             if len(found) > 1:
@@ -129,14 +143,15 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
                 resume = found[-1].end
             elif found[0].start > 0:
                 resume = found.pop().start
-        rows += [
-            {"start": offset + s.start, "end": offset + s.end, "text": s.text, "avg_logprob": s.avg_logprob}
-            for s in found
-        ]
+        for s in found:
+            # A window that starts in a pause can time its first words before the last kept end.
+            begins = max(offset + s.start, rows[-1]["end"] if rows else 0.0)
+            rows.append({"start": begins, "end": max(offset + s.end, begins), "text": s.text,
+                         "avg_logprob": s.avg_logprob})
         if final:
             return rows
-        # A kept end can round past the window, or to nothing; either way the next window must move on.
-        step = round(min(resume, length) * SAMPLE_RATE)
+        step = len(samples) if resume >= length else pause_near(samples, round(resume * SAMPLE_RATE))
+        # A segment can end at nothing; the next window must still move on.
         start += step if step > 0 else len(samples)
 
 
