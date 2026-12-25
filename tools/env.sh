@@ -17,6 +17,6 @@ clean() {
         "$@"
 }
 # A private session bus keeps every keyring and account service of the real login out of reach.
-gui() { clean xvfb-run -a dbus-run-session -- "$@"; }
+gui() { clean python3 "$root/tools/reap.py" xvfb-run -a dbus-run-session -- "$@"; }
 release() { clean python3 "$root/tools/release.py" "$@"; }
 step() { printf '\n== %s\n' "$1"; shift; "$@"; }

@@ -35,6 +35,17 @@ spec.loader.exec_module(inst)
 
 STANDIN = ROOT / "tests/standin/gh_installer"
 CACHYOS_OS_RELEASE = 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAME="CachyOS"\n'
+# The book icon exactly as the 0.2.0 installer wrote it.
+ICON_0_2_0 = """<?xml version="1.0" encoding="UTF-8"?>
+<!-- lecture-atlas managed file -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect width="128" height="128" rx="24" fill="#24324a"/>
+  <path d="M24 30h34a10 10 0 0 1 6 2v68a10 10 0 0 0-6-2H24z" fill="#f2efe6"/>
+  <path d="M104 30H70a10 10 0 0 0-6 2v68a10 10 0 0 1 6-2h34z" fill="#d9d3c1"/>
+  <circle cx="64" cy="22" r="7" fill="#e0a43a"/>
+</svg>
+"""
+LOGO = (ROOT / "lecture_atlas/web/lecture-atlas.svg").read_text()
 UBUNTU_OS_RELEASE = 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\n'
 
 
@@ -263,10 +274,45 @@ class IntegrationTests(InstallerCase):
         self.assertEqual(subprocess.run(["sh", "-n", str(launcher)]).returncode, 0)
         self.assertIn(f'Exec="{launcher}"', entry.read_text())
         self.assertIn(f"Icon={icon}", entry.read_text())
-        self.assertIn("<svg", icon.read_text())
+        self.assertTrue(icon.read_text().endswith(LOGO), "the launcher icon is the release's own logo")
+        # A desktop matches the open window to this entry by the name the installed app gives it.
+        window = subprocess.run([sys.executable, "-c", "import lecture_atlas.__main__\n"
+                                 "from gi.repository import GLib\nprint(GLib.get_prgname())"],
+                                env={**self.env, "PYTHONPATH": str(self.opt / "current"), "PYTHONDONTWRITEBYTECODE": "1"},
+                                capture_output=True, text=True, check=True)
+        self.assertIn(f"StartupWMClass={window.stdout.strip()}\n", entry.read_text())
         self.assertIn("is not on your PATH", result.stdout)
         self.assertTrue((self.opt / "install.py").is_file())
         self.assertEqual(sorted(p.name for p in (self.opt / "versions/0.1.0").rglob("*") if p.name == "__pycache__"), [])
+
+    def test_updating_from_the_0_2_0_icon_installs_the_logo_and_uninstall_removes_it(self):
+        self.publish("0.1.0")
+        self.install()
+        icon = self.library.parent / "icons/hicolor/scalable/apps/lecture-atlas.svg"
+        # What a 0.2.0 install left behind: its icon, recorded by digest in the state file.
+        icon.write_text(ICON_0_2_0)
+        state = json.loads((self.opt / "state.json").read_text())
+        state["files"]["icon"] = hashlib.sha256(ICON_0_2_0.encode()).hexdigest()
+        (self.opt / "state.json").write_text(json.dumps(state))
+        self.publish("0.2.0")
+        self.install()
+        self.assertTrue(icon.read_text().endswith(LOGO))
+        self.install("--uninstall")
+        self.assertFalse(icon.exists())
+
+    def test_never_overwrites_or_removes_an_icon_it_did_not_write(self):
+        self.publish("0.1.0")
+        icon = self.library.parent / "icons/hicolor/scalable/apps/lecture-atlas.svg"
+        icon.parent.mkdir(parents=True)
+        icon.write_text("<svg><!-- mine --></svg>")
+        self.refused(text="was not created by this installer")
+        self.assertEqual(icon.read_text(), "<svg><!-- mine --></svg>")
+        icon.unlink()
+        self.install()
+        icon.write_text("<svg><!-- mine --></svg>")
+        result = self.install("--uninstall")
+        self.assertEqual(icon.read_text(), "<svg><!-- mine --></svg>")
+        self.assertIn(str(icon), result.stdout)
 
     def test_launcher_names_the_interpreter_as_invoked_not_its_versioned_target(self):
         # A system Python minor upgrade removes python3.N; the launcher must keep working.

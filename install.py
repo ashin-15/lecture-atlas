@@ -104,15 +104,6 @@ def secret():
         return False
 print(json.dumps({"ffmpeg": bool(shutil.which("ffmpeg")), "cryptography": has("cryptography"), "secret": secret()}))
 '''
-ICON = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!-- {MARK} -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect width="128" height="128" rx="24" fill="#24324a"/>
-  <path d="M24 30h34a10 10 0 0 1 6 2v68a10 10 0 0 0-6-2H24z" fill="#f2efe6"/>
-  <path d="M104 30H70a10 10 0 0 0-6 2v68a10 10 0 0 1 6-2h34z" fill="#d9d3c1"/>
-  <circle cx="64" cy="22" r="7" fill="#e0a43a"/>
-</svg>
-"""
 
 
 class Failure(Exception):
@@ -553,8 +544,17 @@ Exec="{exe}"
 Icon={layout.icon}
 Terminal=false
 Categories=Education;
+StartupWMClass={NAME}
 X-LectureAtlas-Managed=true
 """
+
+
+def icon_text(layout: Layout) -> str | None:
+    """The installed release's own logo, marked as ours; None for a release from before the logo."""
+    logo = layout.current / "lecture_atlas/web/lecture-atlas.svg"
+    if not logo.is_file():
+        return None
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<!-- {MARK} -->\n{logo.read_text(encoding="utf-8")}'
 
 
 def check_owned(path: Path):
@@ -612,7 +612,9 @@ def integrate(layout: Layout, python: str):
     files = state.get("files", {})
     files["launcher"] = write_owned(layout.launcher, launcher_text(layout, python), 0o755)
     files["desktop"] = write_owned(layout.desktop, desktop_text(layout), 0o644)
-    files["icon"] = write_owned(layout.icon, ICON, 0o644)
+    icon = icon_text(layout)
+    if icon:
+        files["icon"] = write_owned(layout.icon, icon, 0o644)
     write_state(layout, {**state, "python": python, "files": files, "version": layout.installed()})
     if str(layout.bin) not in layout.path.split(":"):
         say(f"Note: {layout.bin} is not on your PATH, so `lecture-atlas` will not run from a terminal until you "

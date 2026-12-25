@@ -23,6 +23,7 @@ approved.
 
 - A Lecture Atlas logo in the app header, as the window icon and at the top of the README. The window now
   identifies itself as `lecture-atlas`.
+- The installed app's menu entry shows the new logo in place of the book, and the open window is matched to it.
 - Starting the app again brings the open window forward instead of opening a second copy on the same
   library. Some desktops only mark the window as wanting attention.
 - The app reopens on the lecture you read last, at its playback position, instead of the oldest one.
