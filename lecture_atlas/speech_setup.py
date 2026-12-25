@@ -27,8 +27,8 @@ HERE = Path(__file__).resolve().parent
 LOCK = HERE / "speech.lock"
 REPO = "Systran/faster-whisper-base.en"
 REVISION = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
-HOSTS = frozenset({"files.pythonhosted.org", "huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co",
-                   "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co"})
+HOSTS = frozenset({"files.pythonhosted.org", "huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.hf.co",
+                   "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co"})
 # name -> (size, sha256). The sizes sum to the 147,769,510 bytes shown before consent.
 FILES = {
     "config.json": (2227, "f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb"),

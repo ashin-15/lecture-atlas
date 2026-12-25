@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,7 +60,7 @@ def alive(pid: int) -> bool:
     try:
         # A killed grandchild can linger as a zombie until its new parent reaps it.
         return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gone before the read, or between opening and reading
         return False
 
 
@@ -160,6 +161,7 @@ class SetupMessages(Setup):
                 self.send(desktop, "speech_setup")
                 until(lambda: (self.root / "child.pid").is_file() and (self.root / "child.pid").read_text(), "setup")
                 child = int((self.root / "child.pid").read_text())
+                self.addCleanup(lambda pid=child: alive(pid) and os.kill(pid, signal.SIGKILL))
                 if how == "close":
                     desktop._signin_lock = threading.Lock()
                     desktop._pending_signin = desktop.import_thread = None
@@ -180,7 +182,7 @@ class SetupMessages(Setup):
         with mock.patch.dict(os.environ, {"UV_INDEX_URL": "https://mirror.example", "HTTPS_PROXY": "http://proxy:3"}):
             app.SetupJob([sys.executable, str(self.standin)]).run(lambda progress: None)
         env = json.loads(seen.read_text())
-        self.assertNotIn("UV_INDEX_URL", env)
+        self.assertNotIn("UV_INDEX_URL", sorted(env))  # names only: a failure must not print values
         self.assertEqual((env["UV_NO_CONFIG"], env["HTTPS_PROXY"]), ("1", "http://proxy:3"))
 
     def test_setup_stops_when_the_app_that_started_it_is_gone(self):
