@@ -1175,6 +1175,11 @@ function appendReconstructions(secEl, sec) {
   });
 }
 
+// Ids of the related topics, which the model added and the lecture never taught. Only they say what needs them.
+function relatedIds(topics) {
+  return new Set((topics || []).filter(t => t.needed_for).map(t => t.id));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Every saved release of the notes becomes one shape here, so old notes open in the current look.
 // ---------------------------------------------------------------------------------------------------------------
@@ -1184,6 +1189,7 @@ function viewV3(doc) {
     ...doc,
     topics: doc.topics.map(t => ({
       ...t,
+      neededBy: t.needed_for?.map(id => doc.topics.find(other => other.id === id)),
       blocks: [
         ...(t.idea ? [{ type: 'idea', ...t.idea }] : []),
         ...(t.main_formula ? [t.main_formula] : []),
@@ -1356,6 +1362,7 @@ function drawMapLinks(canvas, links) {
 function renderNotesMap(view) {
   const { nodes, links } = view.map;
   const wrap = element('div', null, 'nt-map');
+  const added = relatedIds(view.topics);
   if (nodes.length) {
     const canvas = element('div', null, 'nt-map-canvas' + (links.length ? '' : ' unlinked'));
     const svg = document.createElementNS(SVG_NS, 'svg');
@@ -1371,7 +1378,9 @@ function renderNotesMap(view) {
           cell.onclick = () => openNotesSection(node.topic_id);
         }
         cell.dataset.node = node.id;
-        cell.append(appendTitle(element('strong'), node));
+        const name = appendTitle(element('strong'), node);
+        if (added.has(node.topic_id)) name.append(element('span', ' (added)', 'nt-muted'));
+        cell.append(name);
         if (node.subtitle) cell.append(element('span', node.subtitle, 'nt-map-sub'));
         if (node.latex) cell.append(drawMath(node.latex, node));
         line.append(cell);
@@ -1413,7 +1422,16 @@ function renderTopic(topic) {
   h.tabIndex = -1;
   head.append(h);
   if (topic.range) head.append(rangeButton(topic.range, `notes-when-${topic.id}`, origin));
-  el.append(head, ...groupByOrigin(topicPieces(topic.blocks, topic.id, origin)));
+  el.append(head);
+  if (topic.neededBy) {
+    const line = element('p', 'Needed for: ', 'nt-conditions');
+    topic.neededBy.forEach((other, i) => {
+      if (i) line.append(', ');
+      appendTitle(line, other);
+    });
+    el.append(line);
+  }
+  el.append(...groupByOrigin(topicPieces(topic.blocks, topic.id, origin)));
   appendReconstructions(el, topic);
   return el;
 }
@@ -1676,7 +1694,12 @@ function renderConceptMap() {
   const doc = currentNotes?.document;
   // A plain map made after the notes is the newer one, so it is shown instead.
   if (doc?.version === 3 && currentNotes.consent_sha256 === currentMap.consent_sha256) {
-    container.replaceChildren(...renderDependencyList(doc.map));
+    // The side map stays the lecture's own topics.
+    const added = relatedIds(doc.topics);
+    const nodes = doc.map.nodes.filter(n => !added.has(n.topic_id));
+    const kept = new Set(nodes.map(n => n.id));
+    const links = doc.map.links.filter(l => kept.has(l.from) && kept.has(l.to));
+    container.replaceChildren(...renderDependencyList({ nodes, links }));
     return;
   }
   const topics = doc ? [...(doc.topics || doc.sections || [])] : [];

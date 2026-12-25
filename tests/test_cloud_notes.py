@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import synthetic_notes as sn
 
+from lecture_atlas import redaction
 from lecture_atlas.cloud_notes import (
     MAX_OUTGOING_CHARS,
     _sample_library,
@@ -303,7 +304,7 @@ class ConsentTests(CloudNotesCase):
         # Intent: "Consent, preview and cost must stay true for two requests."
         self.connect_claude()
         shown = self.approve("claude_api", "claude_api", CLAUDE_MODEL).to_dict()
-        self.assertIn("teach this lecture's material to a student who missed it", shown["follow_up_instructions"])
+        self.assertEqual(shown["follow_up_instructions"], redaction.NOTES_INSTRUCTIONS)
         self.assertTrue(shown["estimated_cost"].startswith("Two requests."))
         with StandIn(claude_reply=self.reply) as stand_in, \
                 mock.patch("lecture_atlas.redaction.NOTES_INSTRUCTIONS", "Something nobody reviewed."):
