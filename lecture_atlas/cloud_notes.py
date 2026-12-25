@@ -11,7 +11,7 @@ import json
 import re
 import tempfile
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .latex import clean_latex, plain_text, same_formula_key, states_relation, text_runs
@@ -68,6 +68,23 @@ _NARRATION = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bcf)[.!?]\s+(?=[A-Z])")
+
+
+@dataclass(frozen=True)
+class FirstReply:
+    """A checked topic list whose notes are not saved yet. It stays in memory only."""
+
+    approval: str
+    # A custom term the transcript lacks leaves the digest alone, yet the list still has to be checked against it.
+    options: RedactionOptions
+    topic_list: dict
+    usage: list[dict]
+
+
+def held_reply(kept: dict[int, FirstReply], preview: RedactedPreview, options: RedactionOptions) -> FirstReply | None:
+    """The first reply a retry of exactly this approval can reuse, so only the second request is sent."""
+    reply = kept.get(preview.lecture_id)
+    return reply if reply and reply.approval == preview.sha256 and reply.options == options else None
 
 
 def follow_up_bytes(preview: RedactedPreview) -> int:
@@ -894,8 +911,9 @@ def _dispatch(
     claude_base_url: str | None,
     cancel_event,
     progress_callback,
+    kept: dict[int, FirstReply] | None = None,
 ) -> tuple[dict, dict, str]:
-    """Cap check for both requests, then the two sends, each checked. Returns (document, map data, model that replied).
+    """Cap check for both requests, then the sends still needed, each checked. Returns (document, map data, model that replied).
 
     Shared by real notes and the sample test; saves nothing.
     """
@@ -911,7 +929,9 @@ def _dispatch(
         if progress_callback:
             progress_callback({"status": status, "message": message})
 
-    billed: list[dict] = []
+    held = held_reply(kept, preview, options) if kept is not None else None
+    # The saved spend covers the reused first request too.
+    billed: list[dict] = list(held.usage) if held else []
 
     def send(request: RedactedPreview) -> tuple[dict, str]:
         raw, usage, replied = send_approved_text(
@@ -927,12 +947,19 @@ def _dispatch(
             billed.append(usage)
         return raw, replied
 
-    progress("sending", f"Request 1 of 2: {account.label} is listing the topics, times and claims…")
-    raw_topics, _ = send(preview)
-    _check_cancel(cancel_event, "Cancelled after the first request. The second was not sent. Existing notes were kept.")
-    progress("checking", "Checking every quote and time against the transcript…")
-    topic_list = check_topic_list(raw_topics, passages, lecture, options)
-    second = replace(preview, outgoing_text=notes_request_text(preview, topic_list))
+    if held:
+        topic_list = held.topic_list
+        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list))
+    else:
+        progress("sending", f"Request 1 of 2: {account.label} is listing the topics, times and claims…")
+        raw_topics, _ = send(preview)
+        _check_cancel(cancel_event, "Cancelled after the first request. The second was not sent. Existing notes were kept.")
+        progress("checking", "Checking every quote and time against the transcript…")
+        topic_list = check_topic_list(raw_topics, passages, lecture, options)
+        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list))
+        # Only a list that fits the second request is kept, or every retry would fail on it again.
+        if kept is not None:
+            kept[preview.lecture_id] = FirstReply(preview.sha256, options, topic_list, list(billed))
     progress("sending", f"Request 2 of 2: {account.label} is writing the notes from that list…")
     raw_notes, replied = send(second)
     _check_cancel(cancel_event, "Cancelled after both requests were sent. Existing notes were kept.")
@@ -982,8 +1009,12 @@ def run_cloud_notes(
     claude_base_url: str | None = None,
     cancel_event=None,
     progress_callback=None,
+    kept: dict[int, FirstReply] | None = None,
 ) -> dict:
-    """Two approved sends to the one selected provider. Any failure keeps the previous notes and sends nothing else."""
+    """Two approved sends to the one selected provider. Any failure keeps the previous notes and sends nothing else.
+
+    With ``kept``, the checked first reply stays there until notes are saved, and the same approval sends only request 2.
+    """
     lecture = library.get_lecture(lecture_id)
     if not lecture:
         raise ValueError("Lecture not found.")
@@ -1037,6 +1068,7 @@ def run_cloud_notes(
         claude_base_url=claude_base_url,
         cancel_event=cancel_event,
         progress_callback=progress_callback,
+        kept=kept,
     )
     _check_cancel(cancel_event, "Cancelled before saving. Existing notes were kept.")
     vault.clear_error(account.id)
@@ -1048,7 +1080,7 @@ def run_cloud_notes(
         "complete": True,
         "transcript_only": True,
     }
-    return library.save_study_notes(
+    saved = library.save_study_notes(
         lecture_id,
         mode=NOTES_MODE,
         provider=account.provider,
@@ -1058,6 +1090,9 @@ def run_cloud_notes(
         coverage=coverage,
         map_data=map_data,
     )
+    if kept is not None:
+        kept.pop(lecture_id, None)
+    return saved
 
 
 @contextmanager

@@ -22,6 +22,11 @@ approved.
 - Starting the app again brings the open window forward instead of opening a second copy on the same
   library. Some desktops only mark the window as wanting attention.
 - The app reopens on the lecture you read last, at its playback position, instead of the oldest one.
+- Study notes whose second request fails or is cancelled can be retried without sending the first again:
+  approving exactly the same text, provider, model and redactions sends only the second request, until
+  notes are saved or the app closes.
+- The first study notes request no longer lists clock times, which the app never read back, so it is
+  shorter.
 - The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
   the course you are reading starts open.
 - **Edit class…** replaces Rename class and also changes a lecture's course, moving it under that heading

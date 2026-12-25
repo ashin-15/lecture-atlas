@@ -27,6 +27,7 @@ let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, ret
 const hiddenReconstructions = new Set();
 let previewRequest = 0, consentPreview = null, consentBinding = null;
 let notesPreviewRequest = 0, notesPreview = null, notesBinding = null, activeNotesRequest = null;
+let notesPreviewMessage = null;
 let mapRequest = 0, activeModelRequest = null;
 let deleteBusy = false, deleteTarget = null, activeDeleteRequest = null, deleteRequestSeq = 0, deleteReturnFocusId = '';
 let renameBusy = false, renameTarget = null, activeRenameRequest = null, renameRequestSeq = 0, renameReturnFocusId = '';
@@ -1933,6 +1934,13 @@ function updateNotesApproveButton() {
   $('#approve-notes').disabled = !ready || !$('#confirm-notes-sharing').checked;
 }
 
+// A held first reply means the same approval sends only request 2.
+function showFirstReplyKept(kept) {
+  $('#notes-first-kept').hidden = !kept;
+  $('#notes-two-requests').hidden = kept;
+  $('#notes-first-title').textContent = kept ? 'Request 1: already sent, not sent again' : 'Request 1: instructions and transcript';
+}
+
 function requestNotesPreview() {
   if (!chapter) return;
   const acct = selectedAccount();
@@ -1946,6 +1954,7 @@ function requestNotesPreview() {
   $('#notes-cap-row').hidden = !(usable && acct.provider === 'claude_api');
   $('#reconstruction-gate').hidden = !usable;
   dialogFeedback('#notes-feedback', '');
+  showFirstReplyKept(false);
   if (!usable) {
     notesBinding = null;
     $('#notes-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
@@ -1975,7 +1984,7 @@ function requestNotesPreview() {
     replaceWarn.hidden = true;
   }
   updateNotesApproveButton();
-  send({
+  notesPreviewMessage = {
     action: 'preview_notes_consent',
     lecture: chapter.id,
     options: notesRedactionOptions(),
@@ -1985,7 +1994,8 @@ function requestNotesPreview() {
     model: acct.model || '',
     include_reconstruction: includeReconstruction,
     max_cost_usd: capValue('#notes-cap'),
-  });
+  };
+  send(notesPreviewMessage);
 }
 
 function openNotesConsentDialog() {
@@ -2728,6 +2738,7 @@ window.receive = message => {
     const totalRedacted = Object.values(notesPreview.redacted_counts || {}).reduce((a, b) => a + b, 0);
     $('#notes-preview-stats').textContent = `${notesPreview.passage_count} passages · ${notesPreview.char_count} chars · ${totalRedacted} redacted`;
     $('#notes-preview-digest').textContent = `sha256: ${notesPreview.sha256.slice(0, 16)}…`;
+    showFirstReplyKept(Boolean(notesPreview.first_reply_kept));
     $('#notes-consent-preview').textContent = notesPreview.outgoing_text;
     $('#notes-second-preview').textContent = `${notesPreview.follow_up_instructions}\n\n[The checked list of topics, times, claims and short quotes from the first reply goes here.]`;
     $('#notes-cost-retention').textContent = [notesPreview.estimated_cost, notesPreview.retention_note].filter(Boolean).join(' ');
@@ -2763,6 +2774,10 @@ window.receive = message => {
     $('#notes-progress-bar').hidden = true;
     if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
     else notice(message.value, true);
+    // Asked again, keeping the error and the ticked box, to learn whether the first reply was held.
+    if (notesConsentDialog.open && notesBinding && notesBinding.lecture === message.lecture) {
+      send({ ...notesPreviewMessage, request_id: ++notesPreviewRequest });
+    }
     updateNotesApproveButton();
   } else if (message.event === 'checklist_updated') {
     if (message.lecture === chapter?.id && message.value && chapters.some(c => c.id === message.lecture)) {

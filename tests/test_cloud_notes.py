@@ -300,6 +300,12 @@ class ConsentTests(CloudNotesCase):
                 self.run_claude(stand_in, sharing_confirmed=False)
             self.assertEqual(stand_in.requests, [])
 
+    def test_the_first_notes_request_lists_passages_without_clock_times(self):
+        # Intent: "Request 1 also drops clock ranges, which the app never reads back."
+        sent = self.approve("claude_api", "claude_api", CLAUDE_MODEL).outgoing_text
+        lines = sent.partition("\n\nLECTURE PASSAGES:\n")[2].split("\n")
+        self.assertEqual(lines, [f"[p:{p['id']}] [{p['tag']}] {p['text']}" for p in self.passages])
+
     def test_the_review_holds_both_requests_and_one_yes_covers_no_other_instructions(self):
         # Intent: "Consent, preview and cost must stay true for two requests."
         self.connect_claude()
@@ -712,6 +718,41 @@ class IncompleteAndCancelledRunTests(CloudNotesCase):
             self.assertEqual(len(stand_in.sends()), 2)
         self.assert_previous_records_untouched()
 
+    def test_retrying_the_same_approval_after_a_failed_second_request_sends_only_that_request(self):
+        # Intent: "When the second notes request fails, retrying with the identical approval sends only the second
+        # request"; "the checked topic list is kept in memory until notes are saved."
+        kept = {}
+        with StandIn(claude_reply=sn.two_requests(sn.topic_reply(self.passages), {"title": "Partial"})) as stand_in:
+            with self.assertRaisesRegex(ValueError, "Existing notes were kept"):
+                self.run_claude(stand_in, kept=kept)
+            failed = stand_in.sends()[1]["body"]["messages"][0]["content"]
+        with StandIn(claude_reply=self.reply) as stand_in:
+            saved = self.run_claude(stand_in, kept=kept)
+            (retried,) = stand_in.sends()
+            self.assertEqual(retried["body"]["messages"][0]["content"], failed)
+            stand_in.requests.clear()
+            self.run_claude(stand_in, kept=kept)
+            self.assertEqual(len(stand_in.sends()), 2, "saved notes leave nothing held")
+        # Each stand-in reply bills the same, so the retried notes count the first request like any two-request run.
+        self.assertEqual(saved["document"]["usage"], self.first["document"]["usage"])
+
+    def test_a_different_approval_sends_the_transcript_again(self):
+        # Intent: the first reply is reused only for "the identical approval". A custom term the transcript lacks
+        # leaves the outgoing text alone, but the held list was never checked against it.
+        for change in ({"redaction_options": {"custom_terms": "Zebedee"}}, {"include_reconstruction": True}):
+            with self.subTest(change=change):
+                kept = {}
+                with StandIn(claude_reply=sn.two_requests(sn.topic_reply(self.passages), {"title": "Partial"})) as stand_in:
+                    with self.assertRaises(ValueError):
+                        self.run_claude(stand_in, kept=kept)
+                with StandIn(claude_reply=self.reply) as stand_in:
+                    approved = self.approve(
+                        "claude_api", "claude_api", CLAUDE_MODEL,
+                        include_reconstruction=change.get("include_reconstruction", False),
+                    )
+                    self.run_claude(stand_in, kept=kept, approved_sha256=approved.sha256, **change)
+                    self.assertEqual(len(stand_in.sends()), 2)
+
     def test_cancelling_before_the_request_or_before_saving_keeps_everything(self):
         stopped = threading.Event()
         stopped.set()
@@ -911,6 +952,7 @@ class DesktopJourneyTests(CloudNotesCase):
         self.desktop.selection_epoch = 0
         self.desktop.notes_busy = False
         self.desktop._notes_cancel = threading.Event()
+        self.desktop.first_replies = {}
         self.desktop.notify = lambda event, value=None, **details: self.events.append((event, value, details))
         self.desktop._idle_notify = self.desktop.notify
 

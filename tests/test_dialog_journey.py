@@ -2,6 +2,8 @@
 
 Intent: the spending cap a person sees and edits is the one that reaches the app, an unusable cap sends
 nothing, the cap's label and field sit on their own line below the redaction field (a layout bug fix),
+after a failed second request the dialog says a retry sends only that one (the person's words: "retrying with
+the identical approval sends only the second request, and the dialog says so"),
 and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
@@ -116,6 +118,19 @@ DRIVER = """
     $('#confirm-notes-sharing').checked = true;
     $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
     await wait(() => !$('#approve-notes').disabled, 'the approve button');
+    const retryNote = () => [!$('#notes-first-kept').hidden, $('#notes-two-requests').hidden, $('#notes-first-title').textContent];
+    await note('before_failure', retryNote());
+    $('#approve-notes').click();
+    await wait(() => !$('#notes-first-kept').hidden, 'the retry note');
+    await note('after_failure', [...retryNote(), $('#notes-feedback').classList.contains('error') && !$('#notes-feedback').hidden]);
+    $('#cancel-notes-consent').click();
+    await reopenConsent();
+    await note('reopened', retryNote());
+    type($('#notes-cap'), '2.5');
+    await wait(() => previewShown(), 'the preview for the edited cap again');
+    $('#confirm-notes-sharing').checked = true;
+    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
+    await wait(() => !$('#approve-notes').disabled, 'the retry button');
     $('#approve-notes').click();
     await wait(() => !notesConsentDialog.open && currentNotes && currentNotes.provider === 'claude_api', 'the Claude notes');
 
@@ -159,7 +174,14 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         library = Library(root / "lib")
         lecture_id, passages = sn.build_lecture(library)
-        reply = sn.full_reply(passages)
+        full = sn.full_reply(passages)
+        unusable = [{"title": "Partial"}]
+
+        def reply(body):
+            answer = full(body)
+            # Only the lecture's first answer to request 2 fails.
+            return unusable.pop() if "main_topic" not in answer and unusable else answer
+
         marker = passages[0]["text"]
         lecture_words = passages[1]["text"]
 
@@ -187,6 +209,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             library=library, vault=vault, pending=None, job=None, import_thread=None, map_busy=False, notes_busy=False,
             delete_busy=False, rename_busy=False, login_busy=False, disconnect_busy=False, _closing=False,
             _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={},
+            first_replies={},
             _critical_threads=set(),
         ).items():
             setattr(desktop, name, value)
@@ -291,12 +314,18 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
 
             self.assertEqual({m["action"] for m in sent} - JOURNEY_ACTIONS, set())
             caps = [m["max_cost_usd"] for m in sent if m["action"] == "preview_notes_consent"]
-            self.assertEqual(caps, ["3", "0", "0", "2.5", ""])
-            self.assertEqual([m["max_cost_usd"] for m in sent if m["action"] == "run_study_notes"], ["2.5", ""])
+            # After the failure the app asks again, then for the reopened dialog and the retyped cap.
+            self.assertEqual(caps, ["3", "0", "0", "2.5", "2.5", "2.5", "2.5", ""])
+            self.assertEqual([m["max_cost_usd"] for m in sent if m["action"] == "run_study_notes"], ["2.5", "2.5", ""])
 
-            # Two for the sample test, then two for the lecture.
-            self.assertEqual([r["headers"]["x-api-key"] for r in claude.sends()], [cloud.CLAUDE_KEY] * 4)
-            self.assertEqual([marker in json.dumps(r["body"]) for r in claude.sends()], [False, False, True, False])
+            held = [True, True, "Request 1: already sent, not sent again"]
+            self.assertEqual(logged["before_failure"], [False, False, "Request 1: instructions and transcript"])
+            self.assertEqual(logged["after_failure"], [*held, True])
+            self.assertEqual(logged["reopened"], held)
+
+            # Two for the sample test, two for the lecture's failed run, then its second request alone.
+            self.assertEqual([r["headers"]["x-api-key"] for r in claude.sends()], [cloud.CLAUDE_KEY] * 5)
+            self.assertEqual([marker in json.dumps(r["body"]) for r in claude.sends()], [False, False, True, False, False])
             self.assertEqual(len(gpt.sends()), 2)
             self.assertEqual(gpt.sends()[0]["body"]["input"][0]["content"].count(marker), 1)
             self.assertEqual(library.study_notes(lecture_id)["provider"], "chatgpt_plan")

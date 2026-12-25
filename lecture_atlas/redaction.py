@@ -359,13 +359,13 @@ def build_preview(
             label=row.get("label", ""),
         )
         redacted_rows.append(item)
-        clock = (
-            f"{format_clock(item.start)}-{format_clock(item.end)}"
-            if item.start is not None
-            else "untimed"
-        )
+        # Study notes take their times from passage ids, so their request carries no clocks.
+        clock = ""
+        if effective_mode != NOTES_MODE:
+            span = f"{format_clock(item.start)}-{format_clock(item.end)}" if item.start is not None else "untimed"
+            clock = f" | {span}"
         tag_part = f" [{item.tag}]" if item.tag else ""
-        formatted_lines.append(f"[p:{item.passage_id} | {clock}]{tag_part} {item.text}")
+        formatted_lines.append(f"[p:{item.passage_id}{clock}]{tag_part} {item.text}")
 
     follow_up = ""
     if effective_mode == NOTES_MODE:

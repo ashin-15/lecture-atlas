@@ -28,6 +28,7 @@ from gi.repository import Gdk, Gtk, WebKit2
 from .asr import FasterWhisper
 from .cloud_notes import (
     NOTES_PROVIDERS,
+    held_reply,
     notes_estimate,
     prepare_cloud_notes_preview,
     prepare_sample_test,
@@ -51,6 +52,7 @@ from .providers import (
     make_pkce_pair,
     provider_info,
 )
+from .redaction import RedactionOptions
 from .server import serve
 from .vault import AccountMeta, AccountVault, kept_model, scrub_secrets
 
@@ -191,6 +193,8 @@ class Desktop:
         self._pending_signin: dict | None = None
         self._clipboard_owner = _NonPersistentClipboardOwner()
         self.selection_epoch = 0
+        # Checked first replies of notes not saved yet, by lecture. Never written to disk.
+        self.first_replies: dict = {}
         self._disconnect_epochs: dict[str, int] = {}
         self._account_executor = ThreadPoolExecutor(max_workers=1)
         self._critical_threads: set[Thread] = set()
@@ -1350,6 +1354,8 @@ class Desktop:
             )
             payload = preview.to_dict()
             payload["request_id"] = message.get("request_id")
+            options = RedactionOptions.from_dict(message.get("options"))
+            payload["first_reply_kept"] = held_reply(self.first_replies, preview, options) is not None
             self.notify("notes_consent_preview", payload)
         except (ValueError, TypeError, sqlite3.Error, OSError) as error:
             self.notify("notes_consent_error", scrub_secrets(str(error)))
@@ -1379,6 +1385,7 @@ class Desktop:
                 claude_base_url=self.claude_base_url,
                 cancel_event=self._notes_cancel,
                 progress_callback=on_progress,
+                kept=self.first_replies,
             )
             concept_map = self.library.concept_map(lecture_id)
             self._idle_notify(

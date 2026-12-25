@@ -207,6 +207,7 @@
     <h1>Write study notes and map</h1>
     <p id="notes-dest"></p>
     <p id="notes-feedback" class="dialog-feedback" hidden></p>
+    <p id="notes-first-kept" class="request-note" hidden><strong>Approving now sends only request 2.</strong> The list from the first reply is still held, so the transcript is not sent again. The cost line below still counts both requests.</p>
     <button type="button" id="notes-open-accounts" hidden>Open AI accounts</button>
     <div class="redaction-controls">
       <label class="check"><input type="checkbox" id="nred-qa" checked> Redact Q&amp;A / student lines</label>
@@ -226,8 +227,8 @@
       <span id="notes-preview-digest" class="mono"></span>
     </div>
     <p id="notes-cost-retention" class="muted-small"></p>
-    <p class="request-note"><strong>Two requests go to this account.</strong> The first turns the transcript into a list of topics, times and claims. The second writes the notes from that list.</p>
-    <h2 class="request-title">Request 1: instructions and transcript</h2>
+    <p id="notes-two-requests" class="request-note"><strong>Two requests go to this account.</strong> The first turns the transcript into a list of topics, times and claims. The second writes the notes from that list.</p>
+    <h2 id="notes-first-title" class="request-title">Request 1: instructions and transcript</h2>
     <pre id="notes-consent-preview" tabindex="0" aria-label="Exact text of the first request"></pre>
     <h2 class="request-title">Request 2: instructions and the list from the first reply</h2>
     <pre id="notes-second-preview" tabindex="0" aria-label="Exact instructions of the second request"></pre>
