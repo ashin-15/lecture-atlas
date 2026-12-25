@@ -116,7 +116,7 @@ button.danger:hover:not(:disabled) { background: #2f211c; border-color: #ffcca0;
 .delete-desc, .delete-keep { margin: 8px 0; color: var(--body); font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .delete-keep { color: var(--muted); font-size: 13px; }
 #rename-form label { display: block; margin: 14px 0 6px; font-size: 13px; color: var(--ink); }
-#rename-title-input { width: 100%; min-width: 0; }
+#rename-title-input, #rename-course-input { width: 100%; min-width: 0; }
 #rename-dialog .actions, #delete-dialog .actions { flex-wrap: wrap; }
 #reader h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
 dialog { width: min(430px, 95vw); color: var(--ink); background: var(--rail); border: 1px solid #32435c; border-radius: 16px; padding: 24px; }

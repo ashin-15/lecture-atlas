@@ -445,7 +445,7 @@ class Desktop:
         if self.delete_busy:
             return "Another class deletion is already in progress."
         if self.rename_busy:
-            return "Wait for the class rename to finish before deleting a class."
+            return "Wait for the class edit to finish before deleting a class."
         if self.job:
             return "Wait for the current import and transcription to finish before deleting a class."
         if self.map_busy:
@@ -456,15 +456,15 @@ class Desktop:
 
     def _busy_reason_for_rename(self) -> str | None:
         if self.rename_busy:
-            return "Another class rename is already in progress."
+            return "Another class edit is already in progress."
         if self.delete_busy:
-            return "Wait for class deletion to finish before renaming a class."
+            return "Wait for class deletion to finish before editing a class."
         if self.job:
-            return "Wait for the current import and transcription to finish before renaming a class."
+            return "Wait for the current import and transcription to finish before editing a class."
         if self.map_busy:
-            return "Wait for mapping to finish before renaming a class."
+            return "Wait for mapping to finish before editing a class."
         if self.notes_busy:
-            return "Wait for study notes generation or cancellation to finish before renaming a class."
+            return "Wait for study notes generation or cancellation to finish before editing a class."
         return None
 
     def _idle_finish_rename(self, event, value=None, **details):
@@ -481,7 +481,7 @@ class Desktop:
         if not isinstance(req_id, str) or not req_id.strip():
             self.notify(
                 "rename_error",
-                "Invalid rename request.",
+                "Invalid edit request.",
                 lecture=raw_id,
                 request_id=req_id,
                 status="invalid",
@@ -509,7 +509,7 @@ class Desktop:
         ):
             self.notify(
                 "rename_error",
-                "Missing class identity details for rename.",
+                "Missing class identity details for the edit.",
                 lecture=raw_id,
                 request_id=req_id,
                 status="invalid",
@@ -517,6 +517,7 @@ class Desktop:
             return
         try:
             trimmed = self.library.validate_title(raw_new_title)
+            new_course = self.library.validate_course(message.get("new_course", expected_course))
         except ValueError as error:
             self.notify(
                 "rename_error",
@@ -526,10 +527,10 @@ class Desktop:
                 status="invalid",
             )
             return
-        if trimmed == expected_title:
+        if trimmed == expected_title and new_course == expected_course:
             self.notify(
                 "rename_error",
-                "Enter a different class title.",
+                "Change the title or course before saving.",
                 lecture=raw_id,
                 request_id=req_id,
                 status="unchanged",
@@ -552,6 +553,7 @@ class Desktop:
                 result = self.library.rename_lecture(
                     raw_id,
                     trimmed,
+                    new_course=new_course,
                     expected_course=expected_course,
                     expected_title=expected_title,
                     expected_day=expected_day,
@@ -586,7 +588,7 @@ class Desktop:
             elif status == "unchanged":
                 self._idle_finish_rename(
                     "rename_error",
-                    "Enter a different class title.",
+                    "Change the title or course before saving.",
                     lecture=raw_id,
                     request_id=req_id,
                     status="unchanged",
@@ -602,7 +604,7 @@ class Desktop:
             else:
                 self._idle_finish_rename(
                     "rename_error",
-                    "This class changed before it was renamed. Review the updated title and try again.",
+                    "This class changed before your edit was saved. Review it and try again.",
                     lecture=raw_id,
                     request_id=req_id,
                     status="stale",

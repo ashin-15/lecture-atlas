@@ -17,6 +17,7 @@ from .models import Passage, annotate
 SAMPLES = Path(__file__).parent / "samples"
 REPLAY_WAV_RE = re.compile(r"^[0-9a-f]{32}\.wav$")
 MAX_TITLE_UTF16 = 240
+MAX_COURSE_UTF16 = 80  # Import's maxlength on the course field.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lectures (
@@ -471,11 +472,24 @@ class Library:
             raise ValueError(f"Class title must be {MAX_TITLE_UTF16} characters or fewer.")
         return trimmed
 
+    @staticmethod
+    def validate_course(raw_course) -> str:
+        """Validate a single-line course name against Import's 80 UTF-16 code unit limit."""
+        if not isinstance(raw_course, str) or not raw_course.strip():
+            raise ValueError("Enter a course name.")
+        if "\r" in raw_course or "\n" in raw_course:
+            raise ValueError("Course name must be a single line.")
+        trimmed = raw_course.strip()
+        if len(trimmed.encode("utf-16-le")) // 2 > MAX_COURSE_UTF16:
+            raise ValueError(f"Course name must be {MAX_COURSE_UTF16} characters or fewer.")
+        return trimmed
+
     def rename_lecture(
         self,
         lecture_id: int,
         new_title: str,
         *,
+        new_course: str | None = None,
         expected_course: str | None = None,
         expected_title: str | None = None,
         expected_day: str | None = None,
@@ -484,6 +498,8 @@ class Library:
         if isinstance(lecture_id, bool) or not isinstance(lecture_id, int) or lecture_id <= 0:
             raise ValueError("Invalid class identifier.")
         trimmed = self.validate_title(new_title)
+        if new_course is not None:
+            new_course = self.validate_course(new_course)
 
         with self._write_transaction() as db:
             row = db.execute(
@@ -500,7 +516,8 @@ class Library:
                 or (expected_sample is not None and bool(row["sample"]) != bool(expected_sample))
             ):
                 return {"status": "stale", "lecture_id": lecture_id}
-            if row["title"] == trimmed:
+            course = row["course"] if new_course is None else new_course
+            if row["title"] == trimmed and row["course"] == course:
                 return {
                     "status": "unchanged",
                     "lecture_id": lecture_id,
@@ -510,13 +527,15 @@ class Library:
                     "sample": bool(row["sample"]),
                 }
             db.execute(
-                "UPDATE lectures SET title = ? WHERE id = ?",
-                (trimmed, lecture_id),
+                "UPDATE lectures SET title = ?, course = ? WHERE id = ?",
+                (trimmed, course, lecture_id),
             )
+            # Keeps the name in Import's suggestions after its last lecture is deleted or moved.
+            db.execute("INSERT OR IGNORE INTO known_courses(name) VALUES(?)", (course,))
             return {
                 "status": "renamed",
                 "lecture_id": lecture_id,
-                "course": row["course"],
+                "course": course,
                 "old_title": row["title"],
                 "title": trimmed,
                 "day": row["day"],

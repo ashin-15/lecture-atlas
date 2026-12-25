@@ -10,9 +10,11 @@ const notesConsentDialog = $('#notes-consent-dialog');
 const renameDialog = $('#rename-dialog');
 const renameForm = $('#rename-form');
 const renameTitleInput = $('#rename-title-input');
+const renameCourseInput = $('#rename-course-input');
 const deleteDialog = $('#delete-dialog');
 const fields = $('#details').elements;
 const MAX_TITLE_UTF16 = 240;
+const MAX_COURSE_UTF16 = 80;
 
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 // Keys of the course headings that are open. Memory only: each launch serves a new local origin,
@@ -421,8 +423,8 @@ function renderChapterList() {
       const editBtn = element('button', null, 'chapter-action');
       editBtn.type = 'button';
       editBtn.id = `sidebar-rename-${c.id}`;
-      editBtn.title = 'Rename class';
-      editBtn.setAttribute('aria-label', `Rename class ${c.title}`);
+      editBtn.title = 'Edit class';
+      editBtn.setAttribute('aria-label', `Edit class ${c.title}`);
       editBtn.disabled = busy;
       editBtn.append(makeIconSvg('M13.5 3.5l3 3L6.5 16.5H3.5v-3L13.5 3.5z'));
       editBtn.onclick = () => {
@@ -513,7 +515,7 @@ function patchChapterLabels(updated) {
       metaEl.textContent = meta.join(' · ');
     }
     const editBtn = row.querySelector(`#sidebar-rename-${updated.id}`);
-    if (editBtn) editBtn.setAttribute('aria-label', `Rename class ${updated.title}`);
+    if (editBtn) editBtn.setAttribute('aria-label', `Edit class ${updated.title}`);
     const delBtn = row.querySelector(`#sidebar-delete-${updated.id}`);
     if (delBtn) delBtn.setAttribute('aria-label', `Delete class ${updated.title}`);
   }
@@ -531,7 +533,7 @@ function hasActiveHandoff() {
 
 function busyReasonForDelete() {
   if (deleteBusy) return 'Another class deletion is already in progress.';
-  if (renameBusy) return 'Wait for the class rename to finish before deleting a class.';
+  if (renameBusy) return 'Wait for the class edit to finish before deleting a class.';
   if (importBusy) return 'Wait for the current import and transcription to finish before deleting a class.';
   if (activeModelRequest != null) return 'Wait for mapping to finish before deleting a class.';
   if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before deleting a class.';
@@ -542,13 +544,13 @@ function busyReasonForDelete() {
 }
 
 function busyReasonForRename() {
-  if (renameBusy) return 'Another class rename is already in progress.';
-  if (deleteBusy) return 'Wait for class deletion to finish before renaming a class.';
-  if (importBusy) return 'Wait for the current import and transcription to finish before renaming a class.';
-  if (activeModelRequest != null) return 'Wait for mapping to finish before renaming a class.';
-  if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before renaming a class.';
+  if (renameBusy) return 'Another class edit is already in progress.';
+  if (deleteBusy) return 'Wait for class deletion to finish before editing a class.';
+  if (importBusy) return 'Wait for the current import and transcription to finish before editing a class.';
+  if (activeModelRequest != null) return 'Wait for mapping to finish before editing a class.';
+  if (activeNotesRequest != null) return 'Wait for study notes generation or cancellation to finish before editing a class.';
   if (consentDialog.open || notesConsentDialog.open || deleteDialog.open) {
-    return 'Finish or close the open dialog before renaming a class.';
+    return 'Finish or close the open dialog before editing a class.';
   }
   return '';
 }
@@ -2129,6 +2131,24 @@ function validateRenameTitle(rawTitle) {
   return { title: trimmed };
 }
 
+function validateCourseName(rawCourse) {
+  const trimmed = rawCourse.trim();
+  if (!trimmed) return { error: 'Enter a course name.' };
+  if (trimmed.length > MAX_COURSE_UTF16) {
+    return { error: `Course name must be ${MAX_COURSE_UTF16} characters or fewer.` };
+  }
+  return { course: trimmed };
+}
+
+// The dialog's fields and buttons are locked while a save is in flight.
+function setRenameSaving(saving) {
+  renameTitleInput.disabled = saving;
+  renameCourseInput.disabled = saving;
+  $('#cancel-rename').disabled = saving;
+  $('#confirm-rename').disabled = saving;
+  $('#confirm-rename').textContent = saving ? 'Saving…' : 'Save';
+}
+
 function openRenameDialog(triggerId = 'rename-class') {
   if (!chapter || isSearching()) return;
   const reason = busyReasonForRename();
@@ -2144,15 +2164,13 @@ function openRenameDialog(triggerId = 'rename-class') {
     sample: Boolean(chapter.sample),
   };
   renameReturnFocusId = triggerId;
-  const targetParts = [renameTarget.course, day(renameTarget.day)];
+  const targetParts = [day(renameTarget.day)];
   if (renameTarget.sample) targetParts.push('Sample');
   $('#rename-dialog-target').textContent = targetParts.join(' · ');
   renameTitleInput.value = renameTarget.title;
-  renameTitleInput.disabled = false;
+  renameCourseInput.value = renameTarget.course;
   dialogFeedback('#rename-feedback', '');
-  $('#cancel-rename').disabled = false;
-  $('#confirm-rename').disabled = false;
-  $('#confirm-rename').textContent = 'Rename';
+  setRenameSaving(false);
   renameDialog.showModal();
   renameTitleInput.focus();
   renameTitleInput.select();
@@ -2196,8 +2214,14 @@ renameForm.onsubmit = event => {
     renameTitleInput.focus();
     return;
   }
-  if (checked.title === renameTarget.title) {
-    dialogFeedback('#rename-feedback', 'Enter a different class title.', true);
+  const checkedCourse = validateCourseName(renameCourseInput.value);
+  if (checkedCourse.error) {
+    dialogFeedback('#rename-feedback', checkedCourse.error, true);
+    renameCourseInput.focus();
+    return;
+  }
+  if (checked.title === renameTarget.title && checkedCourse.course === renameTarget.course) {
+    dialogFeedback('#rename-feedback', 'Change the title or course before saving.', true);
     renameTitleInput.focus();
     return;
   }
@@ -2206,11 +2230,8 @@ renameForm.onsubmit = event => {
   renameBusy = true;
   activeRenameRequest = { id: reqId, target };
   setNavigationFrozen(true);
-  renameTitleInput.disabled = true;
-  $('#cancel-rename').disabled = true;
-  $('#confirm-rename').disabled = true;
-  $('#confirm-rename').textContent = 'Renaming…';
-  dialogFeedback('#rename-feedback', 'Renaming class…', false);
+  setRenameSaving(true);
+  dialogFeedback('#rename-feedback', 'Saving class…', false);
   send({
     action: 'rename_lecture',
     lecture: target.id,
@@ -2219,19 +2240,20 @@ renameForm.onsubmit = event => {
     day: target.day,
     sample: target.sample,
     new_title: checked.title,
+    new_course: checkedCourse.course,
     request_id: reqId,
   });
 };
 
-function finishRenameSuccess(target, savedTitle) {
+function finishRenameSuccess(target, savedTitle, savedCourse) {
   const idx = chapters.findIndex(c => c.id === target.id);
   let updated = null;
   if (idx >= 0) {
-    updated = { ...chapters[idx], title: savedTitle };
+    updated = { ...chapters[idx], title: savedTitle, course: savedCourse };
     chapters[idx] = updated;
   }
   if (chapter?.id === target.id) {
-    chapter = { ...chapter, title: savedTitle };
+    chapter = { ...chapter, title: savedTitle, course: savedCourse };
     updated = updated || chapter;
   }
   // Drop any stale in-window preview for this class only after commit.
@@ -2243,25 +2265,26 @@ function finishRenameSuccess(target, savedTitle) {
   }
   const returnId = renameReturnFocusId;
   renameTarget = null;
-  renameTitleInput.disabled = false;
-  $('#cancel-rename').disabled = false;
-  $('#confirm-rename').disabled = false;
-  $('#confirm-rename').textContent = 'Rename';
+  setRenameSaving(false);
   dialogFeedback('#rename-feedback', '');
   if (renameDialog.open) renameDialog.close();
   setNavigationFrozen(false);
-  if (updated) patchChapterLabels(updated);
+  if (updated) {
+    if (![...$('#known').options].some(option => option.value === savedCourse)) {
+      $('#known').append(new Option(savedCourse));
+    }
+    renderChapterList();
+    patchChapterLabels(updated);
+    if (chapter?.id === updated.id && !isSearching()) revealLecture(updated);
+  }
   if (chapter && !isSearching()) restoreFocusTo(returnId, 'rename-class');
-  notice(`Renamed class to “${savedTitle}”.`);
+  notice(`Saved changes to “${savedTitle}”.`);
 }
 
 async function reconcileStaleTarget(target, kind, messageText) {
   if (kind === 'rename') {
     renameTarget = null;
-    renameTitleInput.disabled = false;
-    $('#cancel-rename').disabled = false;
-    $('#confirm-rename').disabled = false;
-    $('#confirm-rename').textContent = 'Rename';
+    setRenameSaving(false);
     dialogFeedback('#rename-feedback', '');
     if (renameDialog.open) renameDialog.close();
   } else {
@@ -2299,6 +2322,7 @@ async function reconcileStaleTarget(target, kind, messageText) {
   }
   patchChapterLabels(fresh);
   if (chapter && !isSearching()) {
+    if (chapter.id === fresh.id) revealLecture(fresh);
     restoreFocusTo(kind === 'rename' ? renameReturnFocusId : deleteReturnFocusId, kind === 'rename' ? 'rename-class' : 'delete-class');
   }
 }
@@ -2560,7 +2584,8 @@ window.receive = message => {
     activeRenameRequest = null;
     renameBusy = false;
     const savedTitle = typeof message.value?.title === 'string' ? message.value.title : target.title;
-    finishRenameSuccess(target, savedTitle);
+    const savedCourse = typeof message.value?.course === 'string' ? message.value.course : target.course;
+    finishRenameSuccess(target, savedTitle, savedCourse);
   } else if (message.event === 'rename_error') {
     if (!activeRenameRequest || message.request_id !== activeRenameRequest.id) {
       return;
@@ -2576,20 +2601,17 @@ window.receive = message => {
       reconcileStaleTarget(
         target,
         'rename',
-        message.value || 'This class changed before it was renamed. Review the updated title and try again.'
+        message.value || 'This class changed before your edit was saved. Review it and try again.'
       ).catch(() => {});
       return;
     }
     setNavigationFrozen(false);
-    renameTitleInput.disabled = false;
-    $('#cancel-rename').disabled = false;
-    $('#confirm-rename').disabled = false;
-    $('#confirm-rename').textContent = 'Rename';
+    setRenameSaving(false);
     if (renameDialog.open) {
-      dialogFeedback('#rename-feedback', message.value || 'Could not rename this class.', true);
+      dialogFeedback('#rename-feedback', message.value || 'Could not save this class.', true);
       renameTitleInput.focus();
     } else {
-      notice(message.value || 'Could not rename this class.', true);
+      notice(message.value || 'Could not save this class.', true);
     }
   } else if (message.event === 'lecture_deleted') {
     if (!activeDeleteRequest || message.request_id !== activeDeleteRequest.id || message.lecture !== activeDeleteRequest.target.id) {
