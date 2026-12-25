@@ -1,4 +1,4 @@
-"""Tests for open-class Rename class (LEA-38) and Desktop mutual-exclusion guards."""
+"""Tests for open-class Rename class and Desktop mutual-exclusion guards."""
 
 import sqlite3
 import unittest
@@ -52,7 +52,7 @@ class RenameClassTests(unittest.TestCase):
             db.execute("INSERT INTO words(words, rank) VALUES('integrity-check', 1)")
 
     def test_rename_sample_and_duplicate_import_persist_and_preserve_data(self):
-        # Intent: LEA-38 rename sample & import without altering IDs, order, study work, audio, search or consent.
+        # Intent: class rename, rename sample & import without altering IDs, order, study work, audio, search or consent.
         history_wav = SAMPLES / "history.wav"
         history_bytes = history_wav.read_bytes()
         catalog_before = self.library.catalog()
@@ -141,7 +141,7 @@ class RenameClassTests(unittest.TestCase):
         self._fts_integrity_ok(reopened)
 
     def test_title_validation_boundaries_unicode_and_utf16(self):
-        # Intent: LEA-38 enforce single-line non-blank trimmed title within 240 UTF-16 code units.
+        # Intent: class rename, enforce single-line non-blank trimmed title within 240 UTF-16 code units.
         lid = self._import_txt("Valid.txt", "Some passage.", course="CS 101", title="Original", day="2026-10-01")
 
         # Exactly 240 BMP chars allowed.
@@ -181,7 +181,7 @@ class RenameClassTests(unittest.TestCase):
                 self.library.rename_lecture(bad_id, "Valid")
 
     def test_unchanged_stale_missing_and_rollback(self):
-        # Intent: LEA-38 reject unchanged, stale, missing and preserve old title on DB failure.
+        # Intent: class rename, reject unchanged, stale, missing and preserve old title on DB failure.
         lid = self._import_txt("Guard.txt", "Guarded passage.", course="PHY 101", title="Initial", day="2026-10-05")
 
         unchanged = self.library.rename_lecture(
@@ -233,7 +233,7 @@ class RenameClassTests(unittest.TestCase):
         self.assertEqual(missing["status"], "not_found")
 
     def test_desktop_bridge_blocks_rename_and_validates_payload(self):
-        # Intent: LEA-38 mutual exclusion between rename, delete, import, map, notes and payload checks.
+        # Intent: class rename, mutual exclusion between rename, delete, import, map, notes and payload checks.
         events = []
         desktop = Desktop.__new__(Desktop)
         desktop.library = self.library

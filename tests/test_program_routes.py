@@ -1,7 +1,6 @@
 """Claude Code and Codex routes, run against stand-in `claude` and `codex` programs on a private PATH.
 
-Intent (the person's words): "add Claude as the AI provider also. Make sure it's working. I don't want it to be like
-some prompt pack", and "the Chatgpt plan should be able to use any model for it". The stand-ins print the shapes the
+Intent (requested): Claude is a working provider, not a prompt pack, and the ChatGPT plan can use any model. The stand-ins print the shapes the
 installed programs printed when run against loopback services; no real program, account or service is reached.
 """
 

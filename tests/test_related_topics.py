@@ -1,8 +1,7 @@
 """Ideas a lecture depends on but never explains get their own added topic.
 
-Intent (the person's words): "In the fourier series notes, Chatgpt with the transcription gave details regarding
-Orthogonality, eventhough it wasn't mentioned directly in the transcription, it is an essential part. It isn't mentioned in
-the generated notes". The approved rules: at most 3, each needed by a listed topic, none repeating one, never shown as
+Intent (requested): an essential idea the lecture relies on without saying it, such as orthogonality behind Fourier series,
+appears in the generated notes. The approved rules: at most 3, each needed by a listed topic, none repeating one, never shown as
 said in the lecture, each placed before the first topic that needs it and linked to it in the concept map.
 
 The lecture and both replies are real: what Claude Code returned for the bundled sample chapter. That reply predates

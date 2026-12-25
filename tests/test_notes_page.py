@@ -1,9 +1,8 @@
 """The study notes page as a browser draws it, for new notes and for notes saved by the previous release.
 
-Intent (the person's words): "Use KaTeX for all maths, including inline", "Replace the source buttons with one time range
-per topic, and show exact sources on hover or in a Show sources mode", "Hide internal messages", "Make explanations about
-16px in your main text colour" and "box only the key results". Their approval of KaTeX was for a bundled copy "with no
-network request". README's promise: "Show sources lists the exact quotes and times behind each block". The new notes are a
+Intent (requested): KaTeX draws all maths, inline included; one time range per topic replaces the source buttons, with exact
+sources on hover or in a Show sources mode; internal messages are hidden; explanations are about 16px in the main text
+colour; only key results are boxed. KaTeX was approved as a bundled copy with no network request. README's promise: "Show sources lists the exact quotes and times behind each block". The new notes are a
 real reply for the bundled sample chapter, with the related topic of test_related_topics added.
 """
 

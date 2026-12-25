@@ -8,6 +8,12 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
+### Changed
+
+- The installer and the install command download from GitHub over HTTPS with no sign-in and no longer
+  use the GitHub CLI. They no longer check GitHub's separate release signature; the pinned command,
+  the immutable-release requirement and the checksums stay.
+
 ## [Unreleased]
 
 ### Breaking
@@ -21,6 +27,7 @@ approved.
 
 ### Added
 
+- Lecture Atlas is licensed under the GNU General Public License, version 3 (`GPL-3.0-only`).
 - A Lecture Atlas logo in the app header, as the window icon and at the top of the README. The window now
   identifies itself as `lecture-atlas`.
 - The installed app's menu entry shows the new logo in place of the book, and the open window is matched to it.

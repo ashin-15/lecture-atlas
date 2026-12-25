@@ -6,7 +6,7 @@ Read English lectures in class order, search the original words and replay the r
 
 ## Install for one user (Linux x86-64)
 
-Private repository readers signed in with the GitHub CLI can install, update, roll back and uninstall with one pinned command from the release notes. See [docs/INSTALLING.md](docs/INSTALLING.md). Missing system packages are offered with the exact command and your confirmation; nothing is downloaded beyond the app unless you choose optional English transcription.
+Anyone can install, update, roll back and uninstall with one pinned command from the release notes, with no GitHub account or sign-in. See [docs/INSTALLING.md](docs/INSTALLING.md). Missing system packages are offered with the exact command and your confirmation; nothing is downloaded beyond the app unless you choose optional English transcription.
 
 ## Open the reader
 
@@ -100,3 +100,7 @@ Running the full suite requires the Python `cryptography` package (used by `test
 ## Checks and releases
 
 `tools/check.sh` runs the full local gate that CI also runs. Release procedure, versioning and approval rules are in [docs/RELEASING.md](docs/RELEASING.md); changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Licence
+
+Lecture Atlas is free software under the GNU General Public License, version 3 (`GPL-3.0-only`); see [LICENSE](LICENSE). The bundled KaTeX copy keeps its own MIT licence in `lecture_atlas/web/katex/LICENSE`.

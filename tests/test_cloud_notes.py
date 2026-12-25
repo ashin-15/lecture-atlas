@@ -1,7 +1,7 @@
 """One selected cloud provider writes the whole study document from approved transcript text, in two requests.
 
-Intent (the person's words): "Split generation into two passes. The first extracts topics, timestamps and claims. The
-second writes the notes from that extraction", "Allow standard knowledge, but label it" and their study-note rules.
+Intent (requested): generation is split into two passes, the first extracting topics, timestamps and claims and the second
+writing the notes from that extraction; standard knowledge is allowed and labelled; and the study-note rules.
 
 Every lecture, quote and reply is synthetic and every provider is a disposable loopback stand-in.
 """
@@ -535,7 +535,7 @@ class DocumentStructureTests(ReplyCase):
 
 
 class StandardKnowledgeTests(ReplyCase):
-    """Intent: the person's two examples of what the strict transcript rule cost, and "allow standard knowledge, but label it"."""
+    """Intent: two reported examples of what the strict transcript rule cost; standard knowledge is allowed and labelled."""
 
     def garbled(self, spoken, latex, text):
         passages = [dict(p) for p in self.passages]

@@ -2,8 +2,9 @@
 integration, upgrades, rollback, uninstall and data preservation.
 
 Intent: the approved single-link Linux plan. Real release archives are built from the shipped files
-by tools/archive.py and installed by the real install.py in a disposable HOME. The GitHub CLI is the
-recording stand-in tests/standin/gh_installer, so there is no network, no sign-in and no model."""
+by tools/archive.py and installed by the real install.py in a disposable HOME. GitHub is the loopback
+HTTPS stand-in tests/standin/github_https.py and no GitHub CLI is on PATH, so there is no network, no
+sign-in and no model."""
 
 import hashlib
 import importlib.util
@@ -23,9 +24,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests/standin"))
 
 import archive  # noqa: E402
 import bootstrap_command  # noqa: E402
+from github_https import CDN, GitHub  # noqa: E402
 from lecture_atlas import DATA_FORMAT  # noqa: E402
 from test_release_tools import FIXVER, commit_all, git, head, make_repo  # noqa: E402
 
@@ -33,7 +36,6 @@ spec = importlib.util.spec_from_file_location("install_under_test", ROOT / "inst
 inst = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inst)
 
-STANDIN = ROOT / "tests/standin/gh_installer"
 CACHYOS_OS_RELEASE = 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAME="CachyOS"\n'
 # The book icon exactly as the 0.2.0 installer wrote it.
 ICON_0_2_0 = """<?xml version="1.0" encoding="UTF-8"?>
@@ -97,41 +99,37 @@ class InstallerCase(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.home = self.tmp / "home"
         self.home.mkdir()
-        self.gh = self.tmp / "gh"
-        for name in ("assets",):
-            (self.gh / name).mkdir(parents=True)
-        for name in ("releases.json", "refs.json", "signed.json"):
-            (self.gh / name).write_text("{}")
-        (self.gh / "unverified.txt").write_text("")
-        (self.gh / "calls.log").write_text("")
+        self.fixture = self.tmp / "github"
+        (self.fixture / "assets").mkdir(parents=True)
+        self.github = GitHub(self.fixture).__enter__()
+        self.addCleanup(self.github.__exit__)
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        (bindir / "gh").write_text(f'#!/bin/sh\nFAKE_GH="{self.gh}" exec "{STANDIN}" "$@"\n')
-        (bindir / "gh").chmod(0o755)
-        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(self.home), "LANG": "C.UTF-8",
-                    "XDG_DATA_HOME": str(self.home / ".local/share"), "XDG_CACHE_HOME": str(self.home / ".cache")}
+        # An empty PATH folder: there is no GitHub CLI to sign in with.
+        self.env = {"PATH": str(bindir), "HOME": str(self.home), "LANG": "C.UTF-8",
+                    "XDG_DATA_HOME": str(self.home / ".local/share"), "XDG_CACHE_HOME": str(self.home / ".cache"),
+                    **self.github.env()}
         self.opt = self.home / ".local/opt/lecture-atlas"
         self.library = self.home / ".local/share/lecture-atlas"
 
     # -- fixture helpers
     def publish(self, version, **changes):
-        """Serve a release the way GitHub would: assets, a tag at the built commit and its signed digests."""
+        """Serve a release the way GitHub would: assets and a tag at the built commit."""
         built = self.rel[version]
         tag = f"v{version}"
-        folder = self.gh / "assets" / tag
+        folder = self.fixture / "assets" / tag
         folder.mkdir(parents=True, exist_ok=True)
-        assets, signed = [], {}
+        assets = []
         for path in sorted(built["dir"].iterdir()):
             shutil.copy(path, folder / path.name)
-            signed[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
             assets.append({"name": path.name, "size": path.stat().st_size})
         release = {"tag_name": tag, "draft": False, "prerelease": False, "immutable": True, "assets": assets}
         release.update(changes)
-        for name, key, value in (("releases.json", tag, release), ("refs.json", tag, built["commit"]),
-                                 ("signed.json", tag, signed)):
-            data = json.loads((self.gh / name).read_text())
-            data[key] = value
-            (self.gh / name).write_text(json.dumps(data))
+        for name, value in (("releases.json", release), ("refs.json", built["commit"])):
+            self.save(name, {**self.github.load(name), tag: value})
+
+    def save(self, name, data):
+        (self.fixture / name).write_text(json.dumps(data))
 
     def run_installer(self, *args, env=None, stdin=subprocess.DEVNULL):
         return subprocess.run([sys.executable, "-I", str(ROOT / "install.py"), *args], capture_output=True,
@@ -173,18 +171,27 @@ class InstallerCase(unittest.TestCase):
 
 class ReleaseSelectionTests(InstallerCase):
     # Intent: "latest stable release or an explicit version"; "require ... immutable status ... matching
-    # tag and commit"; "run gh release verify ... and verify-asset on each attachment".
-    def test_installs_newest_stable_release_and_verifies_every_attachment(self):
+    # tag and commit"; "download over HTTPS without gh or any sign-in"; "allow only HTTPS redirects to
+    # GitHub's download hosts"; "tampered, missing, oversized, draft and non-immutable releases refused".
+    def archive_path(self):
+        return self.fixture / "assets/v0.1.0" / archive.archive_name("0.1.0")
+
+    def test_installs_the_newest_stable_release_without_the_github_cli(self):
         self.publish("0.1.0")
         self.publish("0.2.0")
         self.publish("0.3.0", draft=True)
         self.publish("0.2.1", prerelease=True)
+        self.assertIsNone(shutil.which("gh", path=self.env["PATH"]))
         self.install()
         self.assertEqual(self.current(), "versions/0.2.0")
-        calls = (self.gh / "calls.log").read_text()
-        self.assertIn("release verify v0.2.0 --repo ashin-15/lecture-atlas", calls)
-        self.assertEqual(calls.count("release verify-asset v0.2.0"), 3)
-        self.assertNotIn("token_in_env=True", calls)
+        self.assertEqual(sorted(p.rsplit("/", 2)[1:] for p in self.github.downloads()), sorted(
+            ["v0.2.0", name] for name in ("MANIFEST.json", "SHA256SUMS", archive.archive_name("0.2.0"))))
+
+    def test_no_sign_in_is_read_or_sent(self):
+        self.publish("0.1.0")
+        result = self.run_installer(env={"GH_TOKEN": "ghp_secret", "GITHUB_TOKEN": "ghp_secret"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([r for r in self.github.requests if "authorization" in r[2]], [])
 
     def test_explicit_version_is_installed(self):
         self.publish("0.1.0")
@@ -196,59 +203,91 @@ class ReleaseSelectionTests(InstallerCase):
         self.publish("0.1.0", immutable=False)
         self.refused(text="not an immutable release")
 
-    def test_refuses_when_release_signature_fails(self):
-        self.publish("0.1.0")
-        (self.gh / "unverified.txt").write_text("v0.1.0\n")
-        self.refused(text="release verification failed")
+    def test_refuses_a_draft_asked_for_by_version(self):
+        self.publish("0.1.0", draft=True)
+        self.refused("--version", "0.1.0", text="draft or prerelease")
 
-    def test_refuses_an_asset_that_differs_from_what_github_signed(self):
+    def test_refuses_a_tampered_archive(self):
         self.publish("0.1.0")
-        asset = self.gh / "assets/v0.1.0" / archive.archive_name("0.1.0")
-        blob = bytearray(asset.read_bytes())
+        blob = bytearray(self.archive_path().read_bytes())
         blob[-5] ^= 1
-        asset.write_bytes(bytes(blob))
-        self.refused(text="attestation does not match")
+        self.archive_path().write_bytes(bytes(blob))
+        self.refused(text="does not match SHA256SUMS")
 
-    def test_refuses_sums_and_manifest_that_disagree_even_when_signed(self):
-        # A compromised publisher that signs a consistent-looking but wrong SHA256SUMS is still caught.
+    def test_refuses_sums_that_disagree_with_the_files(self):
         self.publish("0.1.0")
-        sums = self.gh / "assets/v0.1.0/SHA256SUMS"
-        sums.write_text(sums.read_text().replace("a", "b", 1) if "a" in sums.read_text() else "x")
-        signed = json.loads((self.gh / "signed.json").read_text())
-        signed["v0.1.0"]["SHA256SUMS"] = hashlib.sha256(sums.read_bytes()).hexdigest()
-        (self.gh / "signed.json").write_text(json.dumps(signed))
-        self.refused(text="SHA256SUMS")
+        sums = self.fixture / "assets/v0.1.0/SHA256SUMS"
+        first, rest = sums.read_text()[0], sums.read_text()[1:]
+        sums.write_text(("1" if first == "0" else "0") + rest)
+        self.refused(text="does not match SHA256SUMS")
 
     def test_refuses_a_tag_that_points_at_another_commit(self):
         self.publish("0.1.0")
-        refs = {"v0.1.0": "0" * 40}
-        (self.gh / "refs.json").write_text(json.dumps(refs))
+        self.save("refs.json", {"v0.1.0": "0" * 40})
         self.refused(text="does not point at the commit")
 
     def test_refuses_duplicate_and_missing_assets(self):
         self.publish("0.1.0")
-        releases = json.loads((self.gh / "releases.json").read_text())
+        releases = self.github.load("releases.json")
         releases["v0.1.0"]["assets"].append(releases["v0.1.0"]["assets"][0])
-        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.save("releases.json", releases)
         self.refused(text="more than once")
         releases["v0.1.0"]["assets"] = releases["v0.1.0"]["assets"][:1]
-        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.save("releases.json", releases)
         self.refused(text="exactly the archive")
+
+    def test_refuses_a_missing_release_and_a_listed_file_that_is_not_there(self):
+        self.publish("0.1.0")
+        self.refused("--version", "9.9.9", text="release v9.9.9: HTTP 404")
+        self.archive_path().unlink()
+        self.refused(text="HTTP 404")
 
     def test_refuses_a_size_that_differs_from_the_release_listing(self):
         self.publish("0.1.0")
-        releases = json.loads((self.gh / "releases.json").read_text())
+        releases = self.github.load("releases.json")
         releases["v0.1.0"]["assets"][0]["size"] += 1
-        (self.gh / "releases.json").write_text(json.dumps(releases))
+        self.save("releases.json", releases)
         self.refused(text="different size")
 
-    def test_expired_sign_in_is_explained(self):
+    def test_refuses_a_file_that_is_larger_than_listed_or_than_accepted(self):
         self.publish("0.1.0")
-        (self.gh / "authfail").write_text("")
-        result = self.run_installer()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("gh auth login", result.stderr)
-        self.assertFalse(self.opt.exists() and (self.opt / "current").exists())
+        with self.archive_path().open("ab") as handle:
+            handle.write(b"x")
+        self.refused(text="is larger than this installer accepts")
+        releases = self.github.load("releases.json")
+        for asset in releases["v0.1.0"]["assets"]:
+            asset["size"] = 17 * 1024 * 1024
+        self.save("releases.json", releases)
+        before = len(self.github.downloads())
+        self.refused(text="larger than this installer accepts")
+        self.assertEqual(len(self.github.downloads()), before, "an oversized listing must not be downloaded")
+
+    def test_refuses_redirects_off_the_download_hosts_and_over_plain_http(self):
+        self.publish("0.1.0")
+        name = archive.archive_name("0.1.0")
+        asset = ("github.com", f"/ashin-15/lecture-atlas/releases/download/v0.1.0/{name}")
+        latest = ("api.github.com", "/repos/ashin-15/lecture-atlas/releases/latest")
+        for where, location in (
+            (asset, f"https://example.com/{name}"),
+            (asset, f"http://{CDN}/v0.1.0/{name}"),
+            (asset, f"https://{CDN}:8443/v0.1.0/{name}"),
+            (asset, f"https://{CDN}@example.com/{name}"),
+            (asset, f"https://raw.githubusercontent.com/{name}"),
+            (latest, "https://api.github.com/repositories/1/releases/latest"),
+        ):
+            with self.subTest(location=location):
+                self.github.replies = {where: (302, {"Location": location}, b"")}
+                self.github.requests, self.github.tunnels = [], []
+                # MANIFEST.json and SHA256SUMS may come first; nothing may follow the refused redirect.
+                self.refused(text="Refusing a redirect")
+                self.assertEqual(self.github.requests[-1][:2], where)
+                self.assertNotIn("example.com", self.github.tunnels)
+
+    def test_github_refusing_an_unsigned_in_address_is_explained(self):
+        self.publish("0.1.0")
+        self.github.replies = {("api.github.com", "/repos/ashin-15/lecture-atlas/releases/latest"):
+                               (403, {}, b'{"message": "API rate limit exceeded"}')}
+        self.refused(text="try again in an hour")
 
     def test_check_only_reports_and_changes_nothing(self):
         self.publish("0.1.0")
@@ -256,7 +295,7 @@ class ReleaseSelectionTests(InstallerCase):
         result = self.install("--check")
         self.assertIn("would install 0.1.0", result.stdout)
         self.assertEqual(self.snapshot(self.home), before)
-        self.assertNotIn("release download", (self.gh / "calls.log").read_text())
+        self.assertEqual(self.github.downloads(), [])
 
 
 class IntegrationTests(InstallerCase):
@@ -333,11 +372,11 @@ class IntegrationTests(InstallerCase):
         self.install()
         launcher = self.home / ".local/bin/lecture-atlas"
         launcher.unlink()
-        downloads = (self.gh / "calls.log").read_text().count("release download")
+        downloads = len(self.github.downloads())
         result = self.install()
         self.assertIn("already installed", result.stdout)
         self.assertTrue(launcher.is_file())
-        self.assertEqual((self.gh / "calls.log").read_text().count("release download"), downloads)
+        self.assertEqual(len(self.github.downloads()), downloads)
 
     def test_never_overwrites_a_launcher_it_did_not_write(self):
         self.publish("0.1.0")
@@ -367,8 +406,7 @@ class IntegrationTests(InstallerCase):
         self.publish("0.1.0")
         layout = inst.Layout(self.env)
         args = mock.Mock(version=None, check=False)
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(inst, "free_bytes", return_value=1024), \
-                mock.patch.object(inst, "gh", wraps=inst.gh):
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(inst, "free_bytes", return_value=1024):
             with self.assertRaisesRegex(inst.Failure, "Not enough free disk space"):
                 inst.install(layout, sys.executable, args)
         self.assertFalse((self.opt / "current").exists())
@@ -420,17 +458,17 @@ class UpgradeAndRollbackTests(InstallerCase):
         self.publish("0.1.0")
         self.publish("0.2.0")
         self.install("--version", "0.2.0")
-        self.gh_remove("v0.2.0")
+        self.remove_release("v0.2.0")
         result = self.install()
         self.assertIn("newer than the latest release", result.stdout)
         self.assertEqual(self.current(), "versions/0.2.0")
         self.install("--version", "0.1.0")
         self.assertEqual(self.current(), "versions/0.1.0")
 
-    def gh_remove(self, tag):
-        data = json.loads((self.gh / "releases.json").read_text())
+    def remove_release(self, tag):
+        data = self.github.load("releases.json")
         data.pop(tag)
-        (self.gh / "releases.json").write_text(json.dumps(data))
+        self.save("releases.json", data)
 
     def test_explicit_downgrade_is_blocked_when_the_library_is_newer(self):
         self.publish("0.2.0")
@@ -623,8 +661,8 @@ class ExtractionTests(unittest.TestCase):
 
 
 class DependencyTests(unittest.TestCase):
-    # Intent: the submitted deps answer "offer to install them after confirmation, using administrator
-    # access"; "show the exact apt or pacman transaction, then elevate only the fixed package-manager
+    # Intent: the approved choice to offer missing packages and install them after confirmation, using
+    # administrator access; "show the exact apt or pacman transaction, then elevate only the fixed package-manager
     # command"; declining, missing privileges or noninteractive input stops safely; check never elevates.
     def os_release(self, text):
         tmp = TemporaryDirectory()
@@ -715,16 +753,6 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(argv, ["/usr/bin/sudo", "--", "/usr/bin/pacman", "-S", "--needed", "gtk3"])
         self.assertTrue(set(env) <= {"PATH", "LANG", "TERM", "DEBIAN_FRONTEND"}, env)
 
-    def test_gh_gets_its_sign_in_but_nothing_unrelated(self):
-        seen = {}
-        with mock.patch.dict(os.environ, {"GH_TOKEN": "t", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/usr/bin"}), \
-                mock.patch.object(inst.shutil, "which", return_value="/usr/bin/gh"), \
-                mock.patch.object(inst.subprocess, "run",
-                                  side_effect=lambda argv, **kw: seen.update(kw["env"]) or mock.Mock(returncode=0, stdout=b"")):
-            inst.gh(["api", "x"])
-        self.assertIn("GH_TOKEN", seen)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", seen)
-
 
 class OptionalReportTests(unittest.TestCase):
     """Claude API keys are saved through the Secret 1 typelib, which Ubuntu does not install with the
@@ -754,8 +782,9 @@ class OptionalReportTests(unittest.TestCase):
 
 
 class BootstrapCommandTests(unittest.TestCase):
-    # Intent: "one tested private curl command with a fixed reviewed bootstrap pin; header via pipe;
-    # independently pinned bootstrap digest before execution; no credentials in commands or logs".
+    # Intent: "keep the pinned commit and sha256 command"; "download over HTTPS without gh or any
+    # sign-in"; "independently pinned bootstrap digest before execution". The printed command runs with
+    # the real sh, curl and sha256sum against the loopback stand-in for GitHub.
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -767,54 +796,46 @@ class BootstrapCommandTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "installer")
         self.commit = head(self.repo)
+        self.served = self.tmp / "github/raw" / self.commit / "install.py"
+        self.served.parent.mkdir(parents=True)
+        shutil.copy(self.repo / "install.py", self.served)
+        self.github = GitHub(self.tmp / "github").__enter__()
+        self.addCleanup(self.github.__exit__)
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        self.log = self.tmp / "curl.log"
-        # gh prints a secret; curl serves the installer only for the header it was piped on stdin.
-        (bindir / "gh").write_text("#!/bin/sh\necho SECRET-TOKEN-VALUE\n")
-        (bindir / "curl").write_text(f"""#!/bin/sh
-echo "ARGV: $*" >> {self.log}
-header=$(cat)
-echo "STDIN-HEADER-SEEN" >> {self.log}
-[ "$header" = "Authorization: Bearer SECRET-TOKEN-VALUE" ] || exit 22
-out=
-while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out=$2; shift; done
-cp "{self.tmp}/served.py" "$out"
-""")
-        for name in ("gh", "curl"):
-            (bindir / name).chmod(0o755)
-        shutil.copy(self.repo / "install.py", self.tmp / "served.py")
-        self.env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(self.tmp)}
+        for name in ("curl", "mktemp", "rm", "sha256sum"):
+            (bindir / name).symlink_to(shutil.which(name))
+        self.env = {"PATH": str(bindir), "HOME": str(self.tmp), "GH_TOKEN": "ghp_secret", **self.github.env()}
 
     def run_command(self, args=""):
         text = bootstrap_command.command(self.repo, self.commit, args=args)
-        return subprocess.run(["sh", "-c", text], capture_output=True, text=True, env=self.env), text
+        return subprocess.run(["/bin/sh", "-c", text], capture_output=True, text=True, env=self.env), text
 
     def test_command_pins_the_commit_and_digest_of_the_reviewed_installer(self):
         _result, text = self.run_command()
         digest = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
         self.assertIn(f"echo '{digest}  install.py' | sha256sum -c -", text)
-        self.assertIn(f"contents/install.py?ref={self.commit}", text)
+        self.assertIn(f"https://raw.githubusercontent.com/ashin-15/lecture-atlas/{self.commit}/install.py", text)
         self.assertIn("--proto '=https'", text)
         self.assertNotIn("-L", text.replace("-qfsS", ""))
 
-    def test_matching_installer_runs_and_the_token_only_travels_on_stdin(self):
-        result, text = self.run_command(" --check")
+    def test_matching_installer_runs_with_no_github_cli_and_no_credential(self):
+        result, _text = self.run_command(" --check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("installer ran ['--check']", result.stdout)
-        logged = self.log.read_text()
-        self.assertIn("STDIN-HEADER-SEEN", logged)
-        for place in (text, logged, result.stdout, result.stderr):
-            self.assertNotIn("SECRET-TOKEN-VALUE", place)
+        [(host, path, headers)] = self.github.requests
+        self.assertEqual((host, path), ("raw.githubusercontent.com",
+                                        f"/ashin-15/lecture-atlas/{self.commit}/install.py"))
+        self.assertNotIn("authorization", headers)
 
     def test_a_tampered_installer_never_runs(self):
-        (self.tmp / "served.py").write_text("print('evil ran')\n")
+        self.served.write_text("print('evil ran')\n")
         result, _text = self.run_command()
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("ran", result.stdout)
 
-    def test_a_rejected_sign_in_stops_before_anything_runs(self):
-        (self.tmp / "bin/gh").write_text("#!/bin/sh\necho WRONG\n")
+    def test_a_download_that_fails_stops_before_anything_runs(self):
+        self.served.unlink()
         result, _text = self.run_command()
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("installer ran", result.stdout)

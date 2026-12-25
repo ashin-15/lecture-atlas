@@ -1350,7 +1350,7 @@ class MapperTests(unittest.TestCase):
                 validate_loopback_url(bad)
 
     def test_a_reply_that_fails_the_source_checks_never_replaces_the_saved_map(self):
-        # Intent: the captain's task keeps the source checks as they are on every route that can write a map.
+        # Intent: the source checks stay as they are on every route that can write a map.
         vault = AccountVault(self.root / "vault", store=MemoryStore())
         vault.upsert_account(
             AccountMeta(id="claude_api", provider="claude_api", label="Claude", status="connected", billing_note="-",
@@ -1471,7 +1471,7 @@ class MapperTests(unittest.TestCase):
         self.assertIn("later occurrence", " ".join(validate_concept_map(self_link, self.passages, seconds)["nodes"][0]["issues"]))
 
     def test_oauth_token_error_classification_is_bounded_and_distinguishes_refresh(self):
-        """LEA-18: allowlisted RFC 6749 codes map to fixed messages without leaking bodies or secrets."""
+        """Allowlisted RFC 6749 codes map to fixed messages without leaking bodies or secrets."""
         import io
         from unittest.mock import patch
         from urllib.request import HTTPSHandler
@@ -1582,7 +1582,7 @@ class MapperTests(unittest.TestCase):
             self.assertIsNone(rf.exception.error_code)
 
     def test_invalid_grant_retains_isolated_pending_registration_for_fresh_retry(self):
-        """LEA-18: invalid_grant keeps only issued client_id outside verified accounts and replays no code."""
+        """invalid_grant keeps only issued client_id outside verified accounts and replays no code."""
         import io
         import stat
         from concurrent.futures import ThreadPoolExecutor

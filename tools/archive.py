@@ -9,7 +9,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 TARGET = "linux-x86_64"
-ROOT_FILES = ("CHANGELOG.md", "README.md", "pyproject.toml", "setup-asr")
+ROOT_FILES = ("CHANGELOG.md", "LICENSE", "README.md", "pyproject.toml", "setup-asr")
 EXECUTABLE = ("setup-asr",)
 # KaTeX 0.19.1, unmodified: the script, stylesheet, licence and the fonts the stylesheet names.
 KATEX_FONTS = (
@@ -56,6 +56,7 @@ DATA_FILES = (
 )
 REQUIRED = (
     "CHANGELOG.md",
+    "LICENSE",
     "README.md",
     "pyproject.toml",
     "setup-asr",
