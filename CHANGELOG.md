@@ -36,6 +36,10 @@ approved.
 - Choosing an audio file before transcription is set up now offers to set it up in the app, listing each
   download's size, host and licence, with progress and Cancel. Nothing downloads until you choose it. Setup,
   in the app or a terminal, no longer needs `uv` installed first.
+- Importing a recording shows the percentage transcribed and **Cancel import**, and closing the window
+  during an import now asks first.
+- Transcribing a long recording no longer needs memory in proportion to its length: it is read five
+  minutes at a time.
 - The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
   the course you are reading starts open.
 - **Edit class…** replaces Rename class and also changes a lecture's course, moving it under that heading

@@ -195,6 +195,7 @@ class Library:
         speech: TranscriptionHook,
         *,
         run=subprocess.run,
+        before_save=lambda: None,
     ) -> int:
         course, title = course.strip(), title.strip()
         if not course or not title:
@@ -217,6 +218,7 @@ class Library:
             passages = speech.transcribe(target)
             seconds = duration(target)
             replay = encode_replay(target, run)
+            before_save()
             with self.connect() as db:
                 lecture = self._insert(db, course, title, day, passages, replay, seconds)
                 if replay != target:

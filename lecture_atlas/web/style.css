@@ -25,8 +25,8 @@ button:disabled { opacity: .55; cursor: default; }
 button, h1, p, span, #kicker, small { overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
-header, .brand, .tools, #notice, h2, .actions, #player { display: flex; align-items: center; }
-header, #notice { justify-content: space-between; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--rail); }
+header, .brand, .tools, #notice, #import-notice, h2, .actions, #player { display: flex; align-items: center; }
+header, #notice, #import-notice { justify-content: space-between; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--rail); }
 .brand { font-size: 18px; font-weight: 660; letter-spacing: -.5px; gap: 10px; white-space: nowrap; }
 /* The logo is a filled drawing; undo the outline-icon defaults that the svg rule sets. */
 .brand svg { width: 26px; height: 26px; color: var(--accent); fill: currentColor; stroke: none; stroke-linecap: butt; }
@@ -43,9 +43,9 @@ button[aria-pressed=true] { background: var(--tint); color: var(--accent); borde
 input::placeholder { color: var(--muted); }
 .primary { color: #052132; background: var(--accent); border-color: var(--accent); }
 .primary:hover { background: #aff0ff; }
-#notice { padding-block: 8px; color: var(--accent); font-size: 13px; }
+#notice, #import-notice { padding-block: 8px; color: var(--accent); font-size: 13px; }
 #notice.error { color: var(--warn); }
-#notice button { padding: 4px 10px; }
+#notice button, #import-notice button { padding: 4px 10px; }
 .workspace { flex: 1; display: flex; min-height: 0; }
 nav, aside { flex: 0 0 clamp(208px, 20vw, 285px); min-width: 0; background: var(--rail); overflow: auto; scroll-padding-top: 66px; padding: 0 14px 20px; }
 nav { border-right: 1px solid var(--line); }

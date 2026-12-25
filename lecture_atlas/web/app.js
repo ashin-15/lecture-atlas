@@ -89,6 +89,13 @@ function notice(message, error = false, busy = false) {
   $('#notice-cancel').hidden = !(message && busy && activeModelRequest != null);
 }
 
+// Its own strip, so another message cannot replace a running import's percentage and Cancel.
+function importNotice(message, cancellable = true) {
+  $('#import-notice').hidden = !message;
+  $('#import-notice span').textContent = message;
+  $('#cancel-import').hidden = !cancellable;
+}
+
 function dialogFeedback(selector, message, error = false) {
   const el = $(selector);
   el.hidden = !message;
@@ -2182,6 +2189,10 @@ $('#notice-cancel').onclick = () => {
   $('#notice-cancel').hidden = true;
   send({ action: 'cancel_map' });
 };
+$('#cancel-import').onclick = () => {
+  importNotice('Cancelling import…', false);
+  send({ action: 'cancel_import' });
+};
 $('#choose').onclick = () => {
   if (isClassChangeBusy()) return;
   send({ action: 'choose' });
@@ -2722,7 +2733,8 @@ $('#details').onsubmit = event => {
   importDialog.close();
   importBusy = true;
   $('#choose').disabled = true;
-  notice('Importing locally… You can keep reading.', false, true);
+  notice('');
+  importNotice('Importing locally… You can keep reading.');
   send({ action: 'import', course: fields.course.value, title: fields.title.value, day: fields.day.value });
 };
 
@@ -2824,19 +2836,28 @@ window.receive = message => {
     } else {
       notice(message.value || 'Could not delete this class.', true);
     }
+  } else if (message.event === 'import_progress') {
+    // A percentage already queued when Cancel was pressed must not bring the button back.
+    if (importBusy && !$('#cancel-import').hidden) importNotice(`Transcribing ${message.value}%… You can keep reading.`);
+  } else if (message.event === 'import_cancelled') {
+    importBusy = false;
+    $('#choose').disabled = false;
+    importNotice('');
+    notice('Import cancelled. No lecture was added.');
   } else if (message.event === 'imported') {
     importBusy = false;
+    importNotice('');
     $('#choose').disabled = false;
     if (hasActiveHandoff()) {
       notice('Lecture imported. Finish your open dialog before opening it.');
       refreshCatalog().catch(showError);
     } else {
-      notice('');
       loadLibrary(message.value, true).catch(showError);
     }
   } else if (message.event === 'import_error') {
     importBusy = false;
     $('#choose').disabled = false;
+    importNotice('');
     notice(message.value, true);
   } else if (message.event === 'gemma_files') {
     gemmaFiles = message.value || gemmaFiles;

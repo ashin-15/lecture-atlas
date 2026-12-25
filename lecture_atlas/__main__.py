@@ -64,19 +64,33 @@ PROVIDER_IDS = frozenset(p["id"] for p in PROVIDER_CATALOG)
 
 
 class ImportJob:
-    """Closing the window must not leave a decoder or model processing a recording."""
+    """Cancel and closing the window must not leave a decoder or model processing a recording."""
 
-    def __init__(self):
+    def __init__(self, progress=lambda percent: None):
         self.lock = Lock()
         self.process = None
         self.cancelled = False
+        self.sealed = False
+        self.progress = progress
 
     def run(self, command, **kwargs):
         with self.lock:
             if self.cancelled:
                 raise ValueError("Import cancelled.")
             self.process = subprocess.Popen(command, **kwargs)
-        stdout, stderr = self.process.communicate()
+        if kwargs.get("stdout") == subprocess.PIPE:
+            # The speech worker reports its percentage while it runs. Its stderr is discarded, so
+            # reading this one pipe cannot deadlock.
+            lines = []
+            with self.process.stdout as pipe:
+                for line in pipe:
+                    lines.append(line)
+                    if line.startswith('{"progress":'):
+                        self.progress(json.loads(line)["progress"])
+            self.process.wait()
+            stdout, stderr = "".join(lines), None
+        else:
+            stdout, stderr = self.process.communicate()
         with self.lock:
             code = self.process.returncode
             self.process = None
@@ -86,9 +100,18 @@ class ImportJob:
 
     def cancel(self):
         with self.lock:
+            if self.sealed:
+                return
             self.cancelled = True
             if self.process:
                 self.process.kill()
+
+    def seal(self):
+        """Last step before the lecture is saved: after this, Cancel is too late."""
+        with self.lock:
+            if self.cancelled:
+                raise ValueError("Import cancelled.")
+            self.sealed = True
 
 
 class SetupJob:
@@ -246,6 +269,7 @@ class Desktop:
         self.pending = None
         self.job = None
         self.import_thread = None
+        self.close_question = None
         self.map_busy = False
         self.notes_busy = False
         self.delete_busy = False
@@ -270,6 +294,7 @@ class Desktop:
         self.window.set_default_size(1280, 840)
         self.window.set_size_request(820, 540)
         self.window.connect("destroy", self.close)
+        self.window.connect("delete-event", self.confirm_close)
         context = WebKit2.WebContext.new_ephemeral()
         context.get_website_data_manager().set_network_proxy_settings(
             WebKit2.NetworkProxyMode.NO_PROXY, None
@@ -419,9 +444,13 @@ class Desktop:
             # JavaScript can name a chapter, never a path to open.
             path, self.pending = self.pending, None
             job = ImportJob()
+            job.progress = lambda percent: self._idle_import_progress(job, percent)
             self.job = job
             self.import_thread = Thread(target=self.import_file, args=(path, message, job))
             self.import_thread.start()
+        elif action == "cancel_import":
+            if self.job:
+                self.job.cancel()
         elif action == "delete_lecture":
             self._handle_delete_lecture(message)
         elif action == "rename_lecture":
@@ -861,11 +890,41 @@ class Desktop:
 
         self._start_critical_thread(_worker)
 
+    def confirm_close(self, *_) -> bool:
+        """True keeps the window open."""
+        if not self.job:
+            return False
+        dialog = Gtk.MessageDialog(
+            transient_for=self.window,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text="Close while a lecture is importing?",
+        )
+        dialog.format_secondary_text("The import stops and no lecture is added. Your original file is not changed.")
+        dialog.add_buttons("Keep importing", Gtk.ResponseType.CANCEL, "Close and stop import", Gtk.ResponseType.CLOSE)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        self.close_question = dialog
+        answer = dialog.run()
+        self.close_question = None
+        dialog.destroy()
+        return answer != Gtk.ResponseType.CLOSE
+
+    def _idle_import_progress(self, job, percent):
+        def _deliver():
+            if job is self.job and not job.cancelled:
+                self.notify("import_progress", percent)
+            return False
+
+        GLib.idle_add(_deliver)
+
     def _idle_finish_import(self, job, event, value):
         def _deliver():
             if job is self.job:
                 self.job = None
                 self.import_thread = None
+                # Its warning is no longer true once the import has ended; the window stays open.
+                if getattr(self, "close_question", None):
+                    self.close_question.response(Gtk.ResponseType.CANCEL)
             self.notify(event, value)
             return False
 
@@ -1600,9 +1659,13 @@ class Desktop:
                 message["day"],
                 asr.FasterWhisper(job.run),
                 run=job.run,
+                before_save=job.seal,
             )
         except ValueError as error:
-            self._idle_finish_import(job, "import_error", str(error))
+            if job.cancelled:
+                self._idle_finish_import(job, "import_cancelled", None)
+            else:
+                self._idle_finish_import(job, "import_error", str(error))
         except (OSError, sqlite3.Error, wave.Error, EOFError):
             self._idle_finish_import(
                 job,
