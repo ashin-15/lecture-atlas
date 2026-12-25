@@ -17,6 +17,8 @@ approved.
 
 ### Added
 
+- The Courses panel groups lectures under one collapsible heading per course, with a lecture count. Only
+  the course you are reading starts open.
 - Claude on your own Claude plan, through the installed Claude Code, writes the study document and the
   plain map. Text goes to Anthropic, which keeps it 30 days, or 5 years if you allow model
   improvement in your Claude settings.

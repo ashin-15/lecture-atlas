@@ -49,23 +49,29 @@ aside { border-left: 1px solid var(--line); }
 h2 { position: sticky; top: 0; z-index: 1; justify-content: space-between; font-size: 15px; font-weight: 600; margin: 0; padding: 24px 7px 17px; background: var(--rail); }
 small { font-size: 12px; font-weight: 450; color: var(--muted); }
 .chapter, .node { width: 100%; align-items: flex-start; flex-direction: column; gap: 6px; background: transparent; border: 1px solid transparent; border-radius: 10px; }
-.chapter { display: flex; padding: 13px 14px; margin-bottom: 8px; color: var(--body); }
-.chapter .code { font: 600 11px var(--mono); letter-spacing: .05em; color: var(--muted); }
-.chapter-row { position: relative; margin-bottom: 8px; border: 1px solid transparent; border-radius: 10px; }
+.chapter { display: flex; padding: 10px 12px; margin-bottom: 8px; color: var(--body); }
+.chapter-row { position: relative; margin: 0 0 4px 14px; border: 1px solid transparent; border-radius: 10px; }
 .chapter-row .chapter { margin-bottom: 0; }
+.course-group { margin-bottom: 6px; }
+.course-group summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 10px 8px; border-radius: 8px; cursor: pointer; list-style: none; font-weight: 600; }
+.course-group summary:hover { background: var(--tint); }
+.course-group summary svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted); }
+.course-group[open] summary svg { transform: rotate(90deg); }
+.course-group summary small { margin-left: auto; white-space: nowrap; }
+/* 22px is the arrow and its gap: a long name stays beside the arrow and only the count moves down. */
+.course-name { min-width: 0; max-width: calc(100% - 22px); }
+.course-group.has-current .course-name { color: var(--accent); }
 .chapter-row.is-current { background: var(--panel); border-color: #30405a; }
 .chapter-row.is-current .chapter { background: transparent; border-color: transparent; }
 .chapter-row.is-current .chapter:hover:not(:disabled) { background: var(--tint); border-color: var(--accent); }
-.chapter-row.is-current .code { color: var(--accent); }
-.chapter-top { width: 100%; display: flex; align-items: center; min-height: 22px; }
-.chapter-row.has-actions .chapter-top { padding-right: 58px; }
+.chapter-row.has-actions .chapter-title { padding-right: 58px; }
 .chapter-actions { position: absolute; top: 8px; right: 8px; display: flex; align-items: center; gap: 4px; z-index: 1; }
 button.chapter-action { width: 26px; height: 26px; padding: 0; border-radius: 6px; background: var(--rail); border: 1px solid var(--line); color: var(--muted); flex-shrink: 0; }
 button.chapter-action svg { width: 14px; height: 14px; }
 button.chapter-action:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: var(--tint); }
 button.chapter-action.danger-icon:hover:not(:disabled) { color: var(--warn); border-color: var(--warn); background: #221b19; }
 .chapter[aria-current=true] { background: var(--panel); border-color: #30405a; }
-.chapter[aria-current=true] .code, .node[aria-current=true], time, #kicker { color: var(--accent); }
+.node[aria-current=true], time, #kicker { color: var(--accent); }
 .chapter small { line-height: 1.65; }
 .node { display: flex; position: relative; padding: 10px 10px 10px 33px; font-size: 13px; color: var(--body); gap: 3px; }
 .node::before { content: ''; position: absolute; left: 15px; width: 1px; background: #334158; height: calc(100% + 2px); top: 20px; }
@@ -190,7 +196,9 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
   .tools button { padding-inline: 8px; }
   nav, aside { flex-basis: 190px; padding-inline: 8px; }
   .chapter { padding-inline: 10px; }
-  .chapter-row.has-actions .chapter-top { padding-right: 54px; }
+  .course-group summary { padding-inline: 4px; }
+  .chapter-row { margin-left: 8px; }
+  .chapter-row.has-actions .chapter-title { padding-right: 54px; }
   .chapter-actions { top: 7px; right: 6px; gap: 3px; }
   button.chapter-action { width: 24px; height: 24px; }
   .passage { font-size: 14px; padding: 12px; }

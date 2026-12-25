@@ -15,6 +15,9 @@ const fields = $('#details').elements;
 const MAX_TITLE_UTF16 = 240;
 
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
+// Keys of the course headings that are open. Memory only: each launch serves a new local origin,
+// so browser storage would not survive a restart.
+const openCourses = new Set();
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
 let currentMap = null, currentNotes = null, contextTab = 'timeline';
 let gemmaFiles = { present: false, bytes: 0 };
@@ -393,7 +396,7 @@ function renderChapterList() {
   }
   const searching = isSearching();
   const busy = isClassChangeBusy();
-  $('#chapters').replaceChildren(...chapters.map(c => {
+  const lectureRow = c => {
     const isCurrent = c.id === chapter?.id;
     const row = element('div', null, 'chapter-row' + (isCurrent ? ' is-current' : '') + (isCurrent && !searching ? ' has-actions' : ''));
     row.dataset.lectureId = String(c.id);
@@ -406,9 +409,7 @@ function renderChapterList() {
     const meta = [day(c.day)];
     if (c.seconds) meta.push(time(c.seconds));
     if (c.gaps) meta.push(count(c.gaps, 'gap'));
-    const top = element('div', null, 'chapter-top');
-    top.append(element('span', c.course, 'code'));
-    item.append(top, element('span', c.title, 'chapter-title'), element('small', meta.join(' · ')));
+    item.append(element('span', c.title, 'chapter-title'), element('small', meta.join(' · ')));
     item.onclick = () => {
       if (isClassChangeBusy()) return;
       openChapter(c.id).catch(showError);
@@ -445,7 +446,35 @@ function renderChapterList() {
       row.append(actions);
     }
     return row;
+  };
+  $('#chapters').replaceChildren(...courseGroups().map(group => {
+    const box = element('details', null, 'course-group');
+    box.open = openCourses.has(group.key);
+    box.classList.toggle('has-current', group.lectures.some(c => c.id === chapter?.id));
+    box.ontoggle = () => box.open ? openCourses.add(group.key) : openCourses.delete(group.key);
+    const heading = element('summary');
+    heading.append(makeIconSvg('M7.5 5l5 5-5 5'), element('span', group.name, 'course-name'),
+      element('small', count(group.lectures.length, 'lecture')));
+    box.append(heading, ...group.lectures.map(lectureRow));
+    return box;
   }));
+}
+
+function courseKey(name) {
+  return name.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+// The catalog is already in class order, so each course's lectures stay oldest first.
+function courseGroups() {
+  const byKey = new Map();
+  for (const c of chapters) {
+    const key = courseKey(c.course);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(c);
+  }
+  // A course is spelt as on its first imported lecture, which has the lowest id.
+  return Array.from(byKey, ([key, lectures]) => ({ key, lectures, name: lectures.reduce((a, b) => a.id < b.id ? a : b).course }))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 }
 
 function syncClassActionVisibility() {
@@ -474,8 +503,6 @@ function syncClassActionVisibility() {
 function patchChapterLabels(updated) {
   const row = document.querySelector(`#chapters .chapter-row[data-lecture-id="${updated.id}"]`);
   if (row) {
-    const codeEl = row.querySelector('.code');
-    if (codeEl) codeEl.textContent = updated.course;
     const titleEl = row.querySelector('.chapter-title');
     if (titleEl) titleEl.textContent = updated.title;
     const metaEl = row.querySelector('small');
@@ -529,7 +556,7 @@ function busyReasonForRename() {
 function pickFallbackChapter(deleted, list) {
   const surviving = list.filter(c => c.id !== deleted.id);
   if (!surviving.length) return null;
-  const sameCourse = list.filter(c => c.course === deleted.course);
+  const sameCourse = list.filter(c => courseKey(c.course) === courseKey(deleted.course));
   const idx = sameCourse.findIndex(c => c.id === deleted.id);
   if (idx >= 0) {
     if (idx + 1 < sameCourse.length) return sameCourse[idx + 1].id;
@@ -691,13 +718,13 @@ async function openChapter(id, target, auto = false) {
     seek.max = chapter.seconds || 0;
     meter(0);
     renderChapterList();
-    $(`#chapter-${id}`)?.scrollIntoView({ block: 'nearest' });
     renderTimeline();
     renderConceptMap();
     renderStudyNotes();
     renderExplanation();
     setReaderMode('notes');
   }
+  revealLecture(chapter);
   search.value = '';
   showPassages();
   if (target) {
@@ -706,6 +733,14 @@ async function openChapter(id, target, auto = false) {
   } else {
     $('#reader').scrollTop = 0;
   }
+}
+
+function revealLecture(lecture) {
+  const item = $(`#chapter-${lecture.id}`);
+  if (!item) return;
+  openCourses.add(courseKey(lecture.course));
+  item.closest('details').open = true;
+  item.scrollIntoView({ block: 'nearest' });
 }
 
 function setContextTab(tab) {

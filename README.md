@@ -16,7 +16,8 @@ python3 -m lecture_atlas
 
 Requires Python 3.12 or newer with SQLite FTS5, PyGObject, GTK 3, WebKitGTK 4.1 and GStreamer WAV playback. Sign in with ChatGPT additionally requires the Python `cryptography` package for ID-token signature verification; the offline reader works without it. The Claude plan and Codex options need the Claude Code or Codex program, installed and signed in by you. The two bundled chapters and text imports need no model or download. The short history and mathematics excerpts use original scripts narrated locally with Flite. Their timings refer to these recordings.
 
-- Select a dated lecture under **Courses**. Toggle either side panel to give the reader more space.
+- Lectures sit under one heading per course under **Courses**, oldest first, with courses in alphabetical order. Names that differ only in capitals or extra spaces count as the same course. A new course name at **Import** adds a heading.
+- Click a heading to open or close it, then select a dated lecture. Only the course you are reading starts open, and opening a lecture opens its course. Toggle either side panel to give the reader more space.
 - Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** to listen, or drag the time slider. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
 - Search all lectures for a phrase. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
