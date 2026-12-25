@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Install a built release archive with the real installer, launch it and remove it, all offline.
 
-Usage: journey.py ASSETS_DIR VERSION [--keep-home DIR]. Needs a display (Xvfb). The GitHub CLI is the
-recording stand-in from tests/standin, serving ASSETS_DIR as if it were a signed, immutable release,
-so no network, account or model is involved. Used by the gate and on clean distribution images.
+Usage: journey.py ASSETS_DIR VERSION [--keep-home DIR]. Needs a display (Xvfb) and openssl. GitHub is
+the loopback HTTPS stand-in from tests/standin, serving ASSETS_DIR as if it were an immutable release,
+and the installer finds no GitHub CLI, so no network, account or model is involved. Used by the gate
+and on clean distribution images.
 """
 
-import hashlib
 import json
 import os
 import shutil
@@ -19,23 +19,22 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests/standin"))
+
+from github_https import GitHub  # noqa: E402
 
 
-def serve(gh: Path, assets: Path, version: str):
+def serve(fixture: Path, assets: Path, version: str):
     tag = f"v{version}"
-    (gh / "assets" / tag).mkdir(parents=True)
-    listing, signed = [], {}
+    (fixture / "assets" / tag).mkdir(parents=True)
+    listing = []
     for path in sorted(assets.iterdir()):
-        shutil.copy(path, gh / "assets" / tag / path.name)
+        shutil.copy(path, fixture / "assets" / tag / path.name)
         listing.append({"name": path.name, "size": path.stat().st_size})
-        signed[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest = json.loads((assets / "MANIFEST.json").read_text())
-    (gh / "releases.json").write_text(json.dumps({tag: {"tag_name": tag, "draft": False, "prerelease": False,
-                                                        "immutable": True, "assets": listing}}))
-    (gh / "refs.json").write_text(json.dumps({tag: manifest["commit"]}))
-    (gh / "signed.json").write_text(json.dumps({tag: signed}))
-    (gh / "unverified.txt").write_text("")
-    (gh / "calls.log").write_text("")
+    (fixture / "releases.json").write_text(json.dumps({tag: {"tag_name": tag, "draft": False, "prerelease": False,
+                                                             "immutable": True, "assets": listing}}))
+    (fixture / "refs.json").write_text(json.dumps({tag: manifest["commit"]}))
 
 
 def check(condition, message):
@@ -47,22 +46,23 @@ def check(condition, message):
 def main():
     assets, version = Path(sys.argv[1]).resolve(), sys.argv[2]
     work = Path(tempfile.mkdtemp(prefix="journey-"))
+    github = GitHub(work / "github").__enter__()
     try:
-        home, gh, bindir = work / "home", work / "gh", work / "bin"
-        for folder in (home, gh, bindir):
+        home, fixture, bindir = work / "home", work / "github", work / "bin"
+        for folder in (home, fixture, bindir):
             folder.mkdir()
-        serve(gh, assets, version)
-        (bindir / "gh").write_text(f'#!/bin/sh\nFAKE_GH="{gh}" exec "{ROOT / "tests/standin/gh_installer"}" "$@"\n')
-        (bindir / "gh").chmod(0o755)
+        serve(fixture, assets, version)
         env = {k: v for k, v in os.environ.items() if k in ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY",
                                                            "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "LANG")}
-        env.update(PATH=f"{bindir}:{os.environ['PATH']}", HOME=str(home), XDG_DATA_HOME=str(home / ".local/share"),
+        env.update(PATH=os.environ["PATH"], HOME=str(home), XDG_DATA_HOME=str(home / ".local/share"),
                    XDG_CACHE_HOME=str(home / ".cache"), XDG_CONFIG_HOME=str(home / ".config"),
                    XDG_RUNTIME_DIR=str(work / "run"))
         (work / "run").mkdir(mode=0o700)
 
         def installer(*args):
-            return subprocess.run([sys.executable, "-I", str(ROOT / "install.py"), *args], env=env,
+            # An empty PATH folder: there is no GitHub CLI to sign in with.
+            return subprocess.run([sys.executable, "-I", str(ROOT / "install.py"), *args],
+                                  env={**env, **github.env(), "PATH": str(bindir)},
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
 
         result = installer()
@@ -118,9 +118,10 @@ def main():
         check(removed.returncode == 0 and not (home / ".local/opt/lecture-atlas").exists()
               and not launcher.exists() and not entry.exists(), "uninstall removes the app")
         check(library.exists(), "uninstall keeps the library")
-        calls = (gh / "calls.log").read_text()
-        check("token_in_env=True" not in calls, "no credential reached the stand-in gh")
+        check(github.requests and not any("authorization" in r[2] for r in github.requests),
+              "the installer downloaded from the stand-in without any sign-in")
     finally:
+        github.__exit__()
         shutil.rmtree(work, ignore_errors=True)
 
 

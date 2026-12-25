@@ -1,19 +1,16 @@
-# Installing Lecture Atlas from one private link
+# Installing Lecture Atlas from one link
 
-Linux x86-64 only: current CachyOS and Ubuntu 24.04 LTS with a graphical session. The repository is
-private, so the link works for people who can read it and are signed in with the GitHub CLI
-(`gh auth login`); there is no anonymous download.
+Linux x86-64 only: current CachyOS and Ubuntu 24.04 LTS with a graphical session. Installing needs no
+GitHub account, sign-in or GitHub CLI.
 
 ## The command
 
 The release notes of each installer release carry the exact command. Its shape, produced by
 `tools/bootstrap_command.py --commit <reviewed commit>`, is:
 
-1. `gh auth token | sed ...` sends your GitHub credential straight into curl's header input
-   (`-H @-`), never into the URL, an argument or the terminal.
-2. curl fetches `install.py` from one fixed GitHub contents URL at a **pinned commit**, over HTTPS,
-   following no redirects.
-3. `sha256sum -c` checks the file against the digest written in the command. Only then does
+1. curl fetches `install.py` from one fixed `raw.githubusercontent.com` URL at a **pinned commit**,
+   over HTTPS, following no redirects.
+2. `sha256sum -c` checks the file against the digest written in the command. Only then does
    `/usr/bin/python3 -I install.py` run.
 
 The digest in the command, not the network, is what authenticates the installer, so copy the command
@@ -28,9 +25,13 @@ Append flags to the last line (for example `install.py --check`).
   a terminal, runs that one command with administrator access; the package manager then shows its own transaction (added and removed packages) and asks before acting. `--deps check` (or `--check`) lists the
   command and never elevates. Declining, no terminal or no sudo stops without changes.
 - Selects the latest stable (not draft, not prerelease) release, or `--version X.Y.Z`. It requires an
-  **immutable** release, runs `gh release verify` and `gh release verify-asset` on all three assets,
-  compares sizes and SHA-256 values with `SHA256SUMS` and `MANIFEST.json`, and checks that the tag
-  points at the manifest's commit. Anything missing, duplicated or different stops before extraction.
+  **immutable** release, downloads its three files over HTTPS, compares sizes and SHA-256 values with
+  `SHA256SUMS` and `MANIFEST.json`, and checks that the tag points at the manifest's commit. Anything
+  missing, oversized, duplicated or different stops before extraction.
+- Talks only to GitHub and sends no credential. The one redirect it follows is from a release download
+  to GitHub's download hosts (`release-assets.githubusercontent.com` or
+  `objects.githubusercontent.com`), over HTTPS. GitHub limits how many requests one network address may
+  make without signing in; if the installer reports that limit, try again in an hour.
 - Extracts only the manifest's regular files, with the manifest's modes, into a staging folder on the
   same filesystem (no links, devices, duplicate or escaping names; size limits; free-space check),
   starts the staged code against a throwaway library, and only then switches.
@@ -43,6 +44,16 @@ Append flags to the last line (for example `install.py --check`).
   newer format.
 - Needs the app closed before it switches versions. Before an update it saves a consistent copy of the
   library database under `$XDG_DATA_HOME/lecture-atlas/backups/`.
+
+## What is checked, and what is not
+
+The installer does **not** check GitHub's separate release signature (the attestation that
+`gh release verify` reads), because reading it needs a sign-in. `SHA256SUMS` and `MANIFEST.json` come
+from the same release as the archive, so they catch damaged or mismatched files, not a release that
+GitHub itself serves wrongly. For that, it relies on HTTPS to GitHub and on the release being
+immutable, so its files and tag cannot be changed after publication. If you have the GitHub CLI signed
+in, you can check the signature yourself with
+`gh release verify vX.Y.Z --repo ashin-15/lecture-atlas`.
 
 ## Rollback and uninstall
 
@@ -71,7 +82,7 @@ system package. Saved sign-ins stay until you disconnect them in the app.
 ## Checking the installer on clean systems
 
 `tools/journey.py` (part of `tools/check.sh`) installs a built archive with the real installer against
-a stand-in `gh`, launches it and uninstalls. `tools/distro_journey.py ubuntu|cachyos ASSETS VERSION`
+a loopback HTTPS stand-in for GitHub, with no GitHub CLI, launches it and uninstalls. `tools/distro_journey.py ubuntu|cachyos ASSETS VERSION`
 repeats that in disposable Ubuntu 24.04 and CachyOS containers, including the missing-package prompts,
-and runs the install itself with no network. Real GitHub signatures are the one part these cannot
-stand in for; the first installer release is verified against the real service.
+and runs the install itself with no network. The real GitHub service is the one part these cannot
+stand in for; each release's printed command is verified against it.

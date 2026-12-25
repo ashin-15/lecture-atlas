@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Print the one-link install command for a reviewed commit of install.py.
 
-The command fetches install.py from one fixed GitHub contents URL at that commit, checks it against
-the sha256 printed here, and only then runs it. The sha256 is computed from the commit's own bytes,
-so review the commit, then give the command to people through a channel you trust: the digest in
+The command fetches install.py from one fixed GitHub URL at that commit, with no sign-in, checks it
+against the sha256 printed here, and only then runs it. The sha256 is computed from the commit's own
+bytes, so review the commit, then give the command to people through a channel you trust: the digest in
 the command, not the network, is what authenticates the installer.
 """
 
@@ -19,9 +19,8 @@ TEMPLATE = """( set -eu
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
 cd "$d"
-gh auth token --hostname github.com | sed 's/^/Authorization: Bearer /' | curl -qfsS --proto '=https' --max-time 120 -H @- \\
-  -H 'Accept: application/vnd.github.raw+json' \\
-  'https://api.github.com/repos/{repo}/contents/install.py?ref={commit}' -o install.py
+curl -qfsS --proto '=https' --max-time 120 \\
+  'https://raw.githubusercontent.com/{repo}/{commit}/install.py' -o install.py
 echo '{digest}  install.py' | sha256sum -c -
 /usr/bin/python3 -I install.py{args} )"""
 

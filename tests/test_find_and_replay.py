@@ -4,8 +4,7 @@ Intent (approved plan, "Find words in any order and replay faster"): "Search fin
 any order (matrix eigenvalues finds the sample), exact phrases first and quoted text exact; the player has 1x to 2x
 speed, 10 seconds back and forward and Space to play; toolbar names do not split mid-word down to 820 pixels wide."
 
-Intent for the panel buttons (the person's words, pointing at Courses and Context in the top bar): "Move this to the
-respective windows itself instead of it being in the top bar."
+Intent for the panel buttons (requested): the Courses and Context buttons sit in their own panels instead of the top bar.
 """
 
 from __future__ import annotations

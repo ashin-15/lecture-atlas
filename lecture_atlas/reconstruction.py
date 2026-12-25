@@ -1,7 +1,7 @@
-"""Standalone structural validation for LEA-26 bounded algebra reconstruction.
+"""Standalone structural validation for bounded algebra reconstruction.
 
-Interface for LEA-26 integration
-----------------------------------
+Interface for integration
+-------------------------
 This module has no dependency on Notes, reader, provider, consent, or document
 schema code. Pass simple immutable inputs describing the two known source
 anchors and the proposed AI bridge steps:

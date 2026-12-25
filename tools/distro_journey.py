@@ -7,8 +7,8 @@ Usage: distro_journey.py ubuntu|cachyos ASSETS_DIR VERSION
 2. Missing desktop packages: --check lists the exact command and changes nothing; with no terminal it
    stops; declining changes nothing; confirming runs only the fixed package command.
 3. The container is snapshotted and re-run with NO network: the installer installs the release from the
-   stand-in GitHub CLI, the launcher starts the app, a window shows the bundled lectures, a rerun is a
-   no-op and uninstall keeps the library.
+   loopback stand-in for GitHub with no GitHub CLI installed, the launcher starts the app, a window
+   shows the bundled lectures, a rerun is a no-op and uninstall keeps the library.
 Everything it creates (containers, the snapshot image) is removed at the end.
 """
 
@@ -60,10 +60,15 @@ def main():
                "script -qec 'python3 -I /src/install.py' /dev/null")
 
         def step(script):
-            r = docker("exec", name, "sh", "-c", f"cd /home/tester && {as_user}\"{script}\"", check=False)
+            # A closed proxy port: these steps never reach the real GitHub. The package manager runs with
+            # its own clean environment, so it still reaches its mirrors.
+            r = docker("exec", name, "sh", "-c", f"cd /home/tester && {as_user}\"export HTTPS_PROXY=http://127.0.0.1:9; {script}\"",
+                       check=False)
             return r.returncode, r.stdout + r.stderr
 
         # -- the container must start without the desktop packages
+        code, _ = step("command -v gh")
+        expect(code != 0, "clean image has no GitHub CLI")
         probe = "python3 -c 'import gi'"
         code, _ = step(probe)
         expect(code != 0, "clean image has no PyGObject")

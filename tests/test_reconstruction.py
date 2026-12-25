@@ -1,6 +1,6 @@
-"""Synthetic tests for LEA-27 standalone bounded algebra reconstruction checks.
+"""Synthetic tests for standalone bounded algebra reconstruction checks.
 
-Each test states the LEA-24/LEA-27 intent it guards. All fixtures are disposable
+Each test states the intent it guards. All fixtures are disposable
 and independent of unfinished Notes code, live services, or private lectures.
 """
 
@@ -73,10 +73,10 @@ def _basel_candidate(**overrides) -> ReconstructionCandidate:
 
 
 class ReconstructionValidationTests(unittest.TestCase):
-    """Intent: LEA-24 approved bridge rules and LEA-27 standalone contract."""
+    """Intent: the approved bridge rules and standalone contract."""
 
     def test_valid_basel_bridge_between_two_clear_ordered_anchors(self) -> None:
-        # Intent: LEA-24 Basel worked example allows short labeled algebra between clear ordered anchors.
+        # Intent: bridge rules, Basel worked example allows short labeled algebra between clear ordered anchors.
         result = validate_reconstruction(_basel_candidate())
         self.assertTrue(result.allowed)
         self.assertTrue(result.preserve_gap)
@@ -90,7 +90,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         self.assertEqual(filter_for_surface(result, "notes"), result.display_steps)
 
     def test_basel_final_only_preserves_gap_and_withholds_steps(self) -> None:
-        # Intent: LEA-24 explicitly states final-only Basel sum must preserve the gap without guessing.
+        # Intent: bridge rules, explicitly states final-only Basel sum must preserve the gap without guessing.
         candidate = _basel_candidate(start_anchor=None)
         result = validate_reconstruction(candidate)
         self.assertFalse(result.allowed)
@@ -110,7 +110,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         self.assertEqual(result.known_anchor_ids, ("a-basel-start",))
 
     def test_structural_validation_does_not_claim_mathematical_correctness(self) -> None:
-        # Intent: LEA-27 must distinguish structural validation from mathematical correctness.
+        # Intent: the standalone contract must distinguish structural validation from mathematical correctness.
         wrong_math_steps = (
             ReconstructedStep(step_id="s-wrong-1", expression="Subtract π²/3 incorrectly: 4S = π²/3."),
             ReconstructedStep(step_id="s-wrong-2", expression="Divide by 4: S = π²/12."),
@@ -122,7 +122,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         self.assertEqual(result.mathematical_correctness, "not_verified")
 
     def test_unclear_and_conflicting_sign_anchors_are_rejected(self) -> None:
-        # Intent: LEA-24 forbids reconstructing across unclear audio or conflicting audio/transcript signs.
+        # Intent: bridge rules, forbids reconstructing across unclear audio or conflicting audio/transcript signs.
         unclear_start = replace(_basel_start(), is_clear=False)
         res_unclear = validate_reconstruction(_basel_candidate(start_anchor=unclear_start))
         self.assertFalse(res_unclear.allowed)
@@ -208,7 +208,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         self.assertIn("gap_only_anchor", {i.code for i in validate_reconstruction(_basel_candidate(start_anchor=gap_only_start)).issues})
 
     def test_gap_must_stay_preserved_and_inputs_hideable(self) -> None:
-        # Intent: LEA-24 requires preserving the gap, keeping inputs separate, and allowing hiding without changing the lecture account.
+        # Intent: bridge rules, requires preserving the gap, keeping inputs separate, and allowing hiding without changing the lecture account.
         self.assertIn("gap_not_preserved", {i.code for i in validate_reconstruction(_basel_candidate(gap_preserved=False)).issues})
         self.assertIn("missing_gap_id", {i.code for i in validate_reconstruction(_basel_candidate(gap_id="")).issues})
         self.assertIn("inputs_not_separate", {i.code for i in validate_reconstruction(_basel_candidate(known_inputs_separate=False)).issues})
@@ -252,7 +252,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         )
 
     def test_unsupported_premises_are_rejected(self) -> None:
-        # Intent: LEA-24 forbids inferring unheard premises.
+        # Intent: bridge rules, forbids inferring unheard premises.
         res_candidate = validate_reconstruction(
             _basel_candidate(unsupported_premises=("Assume Parseval identity on [-π, π]",))
         )
@@ -281,7 +281,7 @@ class ReconstructionValidationTests(unittest.TestCase):
         self.assertTrue(res_ok.allowed)
 
     def test_revision_leakage_is_rejected_and_filtered_out(self) -> None:
-        # Intent: LEA-24 excludes reconstructions from Explanation, formula sheet, checklist, and future evidence.
+        # Intent: bridge rules, excludes reconstructions from Explanation, formula sheet, checklist, and future evidence.
         for target in sorted(FORBIDDEN_REVISION_TARGETS):
             with self.subTest(target=target):
                 result = validate_reconstruction(_basel_candidate(revision_targets=(target,)))

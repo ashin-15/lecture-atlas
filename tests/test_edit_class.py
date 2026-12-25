@@ -1,7 +1,7 @@
 """Edit class: changing a lecture's course after import, from the dialog down to the saved library.
 
-Intent (the person's words): "let's group each courses right. So if I add a course name or if it's the same course name,
-it should be under one group, so it's more easier to navigate through the lectures." Their approved plan adds: Edit
+Intent (requested): lectures with the same course name sit under one group, so they are easier to move through. The
+approved plan adds: Edit
 class saves title and course together, the lecture moves to that course's heading, its notes, map, checklist, recording
 and playback position stay, the change survives a restart, and blank or unchanged input is refused.
 """

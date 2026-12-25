@@ -81,9 +81,6 @@ def release_states(gh, repo: str, tag: str) -> list[str]:
 
 
 def remote_guards(gh, repo: str, tag: str, commit: str, staged_draft: bool) -> None:
-    info = json.loads(_read(gh, ["api", f"repos/{repo}"], "repository visibility"))
-    if info.get("private") is not True:
-        raise Refused(f"{repo} is not confirmed private")
     if tag_exists(gh, repo, tag):
         raise Refused(f"tag {tag} already exists and tags are never moved or reused")
     states = release_states(gh, repo, tag)
@@ -239,11 +236,8 @@ def publish(root, version, assets, event, ref, repo, commit, approved_sha256, re
 
 def verify_published(version: str, repo: str, approved_sha256: str, commit: str, gh,
                      keep: Path | None = None) -> None:
-    """Private, immutable, signed, at the approved commit, with every attachment re-downloaded."""
+    """Immutable, signed, at the approved commit, with every attachment re-downloaded."""
     tag = f"v{version}"
-    info = json.loads(_read(gh, ["api", f"repos/{repo}"], "repository visibility"))
-    if info.get("private") is not True:
-        raise Refused(f"{repo} is not confirmed private")
     release = json.loads(_read(gh, ["api", f"repos/{repo}/releases/tags/{tag}"], f"release {tag}"))
     if release.get("draft") or not release.get("immutable"):
         raise Refused(f"{tag} is not a published immutable release")
@@ -323,7 +317,7 @@ def main(argv=None):
         elif args.cmd == "verify-published":
             keep = Path(args.download_to) if args.download_to else None
             verify_published(args.version, args.repo, args.approved_sha256, args.commit, real_gh, keep)
-            print(f"v{args.version} verified: approved bytes, private, immutable, signed, tag at {args.commit}")
+            print(f"v{args.version} verified: approved bytes, immutable, signed, tag at {args.commit}")
         else:
             common = (root, args.version, Path(args.assets), args.event, args.ref, args.repo, args.commit)
             if args.cmd == "preflight":

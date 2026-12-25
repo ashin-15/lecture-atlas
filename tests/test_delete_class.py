@@ -1,4 +1,4 @@
-"""Tests for safe individual class deletion (LEA-29, class_scope=all)."""
+"""Tests for safe individual class deletion (class_scope=all)."""
 
 import json
 import os
@@ -78,7 +78,7 @@ class DeleteClassTests(unittest.TestCase):
             db.execute("INSERT INTO words(words, rank) VALUES('integrity-check', 1)")
 
     def test_delete_removes_dependent_rows_and_keeps_fts_consistent(self):
-        # Intent: LEA-29 storage cleanup (notes, checklist, map, passages, FTS5 text/tag).
+        # Intent: class deletion, storage cleanup (notes, checklist, map, passages, FTS5 text/tag).
         lid = self._import_txt(
             "Zeppelin.txt",
             "Zeppelin airships crossed the Atlantic.\n[Board chart not captured.]",
@@ -114,7 +114,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok()
 
     def test_duplicate_title_course_date_deletes_only_targeted_id(self):
-        # Intent: LEA-29 "a class is a single dated lecture, not every entry sharing a course, date or title."
+        # Intent: class deletion, "a class is a single dated lecture, not every entry sharing a course, date or title."
         first = self._import_txt("Same.txt", "Unique alpha token.", course="CS 101", day="2026-10-10")
         second = self._import_txt("Same.txt", "Unique beta token.", course="CS 101", day="2026-10-10")
         self.assertNotEqual(first, second)
@@ -134,7 +134,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok()
 
     def test_course_name_retained_and_served_after_last_class_deleted(self):
-        # Intent: LEA-29 keep exact course name for Import even when final class is deleted.
+        # Intent: class deletion, keep exact course name for Import even when final class is deleted.
         lid = self._import_txt("Only.txt", "Only passage in rare course.", course="BIO 499", day="2026-10-20")
         self.library.delete_lecture(lid, expected_course="BIO 499", expected_title="Only", expected_day="2026-10-20", expected_sample=False)
         self.assertIn("BIO 499", self.library.known_courses())
@@ -146,7 +146,7 @@ class DeleteClassTests(unittest.TestCase):
             self.assertIn("BIO 499", courses)
 
     def test_non_reused_lecture_ids_and_reimport_does_not_restore_work(self):
-        # Intent: LEA-29 nonreused IDs across restarts; reimport is a new class.
+        # Intent: class deletion, nonreused IDs across restarts; reimport is a new class.
         first = self._import_txt("First.txt", "First note text.", course="ECON 101", day="2026-10-01")
         self._seed_notes_and_map(first)
         self.library.delete_lecture(first, expected_course="ECON 101", expected_title="First", expected_day="2026-10-01", expected_sample=False)
@@ -161,7 +161,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok(reopened)
 
     def test_sample_deletion_persists_across_reopen_and_allows_empty_library_import(self):
-        # Intent: submitted class_scope=all removes samples per library without touching bundled files.
+        # Intent: the approved class_scope=all removes samples per library without touching bundled files.
         history_wav = SAMPLES / "history.wav"
         math_wav = SAMPLES / "math.wav"
         history_bytes = history_wav.read_bytes()
@@ -198,7 +198,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok(reopened)
 
     def test_audio_deletion_removes_only_own_replay_and_protects_source_and_other_classes(self):
-        # Intent: LEA-29 audio safety.
+        # Intent: class deletion, audio safety.
         lid1, src1 = self._import_audio("one.wav", title="One")
         lid2, src2 = self._import_audio("two.wav", title="Two")
         src1_bytes = src1.read_bytes()
@@ -219,7 +219,7 @@ class DeleteClassTests(unittest.TestCase):
         self.assertTrue(src2.is_file())
 
     def test_unsafe_replay_targets_are_refused(self):
-        # Intent: LEA-29 refuse symlinks, hardlinks, non-UUID names.
+        # Intent: class deletion, refuse symlinks, hardlinks, non-UUID names.
         lid, _ = self._import_audio("link.wav", title="Linked")
         replay = self.library.audio(lid)
         hardlink = self.root / "hardlink.wav"
@@ -233,7 +233,7 @@ class DeleteClassTests(unittest.TestCase):
         self.assertTrue(hardlink.exists())
 
     def test_pending_cleanup_retries_safely_on_reopen(self):
-        # Intent: LEA-29 durable cleanup record with retry on reopen.
+        # Intent: class deletion, durable cleanup record with retry on reopen.
         lid, _ = self._import_audio("retry.wav", title="Retry")
         replay = self.library.audio(lid)
         with patch.object(Path, "unlink", side_effect=PermissionError("busy")):
@@ -250,7 +250,7 @@ class DeleteClassTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pending_audio_cleanup").fetchone()[0], 0)
 
     def test_rollback_leaves_class_notes_fts_and_replay_intact(self):
-        # Intent: LEA-29 atomic rollback on database failure.
+        # Intent: class deletion, atomic rollback on database failure.
         lid, _ = self._import_audio("rollback.wav", title="Rollback")
         replay = self.library.audio(lid)
         self._seed_notes_and_map(lid)
@@ -272,7 +272,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok()
 
     def test_stale_repeated_and_invalid_requests_are_rejected(self):
-        # Intent: LEA-29 stale/repeated/invalid request rejection.
+        # Intent: class deletion, stale/repeated/invalid request rejection.
         lid = self._import_txt("Guard.txt", "Guarded content.", course="PHY 101", day="2026-10-05")
         self.assertEqual(
             self.library.delete_lecture(
@@ -298,14 +298,14 @@ class DeleteClassTests(unittest.TestCase):
                 self.library.delete_lecture(bad)
 
     def test_foreign_keys_block_dependent_writes_after_deletion(self):
-        # Intent: LEA-29 prevent reviving deleted study work.
+        # Intent: class deletion, prevent reviving deleted study work.
         lid = self._import_txt("FK.txt", "Foreign key test.", course="MATH 101", day="2026-10-05")
         self.library.delete_lecture(lid, expected_course="MATH 101", expected_title="FK", expected_day="2026-10-05", expected_sample=False)
         with self.assertRaises(sqlite3.IntegrityError):
             self._seed_notes_and_map(lid)
 
     def test_existing_database_migration_installs_trigger_and_backfills(self):
-        # Intent: LEA-29 existing database migration.
+        # Intent: class deletion, existing database migration.
         old_dir = self.root / "legacy"
         old_dir.mkdir()
         db_path = old_dir / "library.sqlite3"
@@ -361,7 +361,7 @@ class DeleteClassTests(unittest.TestCase):
         self._fts_integrity_ok(reopened)
 
     def test_server_audio_returns_404_when_file_vanishes_between_lookup_and_open(self):
-        # Intent: LEA-29 audio disappearance handling.
+        # Intent: class deletion, audio disappearance handling.
         lid, _ = self._import_audio("vanish.wav", title="Vanish")
         replay = self.library.audio(lid)
         with serve(self.library) as url:
@@ -373,7 +373,7 @@ class DeleteClassTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 404)
 
     def test_desktop_bridge_blocks_delete_during_active_operations(self):
-        # Intent: LEA-29 active operation guards in both directions.
+        # Intent: class deletion, active operation guards in both directions.
         events = []
         desktop = Desktop.__new__(Desktop)
         desktop.library = self.library

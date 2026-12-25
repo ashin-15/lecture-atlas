@@ -37,7 +37,7 @@ GIT_ENV = {
     "GIT_AUTHOR_DATE": "2026-01-02T03:04:05+00:00",
     "GIT_COMMITTER_DATE": "2026-01-02T03:04:05+00:00",
 }
-COPIED = ("README.md", "setup-asr", "lecture_atlas", ".github")
+COPIED = ("LICENSE", "README.md", "setup-asr", "lecture_atlas", ".github")
 # Real metadata for the checks of the repository itself; a fixed fixture version for everything
 # else, so a real release bump or dated changelog cannot change what these tests mean.
 VERSION = versions.read_versions(ROOT)["pyproject.toml"]
@@ -492,7 +492,7 @@ class FakeGh:
 class ReleaseTests(TempCase):
     # Intent: prove rejection of incorrect versions, missing assets, reused tags, untrusted writes
     # and publication without approval; rehearse without publishing; draft checked before a second
-    # approval; verification after publication of privacy, signatures and the approved bytes.
+    # approval; verification after publication of signatures and the approved bytes.
     def setUp(self):
         super().setUp()
         changelog = self.repo / "CHANGELOG.md"
@@ -585,9 +585,12 @@ class ReleaseTests(TempCase):
                 with self.assertRaisesRegex(release.Refused, pattern):
                     release.preflight(gh=gh, **self.args)
 
-    def test_remote_must_be_private_and_the_commit_on_main(self):
-        with self.assertRaisesRegex(release.Refused, "not confirmed private"):
-            release.preflight(gh=self.gh(private=False), **self.args)
+    def test_a_public_repository_can_be_released_and_verified(self):
+        # Intent: "tools/release.py must accept a public repository instead of requiring a private one".
+        gh = self.published(private=False)
+        self.verify(gh)
+
+    def test_the_commit_must_be_on_main(self):
         for status in ("behind", "diverged"):
             with self.subTest(status):
                 with self.assertRaisesRegex(release.Refused, "not on main"):
@@ -720,7 +723,6 @@ class ReleaseTests(TempCase):
             "tampered download": (dict(tamper=True), {}),
             "mutable release": (dict(mutable=True), {}),
             "unsigned": (dict(signed=False), {}),
-            "public repository": (dict(private=False), {}),
             "other approved bytes": ({}, dict(approved_sha256="0" * 64)),
             "tag moved to another commit": (dict(tags={f"v{FIXVER}": "e" * 40}), {}),
             "tag at another commit": ({}, dict(commit="e" * 40)),

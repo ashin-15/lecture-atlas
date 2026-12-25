@@ -3,14 +3,15 @@
 
 Run by the pinned one-link command, with the system Python: `python3 -I install.py`. Standard
 library only. It never needs a password for itself: the only elevated step is the fixed
-package-manager command for missing desktop packages, after you confirm it. GitHub access goes
-through the GitHub CLI you already signed in with; its credentials never reach package managers or
-the installed app.
+package-manager command for missing desktop packages, after you confirm it. Releases are read and
+downloaded from GitHub over HTTPS with no sign-in, and no credential is ever sent.
 """
 
 import argparse
 import fcntl
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
@@ -23,9 +24,17 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path, PurePosixPath
 
 REPO = "ashin-15/lecture-atlas"
+API = f"https://api.github.com/repos/{REPO}"
+DOWNLOADS = f"https://github.com/{REPO}/releases/download"
+# github.com answers a release download with a redirect to one of these; no other redirect is followed.
+DOWNLOAD_HOSTS = ("release-assets.githubusercontent.com", "objects.githubusercontent.com")
+MAX_ANSWER = 1 << 20
 TARGET = "linux-x86_64"
 NAME = "lecture-atlas"
 TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
@@ -38,12 +47,6 @@ MAX_FILE = 8 * 1024 * 1024
 MAX_UNPACKED = 32 * 1024 * 1024
 MAX_MEMBERS = 200
 MARK = "lecture-atlas managed file"
-# Variables gh needs to find its sign-in. Nothing else of the caller's environment reaches it, and
-# none of these reach package managers, uv or the installed app.
-GH_ENV = ("PATH", "HOME", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-          "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "GH_TOKEN", "GITHUB_TOKEN",
-          "GH_HOST", "GH_CONFIG_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
-
 PACKAGES = {
     "pacman": {
         "gi": ["python-gobject"], "gtk": ["gtk3"], "webkit": ["webkit2gtk-4.1"],
@@ -178,26 +181,6 @@ def is_real_root() -> bool:
     return True
 
 
-def gh_env():
-    return {k: os.environ[k] for k in GH_ENV if k in os.environ}
-
-
-def gh(args, *, binary=False):
-    """Run the GitHub CLI with only its own sign-in environment; returns stdout."""
-    exe = shutil.which("gh")
-    if not exe:
-        raise Failure("The GitHub CLI (gh) is required. Install it, run `gh auth login`, then run this again.")
-    env = {**gh_env(), "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
-    result = subprocess.run([exe, *args], capture_output=True, env=env, stdin=subprocess.DEVNULL)
-    if result.returncode:
-        err = result.stderr.decode(errors="replace").strip().splitlines()
-        reason = err[-1] if err else "no message"
-        if "auth" in reason.lower() or "401" in reason or "HTTP 403" in reason:
-            reason += " (sign in with `gh auth login`; the sign-in needs read access to the repository)"
-        raise Failure(f"GitHub request failed: gh {' '.join(args[:2])}: {reason}")
-    return result.stdout if binary else result.stdout.decode()
-
-
 # ---- system dependencies -------------------------------------------------------------------------
 
 def os_release(path="/etc/os-release") -> dict:
@@ -305,10 +288,58 @@ def optional_report(python: str):
 
 # ---- release selection and verification ----------------------------------------------------------
 
+class Redirects(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hosts: tuple[str, ...]):
+        self.hosts = hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        # The whole netloc, so a port or user name cannot disguise another host.
+        if target.scheme != "https" or target.netloc not in self.hosts:
+            raise Failure(f"Refusing a redirect to {target.scheme}://{target.netloc}; only HTTPS redirects to "
+                          "GitHub's download hosts are followed.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def https_get(url: str, out, limit: int, what: str, hosts: tuple[str, ...] = ()):
+    """Copy what `url` serves into `out`, refusing more than `limit` bytes."""
+    opener = urllib.request.build_opener(Redirects(hosts))
+    request = urllib.request.Request(url, headers={"User-Agent": f"{NAME}-installer"})
+    size = 0
+    try:
+        with opener.open(request, timeout=60) as response:
+            while chunk := response.read(1 << 16):
+                size += len(chunk)
+                if size > limit:
+                    raise Failure(f"{what} is larger than this installer accepts.")
+                out.write(chunk)
+    except urllib.error.HTTPError as error:
+        reason = f"HTTP {error.code}"
+        if error.code in (403, 429):
+            reason += "; GitHub limits how often one network address may ask without signing in, so try again in an hour"
+        raise Failure(f"GitHub did not provide {what}: {reason}.")
+    except (OSError, http.client.HTTPException) as error:
+        raise Failure(f"Could not download {what}: {getattr(error, 'reason', error)}")
+
+
+def api(path: str, what: str) -> dict:
+    answer = io.BytesIO()
+    https_get(f"{API}/{path}", answer, MAX_ANSWER, what)
+    try:
+        value = json.loads(answer.getvalue())
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        raise Failure(f"GitHub's answer about {what} could not be read.")
+    return value
+
+
 def select_release(version: str | None) -> dict:
-    path = f"repos/{REPO}/releases/tags/v{version}" if version else f"repos/{REPO}/releases/latest"
-    release = json.loads(gh(["api", path]))
-    tag = release.get("tag_name", "")
+    if version:
+        release = api(f"releases/tags/v{version}", f"release v{version}")
+    else:
+        release = api("releases/latest", "the latest release")
+    tag = str(release.get("tag_name", ""))
     if not TAG.fullmatch(tag):
         raise Failure(f"The release tag {tag!r} is not a stable version.")
     if release.get("draft") or release.get("prerelease"):
@@ -329,37 +360,41 @@ def pick_assets(release: dict) -> dict:
             found[wanted[asset["name"]]] = asset
     if len(found) != 3:
         raise Failure("The release does not carry exactly the archive, MANIFEST.json and SHA256SUMS.")
-    if found["archive"].get("size", 0) > MAX_ARCHIVE or found["manifest"].get("size", 0) > 1 << 20 or found["sums"].get("size", 0) > 4096:
-        raise Failure("A release file is larger than this installer accepts.")
+    for kind, limit in (("archive", MAX_ARCHIVE), ("manifest", 1 << 20), ("sums", 4096)):
+        size = found[kind].get("size")
+        if not isinstance(size, int) or size > limit:
+            raise Failure("A release file is larger than this installer accepts, or has no listed size.")
+    return found
+
+
+def git_object(path: str, tag: str) -> dict:
+    found = api(path, f"the tag {tag}").get("object")
+    if not isinstance(found, dict) or not COMMIT.fullmatch(str(found.get("sha"))):
+        raise Failure(f"{tag} does not point at a commit.")
     return found
 
 
 def tag_commit(tag: str) -> str:
-    ref = json.loads(gh(["api", f"repos/{REPO}/git/ref/tags/{tag}"]))["object"]
-    if ref["type"] == "tag":
-        ref = json.loads(gh(["api", f"repos/{REPO}/git/tags/{ref['sha']}"]))["object"]
-    if ref["type"] != "commit":
+    ref = git_object(f"git/ref/tags/{tag}", tag)
+    if ref.get("type") == "tag":
+        ref = git_object(f"git/tags/{ref['sha']}", tag)
+    if ref.get("type") != "commit":
         raise Failure(f"{tag} does not point at a commit.")
     return ref["sha"]
 
 
 def download_verified(release: dict, assets: dict, folder: Path) -> tuple[Path, dict]:
-    """Download the three files by exact name, check GitHub's signatures and the manifest hashes."""
+    """Download the three files by exact name and check their sizes, hashes and tag commit."""
     tag = release["tag_name"]
-    gh(["release", "verify", tag, "--repo", REPO])
     paths = {}
     for kind, asset in assets.items():
         name = asset["name"]
-        gh(["release", "download", tag, "--repo", REPO, "--pattern", name, "--dir", str(folder)])
         path = folder / name
-        if path.is_symlink() or not path.is_file():
-            raise Failure(f"{name} did not download as a regular file.")
+        with path.open("xb") as out:
+            https_get(f"{DOWNLOADS}/{tag}/{name}", out, asset["size"], name, DOWNLOAD_HOSTS)
         if path.stat().st_size != asset["size"]:
             raise Failure(f"{name} has a different size than the release lists.")
-        gh(["release", "verify-asset", tag, str(path), "--repo", REPO])
         paths[kind] = path
-    if sorted(p.name for p in folder.iterdir()) != sorted(a["name"] for a in assets.values()):
-        raise Failure("The download folder holds files other than the release assets.")
     listed = {}
     for line in paths["sums"].read_text().splitlines():
         digest, sep, entry = line.partition("  ")
@@ -415,7 +450,7 @@ def extract(archive: Path, manifest: dict, dest: Path) -> dict:
                 raise Failure(f"Archive member {name!r} is truncated.")
             if rel == "MANIFEST.json":
                 if hashlib.sha256(data).hexdigest() != manifest["inventory_sha256"]:
-                    raise Failure("The archive's inventory differs from the signed manifest.")
+                    raise Failure("The archive's inventory differs from the release manifest.")
                 inventory = json.loads(data)
                 continue
             entry = wanted.get(rel)

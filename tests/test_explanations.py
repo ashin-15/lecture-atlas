@@ -1,4 +1,4 @@
-"""Tests for LEA-22 lecture-only worked explanations, MathML AST validation, and consent binding."""
+"""Tests for lecture-only worked explanations, MathML AST validation, and consent binding."""
 
 import json
 import sys
@@ -141,7 +141,7 @@ class ExplanationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_math_ast_accepts_fourier_and_cases_and_rejects_unsafe_payloads(self):
-        # Intent: LEA-22 safe local MathML built from allowlisted AST only, never model HTML.
+        # Intent: worked explanations, safe local MathML built from allowlisted AST only, never model HTML.
         for valid in (FOURIER_INTEGRAL_AST, FOURIER_RESULT_AST, ORTHOGONALITY_CASES_AST):
             cleaned, issues = validate_math_ast(valid)
             self.assertEqual(issues, [])
@@ -168,7 +168,7 @@ class ExplanationTests(unittest.TestCase):
                 self.assertTrue(issues)
 
     def test_step_validation_enforces_exact_quotes_redaction_placeholders_and_withholding(self):
-        # Intent: LEA-22 strict source rules for worked steps: preserve case/symbols, reject placeholders, withhold unsupported claims.
+        # Intent: worked explanations, strict source rules for worked steps: preserve case/symbols, reject placeholders, withhold unsupported claims.
         p1, p2, p3, p4 = self.hist_passages[1], self.hist_passages[2], self.hist_passages[3], self.hist_passages[4]
         raw = {
             "concepts": [
@@ -250,7 +250,7 @@ class ExplanationTests(unittest.TestCase):
         self.assertIn("no supported gap passage", " ".join(steps[6]["issues"]))
 
     def test_cross_chapter_and_untimed_invented_time_are_rejected(self):
-        # Intent: LEA-22 associate steps only with this chapter's approved passages and never invent times for untimed notes.
+        # Intent: worked explanations, associate steps only with this chapter's approved passages and never invent times for untimed notes.
         note_path = self.root / "notes.txt"
         note_path.write_text("First untimed note about eigenvalues.\nSecond note with a nonzero condition.\n")
         lid = self.library.import_file(note_path, "MATH 301", "Untimed notes", "2026-10-20", None)
@@ -286,7 +286,7 @@ class ExplanationTests(unittest.TestCase):
         self.assertIsNone(steps[1]["sources"][0]["start"])
 
     def test_consent_digest_changes_with_include_explanations_toggle(self):
-        # Intent: LEA-22 any change to the preview (including Include explanations) invalidates approval.
+        # Intent: worked explanations, any change to the preview (including Include explanations) invalidates approval.
         vault = AccountVault(self.root / "vault")
         vault.upsert_account(
             AccountMeta(id="claude_code", provider="claude_code", label="Claude plan", status="connected", billing_note="-"),

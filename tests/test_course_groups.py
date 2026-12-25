@@ -1,7 +1,7 @@
 """The Courses panel as a browser draws it, with one heading per course.
 
-Intent (the person's words): "let's group each courses right. So if I add a course name or if it's the same course name,
-it should be under one group, so it's more easier to navigate through the lectures." Their approved plan adds: names
+Intent (requested): lectures with the same course name sit under one group, so they are easier to move through. The
+approved plan adds: names
 match ignoring capitals and extra spaces, courses are alphabetical, lectures stay oldest first, and only the course
 being read starts open. Rename, Delete and search keep working.
 """

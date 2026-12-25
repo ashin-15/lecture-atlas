@@ -21,6 +21,7 @@ approved.
 
 ### Added
 
+- Lecture Atlas is licensed under the GNU General Public License, version 3 (`GPL-3.0-only`).
 - A Lecture Atlas logo in the app header, as the window icon and at the top of the README. The window now
   identifies itself as `lecture-atlas`.
 - The installed app's menu entry shows the new logo in place of the book, and the open window is matched to it.
@@ -61,6 +62,9 @@ approved.
 
 ### Changed
 
+- The installer and the install command download from GitHub over HTTPS with no sign-in and no longer
+  use the GitHub CLI. They no longer check GitHub's separate release signature; the pinned command,
+  the immutable-release requirement and the checksums stay.
 - The Courses and Context buttons moved from the top bar into the headings of their own side panels. A
   folded panel leaves a narrow strip with the button that opens it again.
 - Search finds passages holding all the words in any order, with exact phrases first. Quoted text is still

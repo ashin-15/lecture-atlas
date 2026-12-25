@@ -2,8 +2,8 @@
 
 Intent: the spending cap a person sees and edits is the one that reaches the app, an unusable cap sends
 nothing, the cap's label and field sit on their own line below the redaction field (a layout bug fix),
-after a failed second request the dialog says a retry sends only that one (the person's words: "retrying with
-the identical approval sends only the second request, and the dialog says so"),
+after a failed second request a retry with the identical approval sends only that one and the dialog says so
+(requested),
 and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
