@@ -8,12 +8,6 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
-### Changed
-
-- The installer and the install command download from GitHub over HTTPS with no sign-in and no longer
-  use the GitHub CLI. They no longer check GitHub's separate release signature; the pinned command,
-  the immutable-release requirement and the checksums stay.
-
 ## [Unreleased]
 
 ### Breaking
@@ -61,6 +55,9 @@ approved.
 
 ### Changed
 
+- The installer and the install command download from GitHub over HTTPS with no sign-in and no longer
+  use the GitHub CLI. They no longer check GitHub's separate release signature; the pinned command,
+  the immutable-release requirement and the checksums stay.
 - The Courses and Context buttons moved from the top bar into the headings of their own side panels. A
   folded panel leaves a narrow strip with the button that opens it again.
 - Search finds passages holding all the words in any order, with exact phrases first. Quoted text is still
