@@ -46,13 +46,12 @@ def check(condition, message):
 def main():
     assets, version = Path(sys.argv[1]).resolve(), sys.argv[2]
     work = Path(tempfile.mkdtemp(prefix="journey-"))
-    github = GitHub(work / "github")
+    github = GitHub(work / "github").__enter__()
     try:
         home, fixture, bindir = work / "home", work / "github", work / "bin"
         for folder in (home, fixture, bindir):
             folder.mkdir()
         serve(fixture, assets, version)
-        github.__enter__()
         env = {k: v for k, v in os.environ.items() if k in ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY",
                                                            "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "LANG")}
         env.update(PATH=os.environ["PATH"], HOME=str(home), XDG_DATA_HOME=str(home / ".local/share"),
@@ -122,8 +121,7 @@ def main():
         check(github.requests and not any("authorization" in r[2] for r in github.requests),
               "the installer downloaded from the stand-in without any sign-in")
     finally:
-        if github.requests:
-            github.__exit__()
+        github.__exit__()
         shutil.rmtree(work, ignore_errors=True)
 
 

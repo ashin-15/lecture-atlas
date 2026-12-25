@@ -7,8 +7,8 @@ Usage: distro_journey.py ubuntu|cachyos ASSETS_DIR VERSION
 2. Missing desktop packages: --check lists the exact command and changes nothing; with no terminal it
    stops; declining changes nothing; confirming runs only the fixed package command.
 3. The container is snapshotted and re-run with NO network: the installer installs the release from the
-   loopback stand-in for GitHub with no GitHub CLI installed, the launcher starts the app, a window shows the bundled lectures, a rerun is a
-   no-op and uninstall keeps the library.
+   loopback stand-in for GitHub with no GitHub CLI installed, the launcher starts the app, a window
+   shows the bundled lectures, a rerun is a no-op and uninstall keeps the library.
 Everything it creates (containers, the snapshot image) is removed at the end.
 """
 

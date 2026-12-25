@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Print the one-link install command for a reviewed commit of install.py.
 
-The command fetches install.py from one fixed GitHub URL at that commit, with no sign-in, checks it against
-the sha256 printed here, and only then runs it. The sha256 is computed from the commit's own bytes,
-so review the commit, then give the command to people through a channel you trust: the digest in
+The command fetches install.py from one fixed GitHub URL at that commit, with no sign-in, checks it
+against the sha256 printed here, and only then runs it. The sha256 is computed from the commit's own
+bytes, so review the commit, then give the command to people through a channel you trust: the digest in
 the command, not the network, is what authenticates the installer.
 """
 
