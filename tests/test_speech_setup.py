@@ -185,18 +185,19 @@ class ConsentTests(unittest.TestCase):
 
 
 class LibraryFormatTests(unittest.TestCase):
-    def test_new_library_records_its_format_and_a_legacy_one_is_upgraded_in_place(self):
+    # Intent: a library stays openable by older releases until it holds an Opus replay copy.
+    def test_new_library_records_format_1_and_a_legacy_one_is_upgraded_in_place(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp) / "lib"
             library.Library(directory)
             with sqlite3.connect(directory / "library.sqlite3") as db:
                 self.assertEqual(db.execute("SELECT value FROM library_meta WHERE key='data_format'").fetchone()[0],
-                                 str(DATA_FORMAT))
+                                 "1")
                 db.execute("DELETE FROM library_meta WHERE key='data_format'")
             library.Library(directory)
             with sqlite3.connect(directory / "library.sqlite3") as db:
                 self.assertEqual(db.execute("SELECT value FROM library_meta WHERE key='data_format'").fetchone()[0],
-                                 str(DATA_FORMAT))
+                                 "1")
 
     def test_a_newer_library_is_refused_and_left_untouched(self):
         with TemporaryDirectory() as tmp:

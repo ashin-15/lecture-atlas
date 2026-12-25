@@ -14,6 +14,10 @@ approved.
 
 - The manual Claude Prompt Pack is removed, along with its export and reply import. Maps saved with it
   still open. Choose another option in AI Accounts for new maps.
+- New audio imports keep a 24 kbit/s Opus copy for replay, about 10 MB an hour instead of 115, with a
+  slight loss of sound quality. Once a library holds one, earlier versions refuse to open it and the
+  installer blocks rolling back to them. Recordings already imported stay as WAV and still play and
+  delete, and your original files are not touched.
 
 ### Added
 

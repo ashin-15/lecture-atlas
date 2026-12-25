@@ -3,6 +3,7 @@
 Run with PYTHONPATH set to the app tree. Uses only the bundled sample recordings.
 """
 
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -53,6 +54,27 @@ def probe_wav_playback():
     assert message and message.type == Gst.MessageType.EOS, "GStreamer did not play the WAV to its end"
 
 
+def probe_opus_replay():
+    from gi.repository import Gst
+
+    from lecture_atlas.intake import encode_replay
+    from lecture_atlas.library import SAMPLES
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(shutil.copy(SAMPLES / "history.wav", tmp))
+        replay = encode_replay(wav)
+        assert replay != wav, "FFmpeg could not encode Opus"
+        pipeline = Gst.parse_launch(
+            f'filesrc location="{replay}" ! oggdemux ! opusdec ! audioconvert ! fakesink sync=false'
+        )
+        pipeline.set_state(Gst.State.PLAYING)
+        message = pipeline.get_bus().timed_pop_filtered(
+            30 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR
+        )
+        pipeline.set_state(Gst.State.NULL)
+        assert message and message.type == Gst.MessageType.EOS, "GStreamer did not play the Opus copy to its end"
+
+
 def probe_ffmpeg_fd():
     from lecture_atlas.intake import decode_audio, duration
     from lecture_atlas.library import SAMPLES
@@ -68,7 +90,7 @@ def probe_python_packages():
     import numpy  # noqa: F401
 
 
-PROBES = [probe_python, probe_gi, probe_fts5, probe_wav_playback, probe_ffmpeg_fd, probe_python_packages]
+PROBES = [probe_python, probe_gi, probe_fts5, probe_wav_playback, probe_opus_replay, probe_ffmpeg_fd, probe_python_packages]
 
 
 def main() -> int:

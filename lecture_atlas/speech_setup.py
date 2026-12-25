@@ -59,7 +59,7 @@ def describe(dest: Path) -> str:
         f"from huggingface.co {REPO} at {REVISION[:12]}, verified by size and SHA-256\n"
         f"  Destination: {dest}\n"
         f"  Free space required: {FREE_BYTES // 1024**3} GiB. Transcription runs offline on the CPU.\n"
-        "  Replay copies of imported audio take about 115 MB per recorded hour; FFmpeg with fd "
+        "  Replay copies of imported audio take about 10 MB per recorded hour; FFmpeg with fd "
         "input is needed for audio import.\n"
     )
 

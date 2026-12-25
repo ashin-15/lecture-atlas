@@ -22,7 +22,7 @@ Append flags to the last line (for example `install.py --check`).
 
 ## What the installer does
 
-- Refuses to run as root. It needs system Python 3.12+, GTK 3, WebKitGTK 4.1, GStreamer WAV playback
+- Refuses to run as root. It needs system Python 3.12+, GTK 3, WebKitGTK 4.1, GStreamer WAV and Opus playback
   and SQLite FTS5. If packages are missing (`--deps prompt`, the default) it prints the exact
   `sudo pacman -S --needed ...` or `sudo apt-get install --no-install-recommends ...` command and, only after you answer yes in
   a terminal, runs that one command with administrator access; the package manager then shows its own transaction (added and removed packages) and asks before acting. `--deps check` (or `--check`) lists the

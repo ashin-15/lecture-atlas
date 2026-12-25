@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from lecture_atlas import asr
+from lecture_atlas.__main__ import ImportJob
 from lecture_atlas.library import SAMPLES, Library
 from lecture_atlas.server import serve
 
@@ -162,7 +163,7 @@ The decline started earlier in some regions.
         )
         self.assertEqual(hit["id"], hits[0]["id"])
 
-    def test_local_audio_import_passes_all_formats_through_offline_english_worker(self):
+    def speech_standin(self):
         venv = self.root / "venv"
         (venv / "bin").mkdir(parents=True)
         (venv / "bin/python").symlink_to(sys.executable)
@@ -170,6 +171,19 @@ The decline started earlier in some regions.
         (venv / "base.en/tokenizer.json").touch()
         self.enterContext(patch.object(asr, "VENV", venv))
         self.enterContext(patch.dict(os.environ, PYTHONPATH=str(Path(__file__).parent / "standin")))
+
+    def recorded_format(self):
+        with self.library.connect() as db:
+            return db.execute("SELECT value FROM library_meta WHERE key='data_format'").fetchone()[0]
+
+    def served_type(self, lecture):
+        with serve(self.library) as url:
+            client = build_opener(ProxyHandler({}))
+            with client.open(Request(f"{url}audio/{lecture}", headers={"Range": "bytes=0-3"})) as reply:
+                return reply.headers["Content-Type"], reply.read()
+
+    def test_local_audio_import_passes_all_formats_through_offline_english_worker(self):
+        self.speech_standin()
         master = SAMPLES / "history.wav"
         cues = json.loads(master.with_suffix(".json").read_text())["passages"]
         for suffix in (".wav", ".mp3", ".m4a"):
@@ -180,7 +194,14 @@ The decline started earlier in some regions.
                     source, "HIST 204", source.stem, "2026-10-14", asr.FasterWhisper()
                 )
                 source.unlink()
-                self.assertTrue(self.library.audio(lecture).is_file())
+                # Intent: new imports keep only an Opus replay copy, served as the audio it is.
+                replay = self.library.audio(lecture)
+                self.assertEqual(replay.suffix, ".opus")
+                self.assertLess(replay.stat().st_size, master.stat().st_size / 5)
+                self.assertEqual(list(self.library.directory.glob("*.wav")), [])
+                self.assertEqual(self.served_type(lecture), ("audio/ogg", b"OggS"))
+                # Older releases cannot play or delete an Opus copy, so they must refuse this library.
+                self.assertEqual(self.recorded_format(), "2")
                 rows = self.library.passages(lecture)
                 # Confidence alone must distinguish doubtful words from clear speech.
                 self.assertEqual((rows[1]["text"], rows[1]["tag"]), (cues[1]["text"], "Gap"))
@@ -189,6 +210,46 @@ The decline started earlier in some regions.
                 self.assertEqual(rows[2]["text"], "[Unclear speech]")
                 self.assertEqual(rows[2]["start"], cues[2]["start"])
                 self.assertIn(lecture, [p["lecture"] for p in self.library.search("some regions")])
+
+    def test_a_failed_opus_encode_keeps_a_wav_that_plays_deletes_and_older_releases_can_open(self):
+        # Intent: a finished transcription is never lost, and WAV replay copies still play and delete.
+        self.speech_standin()
+
+        def without_opus(command, **kwargs):
+            if "libopus" in command:
+                command = [part if part != "libopus" else "no-such-encoder" for part in command]
+            return subprocess.run(command, **kwargs)
+
+        lecture = self.library.import_file(
+            SAMPLES / "history.wav", "HIST 204", "Kept", "2026-10-14", asr.FasterWhisper(), run=without_opus
+        )
+        replay = self.library.audio(lecture)
+        self.assertEqual(replay.suffix, ".wav")
+        self.assertEqual(list(self.library.directory.glob("*.opus")), [])
+        self.assertEqual(self.served_type(lecture), ("audio/wav", b"RIFF"))
+        self.assertEqual(self.recorded_format(), "1")
+        self.assertEqual(self.library.delete_lecture(lecture)["cleanup_status"], "deleted")
+        self.assertFalse(replay.exists())
+
+    def test_cancelling_during_the_opus_encode_leaves_no_lecture_and_no_audio(self):
+        # Intent: closing the window mid-import leaves nothing behind.
+        self.speech_standin()
+        before = self.library.catalog()
+        job = ImportJob()
+
+        def cancel_at_encode(command, **kwargs):
+            if "libopus" in command:
+                job.cancel()
+            return job.run(command, **kwargs)
+
+        with self.assertRaisesRegex(ValueError, "Import cancelled"):
+            self.library.import_file(
+                SAMPLES / "history.wav", "HIST 204", "Stopped", "2026-10-16", asr.FasterWhisper(), run=cancel_at_encode
+            )
+        self.assertEqual(self.library.catalog(), before)
+        self.assertEqual(list(self.library.directory.glob("*.wav")), [])
+        self.assertEqual(list(self.library.directory.glob("*.opus")), [])
+        self.assertEqual(self.recorded_format(), "1")
 
     def test_load_wav_validates_pcm_and_scales_samples(self):
         # Validate normalized mono 16 kHz s16le PCM loading used to bypass PyAV re-decoding.
