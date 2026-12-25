@@ -72,6 +72,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply("font/woff2", (WEB / route).read_bytes())
             if route == "catalog":
                 data = library.catalog()
+            elif route == "last-read":
+                data = library.last_read()
             elif route == "courses":
                 data = library.known_courses()
             elif route == "search":

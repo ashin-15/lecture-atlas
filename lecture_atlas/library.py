@@ -293,6 +293,19 @@ class Library:
             )
         return lecture
 
+    def last_read(self) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM library_meta WHERE key = 'last_read'").fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def save_last_read(self, lecture: int, position: int):
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO library_meta(key, value) VALUES('last_read', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps({"lecture": lecture, "position": position}),),
+            )
+
     def known_courses(self) -> list[str]:
         with self.connect() as db:
             rows = db.execute(

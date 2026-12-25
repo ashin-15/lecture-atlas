@@ -32,6 +32,8 @@ from lecture_atlas.library import Library
 UNREADABLE = r"\frac{a_0}{"
 
 READER = """
+// The app's page always has a bridge to its host; this one only reads.
+window.webkit = {messageHandlers: {library: {postMessage() {}}}};
 ;(async () => {
   const wait = async check => { for (let i = 0; i < 300 && !check(); i++) await new Promise(r => setTimeout(r, 50)); };
   const seen = {};

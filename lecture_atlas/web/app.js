@@ -645,7 +645,7 @@ function setNavigationFrozen(frozen) {
   $('#delete-class').disabled = frozen || !chapter || isSearching();
 }
 
-async function loadLibrary(selected, auto = false) {
+async function loadLibrary(selected, auto = false, position = 0) {
   const ticket = ++request;
   const fresh = await refreshCatalog();
   if (!fresh || ticket !== request) return;
@@ -661,7 +661,7 @@ async function loadLibrary(selected, auto = false) {
   $('#empty-library').hidden = true;
   $('#reader .heading').hidden = false;
   const targetId = (selected != null && chapters.some(c => c.id === selected)) ? selected : chapters[0].id;
-  if (ticket === request) await openChapter(targetId, undefined, auto);
+  if (ticket === request) await openChapter(targetId, undefined, auto, targetId === selected ? position : 0);
   search.disabled = false;
   $('#choose').disabled = importBusy;
   $('#open-accounts').disabled = false;
@@ -678,7 +678,7 @@ function invalidateConsentDialog() {
   if (consentDialog.open) consentDialog.close();
 }
 
-async function openChapter(id, target, auto = false) {
+async function openChapter(id, target, auto = false, position = 0) {
   const ticket = ++request;
   if (!chapters.some(c => c.id === id)) return;
   if (chapter?.id !== id) {
@@ -734,7 +734,12 @@ async function openChapter(id, target, auto = false) {
     jump(rows.find(p => p.id === target));
   } else {
     $('#reader').scrollTop = 0;
+    if (position && chapter.seconds) {
+      seekTo(position);
+      highlight(passageAt(position));
+    }
   }
+  reportReading();
 }
 
 function revealLecture(lecture) {
@@ -1832,7 +1837,21 @@ function seekTo(seconds) {
   if (audio.readyState === 0) pendingSeek = seconds;
   else audio.currentTime = seconds;
   meter(seconds);
+  reportReading();
 }
+
+// The host keeps this for the next launch: browser storage does not outlive this launch's origin.
+let reported = '';
+function reportReading() {
+  if (!chapter) return;
+  // A seek still waiting for the recording is where the reader is, not the player's 0.
+  const position = Math.floor(pendingSeek ?? audio.currentTime);
+  if (reported === `${chapter.id}:${position}`) return;
+  reported = `${chapter.id}:${position}`;
+  send({ action: 'last_read', lecture: chapter.id, position });
+}
+
+const passageAt = seconds => rows.findLast(row => row.start <= seconds) || rows[0];
 
 audio.onloadedmetadata = () => {
   if (pendingSeek == null) return;
@@ -1858,8 +1877,9 @@ audio.onerror = () => {
 audio.ontimeupdate = () => {
   if (!chapter?.seconds || audio.seeking || pendingSeek != null) return;
   meter(audio.currentTime);
-  const p = rows.findLast(row => row.start <= audio.currentTime) || rows[0];
+  const p = passageAt(audio.currentTime);
   if (p !== active) highlight(p);
+  reportReading();
 };
 $('#play').onclick = () => {
   if (audio.paused) audio.play().catch(() => notice('Playback could not start. Check your audio output.', true));
@@ -2856,4 +2876,6 @@ window.receive = message => {
     notice(message.value, true);
   }
 };
-loadLibrary().catch(showError);
+read('last-read').catch(() => null)
+  .then(last => loadLibrary(last?.lecture, false, last?.position))
+  .catch(showError);

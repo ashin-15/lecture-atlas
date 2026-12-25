@@ -167,6 +167,8 @@ class Desktop:
     # Loopback stand-in endpoints for disposable checks; None means the real providers.
     claude_base_url: str | None = None
     chatgpt_config = None
+    # (lecture, second) as the page last reported it, and as last written to the library.
+    reading = saved_reading = None
 
     def __init__(self, library, url, vault=None):
         self.library = library
@@ -224,6 +226,24 @@ class Desktop:
             return True
         return False
 
+    def _note_reading(self, lecture, position):
+        if type(lecture) is not int or type(position) is not int or position < 0:
+            return
+        self.reading = (lecture, position)
+        saved = self.saved_reading
+        # Playback reports every second; writing each one would sync the disk all through a lecture.
+        if not saved or saved[0] != lecture or abs(position - saved[1]) >= 5:
+            self._save_reading()
+
+    def _save_reading(self):
+        if self.reading == self.saved_reading:
+            return
+        try:
+            self.library.save_last_read(*self.reading)
+        except (sqlite3.Error, OSError):
+            return  # A lost bookmark must not stop reading or closing; the next report retries.
+        self.saved_reading = self.reading
+
     def choose(self):
         chooser = Gtk.FileChooserDialog(
             title="Import a lecture", transient_for=self.window, action=Gtk.FileChooserAction.OPEN
@@ -263,8 +283,9 @@ class Desktop:
             return
         message = json.loads(result.get_js_value().to_string())
         action = message.get("action")
-
-        if action == "choose":
+        if action == "last_read":
+            self._note_reading(message.get("lecture"), message.get("position"))
+        elif action == "choose":
             if self.job or self.delete_busy or self.rename_busy:
                 return
             self.pending = self.choose()
@@ -1483,6 +1504,7 @@ class Desktop:
             pending["callback_result"].error = "Sign-in cancelled because Lecture Atlas closed."
             pending["callback_result"].done.set()
             self._shutdown_callback_server(pending)
+        self._save_reading()
         owner = getattr(self, "_clipboard_owner", None)
         if owner is not None:
             owner.destroy()
@@ -1511,9 +1533,23 @@ def main():
     except GLib.Error as error:
         # A system without an SVG image loader still gets a working app, only without the icon.
         print(f"Window icon not set: {error.message}", file=sys.stderr)
-    library = Library(Path(GLib.get_user_data_dir()) / "lecture-atlas")
+    directory = Path(GLib.get_user_data_dir()) / "lecture-atlas"
+    # One name per library, so a copy with its own data folder still gets its own window.
+    digest = hashlib.sha256(bytes(directory.resolve())).hexdigest()[:16]
+    app = Gtk.Application(application_id=f"io.github.lecture_atlas.L{digest}")
+    try:
+        app.register(None)
+    except GLib.Error:
+        app = None  # No session bus, or the first copy quit while being asked: open as usual.
+    # Ask before the library is opened: opening it migrates and deletes pending files.
+    if app and app.get_is_remote():
+        app.run(None)  # activates the first copy, delivers that and unregisters
+        return
+    library = Library(directory)
     with serve(library) as url:
-        Desktop(library, url)
+        desktop = Desktop(library, url)
+        if app:
+            app.connect("activate", lambda _: desktop.window.present())
         Gtk.main()
 
 

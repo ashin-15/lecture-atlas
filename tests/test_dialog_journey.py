@@ -35,7 +35,7 @@ from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
 JOURNEY_ACTIONS = {
     "accounts_state", "connect_claude", "preview_sample_test", "run_sample_test", "preview_notes_consent",
-    "run_study_notes", "select_account", "toggle_checklist",
+    "run_study_notes", "select_account", "toggle_checklist", "last_read",
 }
 
 # WebKit delivers page messages, and GLib delivers events, one at a time and in order. Overlapping requests here
