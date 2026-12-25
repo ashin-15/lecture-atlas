@@ -499,7 +499,9 @@ class ExtractionTests(unittest.TestCase):
         self.rel = Releases.get()["0.1.0"]
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        # One level down, so an escape lands in a folder no other program writes to.
+        self.tmp = Path(tmp.name) / "work"
+        self.tmp.mkdir()
         self.top = "lecture-atlas-0.1.0"
         with tarfile.open(self.rel["dir"] / archive.archive_name("0.1.0")) as tar:
             self.members = [(m, tar.extractfile(m).read()) for m in tar.getmembers()]
