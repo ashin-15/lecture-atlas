@@ -238,9 +238,13 @@ The decline started earlier in some regions.
         job = ImportJob()
 
         def cancel_at_encode(command, **kwargs):
+            done = job.run(command, **kwargs)
             if "libopus" in command:
+                # The copy is on disk and the lecture is not: the window closes now.
+                self.assertEqual(len(list(self.library.directory.glob("*.opus"))), 1)
                 job.cancel()
-            return job.run(command, **kwargs)
+                return job.run(["true"])
+            return done
 
         with self.assertRaisesRegex(ValueError, "Import cancelled"):
             self.library.import_file(
