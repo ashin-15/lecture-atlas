@@ -993,12 +993,21 @@ function makeSourceButton(span, { id, origin }) {
   return btn;
 }
 
-// The exact quotes behind a block: read on hover, or shown in place by Show sources, which keyboard and touch can reach.
+const HOVER_QUOTES = 4;
+
+// The exact quotes behind a block: every one in place in Show sources, which keyboard and touch can reach. The hover box
+// covers the text below it and closes when the pointer leaves, so it holds only the first few and counts the rest.
 function attachSources(node, sources, idPrefix, origin, extra = []) {
   const usable = (sources || []).filter(s => s.verified);
   if (!usable.length && !extra.length) return node;
   const box = element('div', null, 'nt-sources');
-  usable.slice(0, 4).forEach((src, i) => box.append(makeSourceButton(src, { id: `${idPrefix}-${i}`, origin })));
+  usable.forEach((src, i) => {
+    const btn = makeSourceButton(src, { id: `${idPrefix}-${i}`, origin });
+    btn.classList.toggle('past-hover', i >= HOVER_QUOTES);
+    box.append(btn);
+  });
+  const left = usable.length - HOVER_QUOTES;
+  if (left > 0) box.append(element('small', `${left} more ${left === 1 ? 'quote' : 'quotes'} in Show sources`, 'hover-rest'));
   extra.forEach(text => box.append(element('small', text)));
   node.classList.add('has-sources');
   node.append(box);

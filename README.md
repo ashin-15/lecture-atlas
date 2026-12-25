@@ -50,7 +50,7 @@ Every block records where it came from:
 - **Standard:** textbook knowledge added to complete the explanation or to correct a garbled transcript. It is kept and marked "Added: standard knowledge, not said in the lecture". **The app cannot check that it is correct.**
 - **Uncertain:** could not be recovered even with subject knowledge.
 
-**Show sources** lists the exact quotes and times behind each block, along with anything the checks found missing. Resting the pointer on a block shows its times too. Notes saved by earlier versions still open.
+**Show sources** lists the exact quotes and times behind each block, along with anything the checks found missing. Resting the pointer on a block shows its first four quotes and how many more there are. Notes saved by earlier versions still open.
 
 Formulas are drawn by a bundled copy of [KaTeX](https://katex.org) 0.19.1 (MIT, licence in `lecture_atlas/web/katex/LICENSE`), so they need no network. A formula it cannot draw is shown as its source text. Saved notes are stored in the local library and read offline.
 

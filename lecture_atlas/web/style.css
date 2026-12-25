@@ -259,6 +259,7 @@ button.nt-link:hover { text-decoration: underline; }
 .show-sources .nt-checks { display: grid; }
 .show-sources .nt-sources { display: grid; justify-items: start; gap: 4px; }
 .nt-sources small { font-size: 12.5px; }
+.show-sources .hover-rest { display: none; }
 .source-btn { max-width: 100%; align-items: baseline; justify-content: flex-start; padding: 3px 8px; border-color: transparent; border-radius: 6px; background: transparent; font-size: 13px; font-weight: 400; color: var(--muted); }
 @media (hover: hover) {
   #study-notes:not(.show-sources) .has-sources:hover > .nt-sources, #explanation:not(.show-sources) .has-sources:hover > .nt-sources {
@@ -266,6 +267,8 @@ button.nt-link:hover { text-decoration: underline; }
     border: 1px solid #32435c; border-radius: 8px; background: var(--rail); box-shadow: 0 8px 24px #02040b99; animation: sources-in .01s .7s both;
   }
 }
+#study-notes:not(.show-sources) .past-hover, #explanation:not(.show-sources) .past-hover { display: none; }
+.hover-rest { padding: 4px 9px; font-weight: 400; }
 @keyframes sources-in { from { visibility: hidden; } to { visibility: visible; } }
 
 .nt-timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }

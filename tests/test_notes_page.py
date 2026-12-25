@@ -3,8 +3,8 @@
 Intent (the person's words): "Use KaTeX for all maths, including inline", "Replace the source buttons with one time range
 per topic, and show exact sources on hover or in a Show sources mode", "Hide internal messages", "Make explanations about
 16px in your main text colour" and "box only the key results". Their approval of KaTeX was for a bundled copy "with no
-network request". The new notes are a real reply for the bundled sample chapter, with the related topic of
-test_related_topics added.
+network request". README's promise: "Show sources lists the exact quotes and times behind each block". The new notes are a
+real reply for the bundled sample chapter, with the related topic of test_related_topics added.
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ READER = """
     page.toggleTakesFocus = document.activeElement === toggle;
     toggle.click();
     page.sourcesAfter = shown('.source-btn').map(e => e.innerText);
+    page.sourcesPerBlock = [...notes.querySelectorAll('.nt-sources')].map(box => [...box.children].filter(e => e.getClientRects().length).map(e => e.innerText));
     notes.querySelector('.sources-toggle').click();
     page.sideMath = $('#concept-map').querySelectorAll('.katex').length;
     page.sideText = $('#concept-map').textContent;
@@ -89,6 +90,12 @@ class NotesPageTests(unittest.TestCase):
         cls.document, map_data = sample_notes(library, RELATED)
         cls.document["topics"][0]["meaning"].append(
             {"type": "formula", "name": [], "latex": UNREADABLE, "conditions": [], "key_result": False, "origin": "standard", "matched": True, "sources": []})
+        # The sample's own derivations cite few quotes, so one cites every quote of the lecture, as a long real one does.
+        topics = cls.document["topics"]
+        cited = [src for t in topics for b in (t["idea"], *t["meaning"], *t["working"]) for src in b["sources"]]
+        cls.quotes = list(dict.fromkeys(src["quote"] for src in cited))
+        long = next(b for b in topics[-1]["working"] if b["type"] == "derivation")
+        long["sources"] = [next(src for src in cited if src["quote"] == quote) for quote in cls.quotes]
         cls.document["shortfalls"].append("No formula is marked as a key result.")
         cls.old, _ = sn.build_lecture(library)
         saved = json.loads((Path(__file__).parent / "saved_notes_v2.json").read_text())
@@ -160,6 +167,11 @@ class NotesPageTests(unittest.TestCase):
         self.assertEqual(page["sourcesAtFirst"], 0)
         self.assertTrue(page["toggleTakesFocus"])
         self.assertTrue(any("For any real symmetric matrix A, all eigenvalues remain real." in s for s in page["sourcesAfter"]))
+
+    def test_show_sources_lists_every_quote_of_a_long_derivation(self):
+        self.assertGreater(len(self.quotes), 6)
+        listed = [[text.split("\n", 1)[-1].strip("“”") for text in block] for block in self.page(self.new)["sourcesPerBlock"]]
+        self.assertIn(self.quotes, listed)
 
     def test_internal_messages_stay_hidden_and_added_text_is_labelled_once_per_topic(self):
         text = self.page(self.new)["text"]
