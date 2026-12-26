@@ -5,8 +5,8 @@ pause between words, so no words are lost and times stay ordered across a window
 shows a percentage; cancelling it from the notice leaves no lecture and no WAV; and closing the app
 during an import asks first.
 
-Intent (the approved faster import): up to three windows are transcribed at once, two on four
-processor threads, the percentage moves while they run, the replay copy is made meanwhile, and
+Intent (the approved faster import): two windows are transcribed at once, on four processor threads and
+also on many, since three passed the plan's 1.5 GB memory limit; the percentage moves while they run, the replay copy is made meanwhile, and
 Cancel and closing stop both programs.
 
 The speech model is the offline stand-in; FFmpeg, the worker process, the window and its page are real.
@@ -67,7 +67,7 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(percents, sorted(set(percents)), "the percentage never goes back or repeats")
 
     def test_windows_run_together_and_a_later_one_moves_the_percentage(self):
-        for threads, together in ((4, 2), (16, 3)):
+        for threads, together in ((4, 2), (16, 2)):
             with self.subTest(threads=threads), TemporaryDirectory() as folder:
                 model = Path(folder) / "base.en"
                 model.mkdir()

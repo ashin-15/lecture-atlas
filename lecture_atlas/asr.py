@@ -131,9 +131,10 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
         final = cuts[-1] + len(samples) >= total
         cuts.append(total if final else cuts[-1] + pause_in(samples))
     spans = list(zip(cuts, cuts[1:]))
-    # Three at once keeps the speech program under 1.5 GB; each needs two threads to be worth running.
+    # Two at once, because three take the speech program past its 1.5 GB limit on long recordings.
+    # Each needs two threads to be worth running.
     cores = len(os.sched_getaffinity(0))
-    workers = max(1, min(3, cores // 2, len(spans)))
+    workers = max(1, min(2, cores // 2, len(spans)))
     engine = WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True,
                           cpu_threads=max(1, min(4, cores // workers)), num_workers=workers)
     lock, heard, shown = Lock(), [0.0] * len(spans), 0
