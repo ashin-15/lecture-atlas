@@ -8,12 +8,28 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-26
 
 ### Fixed
 
-- Imported recordings no longer lose a phrase where one five-minute stretch of transcription meets the
-  next. Lectures already imported keep their transcript; import a recording again to redo it.
+- In 0.3.0, importing a recording longer than five minutes could lose a phrase where one five-minute
+  stretch of transcription meets the next. New imports no longer do. Lectures already transcribed stay
+  as they are unless you import the recording again.
+
+### Installation
+
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS, checks its sha256, and runs it without a GitHub sign-in:
+
+```sh
+( set -eu
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+curl -qfsS --proto '=https' --max-time 120 \
+  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
+echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
+/usr/bin/python3 -I install.py )
+```
 
 ## [0.3.0] - 2026-12-26
 

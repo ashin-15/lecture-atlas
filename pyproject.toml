@@ -1,6 +1,6 @@
 [project]
 name = "lecture-atlas"
-version = "0.3.0"
+version = "0.3.1"
 description = "Offline Linux desktop lecture replay and chronological chapter reader"
 requires-python = ">=3.12"
 license = "GPL-3.0-only"
