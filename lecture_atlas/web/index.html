@@ -164,13 +164,11 @@
   </dialog>
 
   <dialog id="accounts-dialog" class="wide">
-    <div class="dialog-head">
-      <div>
-        <h1>AI accounts</h1>
-        <p>Pick a ChatGPT plan or Claude. The one you select writes the whole study document and map from the transcript text you approve. No preset account, no local generation, no automatic switching.</p>
-      </div>
-      <span id="vault-badge" class="badge"></span>
+    <div class="dialog-title">
+      <h1>AI accounts</h1>
+      <button type="button" id="accounts-info" class="quiet" aria-expanded="false" aria-controls="accounts-privacy" aria-label="About privacy" title="About privacy"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M10 9.2v4M10 6.6v.1"/></svg></button>
     </div>
+    <p id="accounts-privacy" class="policy-note" hidden>Only transcript text you approve is sent. Audio stays on this computer. Lecture Atlas never switches accounts by itself. It never opens other programs' sign-in files or uses API keys it finds on this computer.</p>
     <section id="pending-signin-panel" class="pending-signin" hidden aria-label="Pending ChatGPT sign-in">
       <label for="pending-signin-url" class="pending-signin-lead">Finish signing in to ChatGPT in a browser on the same computer.</label>
       <textarea id="pending-signin-url" class="pending-signin-url" readonly rows="3" spellcheck="false" autocomplete="off" aria-describedby="pending-signin-privacy"></textarea>
@@ -184,11 +182,9 @@
       <p id="pending-signin-status" class="pending-signin-status" role="status" aria-live="polite">Waiting for sign-in in your browser.</p>
     </section>
     <p id="account-feedback" class="dialog-feedback" hidden></p>
-    <div id="account-list" class="stack"></div>
-    <div class="divider"></div>
-    <div id="provider-grid" class="setup-grid"></div>
+    <div id="account-list" class="account-list stack"></div>
+    <div id="provider-grid" class="stack"></div>
     <div id="gemma-cleanup" class="stack" hidden></div>
-    <p class="policy-note">Lecture Atlas never opens another program's sign-in files, and does not use OpenAI or Gemini API keys or API keys set in your environment. Audio is transcribed on this device and never sent; only the transcript text you approve is.</p>
     <div class="actions"><button type="button" id="close-accounts">Done</button></div>
   </dialog>
 

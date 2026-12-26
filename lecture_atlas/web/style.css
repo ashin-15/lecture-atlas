@@ -151,22 +151,47 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 #speech-bar { width: 100%; accent-color: var(--accent); }
 #speech-detail { min-height: 1.5em; }
 #notes-consent-dialog .actions { position: sticky; bottom: -24px; margin: 12px 0 -24px; padding: 14px 0 24px; background: var(--rail); }
-.dialog-head, .row-between, .preview-meta, .account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.dialog-head p { margin: 4px 0 0; }
-.divider { height: 1px; background: var(--line); margin: 16px 0; }
+.row-between, .preview-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .stack { display: grid; gap: 8px; margin-top: 12px; }
-.account-row { flex-direction: column; align-items: stretch; gap: 8px; padding: 11px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
-.account-row.active { border-color: var(--accent); background: #0e202e; }
-.account-info { display: grid; gap: 4px; min-width: 0; }
-.account-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-/* Below the details and wrapping: a row can hold five buttons, which beside them cover the model picker. */
-.account-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.setup-card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); display: grid; gap: 8px; align-content: start; }
-.setup-card h3 { margin: 0; font-size: 14px; }
-.setup-card p { margin: 0; font-size: 12px; }
-.setup-card label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-.setup-card input { padding: 6px 9px; font-size: 12.5px; }
+#accounts-dialog { width: min(560px, 95vw); }
+.dialog-title { display: flex; align-items: center; gap: 4px; }
+button.quiet { background: transparent; border-color: transparent; color: var(--muted); padding: 7px; }
+button.quiet:hover { color: var(--accent); }
+.account-list { gap: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.account-item + .account-item { border-top: 1px solid var(--line); }
+.account-item.active { background: #0e202e; }
+.account-row { display: flex; align-items: center; gap: 12px; min-height: 62px; padding: 12px 10px 12px 14px; }
+.account-pick { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; cursor: pointer; }
+.account-pick input { appearance: none; width: 18px; height: 18px; flex: none; margin: 0; padding: 0; border: 1.5px solid var(--muted); border-radius: 50%; background: transparent; cursor: pointer; }
+.account-pick input:checked { border: 5.5px solid var(--accent); }
+.account-pick input:disabled { opacity: .5; cursor: default; }
+.account-name { display: block; min-width: 0; }
+.account-name strong, .account-name small { display: block; }
+.account-name small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.account-row select { font: inherit; font-size: 13px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; max-width: 45%; }
+.disclosure svg { flex: none; }
+.disclosure[aria-expanded=true] svg { transform: rotate(180deg); }
+button.account-choice { width: 100%; justify-content: space-between; gap: 12px; padding: 11px 14px; border: 0; border-radius: 0; color: var(--ink); }
+button.account-choice:focus-visible { outline-offset: -3px; }
+.account-problem { margin: -4px 0 0; padding: 0 14px 10px 44px; font-size: 12px; color: var(--warn); }
+.account-more { display: grid; gap: 12px; justify-items: start; padding: 0 14px 14px 44px; }
+#provider-grid .account-more { padding-left: 14px; }
+#provider-grid h2 { position: static; margin: 0; padding: 0; background: transparent; font-size: 14px; }
+#provider-grid > button.quiet { justify-self: start; }
+.account-facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; font-size: 12.5px; }
+.account-facts dt { color: var(--muted); }
+.account-facts dd { margin: 0; color: var(--body); }
+.account-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.account-more button { font-size: 13px; padding: 7px 12px; }
+.key-field { display: grid; gap: 4px; justify-self: stretch; font-size: 12.5px; color: var(--muted); }
+/* A narrow window puts the model picker under the name. */
+@media (max-width: 480px) {
+  #accounts-dialog { padding: 18px 14px; }
+  .account-row { flex-wrap: wrap; gap: 8px 6px; }
+  .account-pick { flex: 1 1 60%; }
+  .account-row select { order: 1; margin-left: 30px; max-width: calc(100% - 30px); flex: 1 1 60%; }
+  .account-more { padding-left: 14px; }
+}
 .policy-note { font-size: 12px; color: var(--muted); margin: 12px 0 0; }
 .redaction-controls { display: flex; flex-wrap: wrap; gap: 10px 16px; margin: 10px 0 12px; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--body); }
@@ -192,8 +217,6 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 .pending-signin-status { margin: 0; min-height: 1.2em; font-size: 12px; color: var(--accent); }
 .pending-signin-status.error { color: var(--warn); }
 .muted-small { color: var(--muted); font-size: 11.5px; }
-.inline-select { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
-.inline-select select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
 .sharing-confirm { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .explain-toggle { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .heading-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

@@ -12,6 +12,8 @@ approved.
 
 ### Changed
 
+- The AI accounts window is much simpler. Each account is one row with its model; details and actions
+  are behind an arrow, and ways to connect are behind **Add account**.
 - The README is shorter and shows the app and the full install command. Feature details moved to
   `docs/USER-GUIDE.md`.
 

@@ -212,62 +212,132 @@ function renderGemmaCleanup() {
   );
 }
 
+// The window is rebuilt on every account update, so what the person has opened in it lives here.
+let openAccount = null, addOpen = false, addChoice = null, knownAccounts = new Set();
+const closedProblems = new Set();
+
+function button(text, key, onclick, style) {
+  const btn = element('button', text, style);
+  btn.type = 'button';
+  btn.dataset.key = key;
+  btn.onclick = onclick;
+  return btn;
+}
+
+function disclosure(key, label, open, onclick) {
+  const btn = button(null, key, onclick, 'quiet disclosure');
+  btn.setAttribute('aria-expanded', String(open));
+  if (label) btn.setAttribute('aria-label', label);
+  btn.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 7.5l5 5 5-5"/></svg>');
+  return btn;
+}
+
+function nameBlock(name, detail) {
+  const box = element('span', null, 'account-name');
+  box.append(element('strong', name));
+  if (detail) box.append(element('small', detail));
+  return box;
+}
+
+function factList(pairs) {
+  const list = element('dl', null, 'account-facts');
+  for (const [term, text] of pairs) if (text) list.append(element('dt', term), element('dd', text));
+  return list;
+}
+
+function savedNote(backend) {
+  return backend === 'file-0600'
+    ? 'Your sign-in is in a private file in the app’s data folder, not the keyring.'
+    : 'Your sign-in is in this computer’s keyring.';
+}
+
+function connectControls(entry) {
+  if (entry.id === 'chatgpt_plan') {
+    const btn = button(loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT', 'connect:chatgpt_plan', () => {
+      loginBusy = true;
+      btn.disabled = true;
+      btn.textContent = 'Waiting for browser…';
+      dialogFeedback('#account-feedback', 'Waiting for Sign in with ChatGPT in your browser…', false);
+      send({ action: 'connect_chatgpt' });
+    }, 'primary');
+    btn.disabled = loginBusy;
+    return [btn];
+  }
+  if (entry.id === 'claude_api') {
+    const keyLabel = element('label', 'Anthropic API key', 'key-field');
+    const keyInput = element('input');
+    keyInput.id = 'claude-key';
+    keyInput.dataset.key = 'claude-key';
+    keyInput.type = 'password';
+    keyInput.autocomplete = 'off';
+    keyInput.spellcheck = false;
+    keyInput.placeholder = 'sk-ant-…';
+    keyInput.value = claudeKeyDraft;
+    keyInput.oninput = () => { claudeKeyDraft = keyInput.value; };
+    keyLabel.append(keyInput);
+    const btn = button('Check and save key', 'connect:claude_api', () => {
+      const key = claudeKeyDraft;
+      claudeKeyDraft = '';
+      keyInput.value = '';
+      dialogFeedback('#account-feedback', 'Checking the key with Anthropic. No lecture text is sent.', false);
+      send({ action: 'connect_claude', api_key: key, model: '' });
+    }, 'primary');
+    return [keyLabel, btn];
+  }
+  const program = entry.id === 'codex' ? 'Codex' : 'Claude Code';
+  const btn = button('Connect', `connect:${entry.id}`, () => {
+    dialogFeedback('#account-feedback', `Asking ${program} whether it is signed in. No lecture text is sent.`, false);
+    send({ action: `connect_${entry.id}` });
+  }, 'primary');
+  btn.id = `connect-${entry.id}`;
+  return [btn];
+}
+
 function renderProviderGrid() {
-  const grid = $('#provider-grid');
-  const catalog = accountState.catalog || [];
   renderGemmaCleanup();
-  grid.replaceChildren(...catalog.map(entry => {
-    const card = element('section', null, 'setup-card');
-    card.append(element('h3', entry.name));
-    card.append(element('p', `${entry.auth_kind} · ${entry.cost}`));
-    card.append(element('p', entry.billing_note, 'muted-small'));
-    card.append(element('p', entry.privacy_note, 'muted-small'));
-    if (entry.id === 'chatgpt_plan') {
-      const btn = element('button', loginBusy ? 'Waiting for browser…' : 'Sign in with ChatGPT');
-      btn.type = 'button';
-      btn.disabled = loginBusy;
-      btn.onclick = () => {
-        loginBusy = true;
-        btn.disabled = true;
-        btn.textContent = 'Waiting for browser…';
-        dialogFeedback('#account-feedback', 'Waiting for Sign in with ChatGPT in your browser…', false);
-        send({ action: 'connect_chatgpt' });
-      };
-      card.append(btn);
-    } else if (entry.id === 'claude_api') {
-      const keyLabel = element('label', 'Anthropic API key');
-      const keyInput = element('input');
-      keyInput.id = 'claude-key';
-      keyInput.type = 'password';
-      keyInput.autocomplete = 'off';
-      keyInput.spellcheck = false;
-      keyInput.placeholder = 'sk-ant-…';
-      keyInput.value = claudeKeyDraft;
-      keyInput.oninput = () => { claudeKeyDraft = keyInput.value; };
-      keyLabel.append(keyInput);
-      const btn = element('button', 'Check and save key');
-      btn.type = 'button';
-      btn.onclick = () => {
-        const key = claudeKeyDraft;
-        claudeKeyDraft = '';
-        keyInput.value = '';
-        dialogFeedback('#account-feedback', 'Checking the key with Anthropic. No lecture text is sent.', false);
-        send({ action: 'connect_claude', api_key: key, model: '' });
-      };
-      card.append(keyLabel, btn);
-    } else if (entry.id === 'claude_code' || entry.id === 'codex') {
-      const program = entry.id === 'codex' ? 'Codex' : 'Claude Code';
-      const btn = element('button', `Use my signed-in ${program}`);
-      btn.type = 'button';
-      btn.id = `connect-${entry.id}`;
-      btn.onclick = () => {
-        dialogFeedback('#account-feedback', `Asking ${program} whether it is signed in. No lecture text is sent.`, false);
-        send({ action: `connect_${entry.id}` });
-      };
-      card.append(btn);
+  const grid = $('#provider-grid');
+  const first = !accountState.accounts.length;
+  // Browser sign-in stays offered once connected: it is the one way that can hold several accounts.
+  const offered = (accountState.catalog || []).filter(entry =>
+    entry.id === 'chatgpt_plan' || !accountState.accounts.some(a => a.provider === entry.id));
+  const parts = [];
+  if (offered.length && (first || addOpen)) {
+    if (first) parts.push(element('h2', 'Choose an account'));
+    const list = element('div', null, 'account-list');
+    list.append(...offered.map(entry => {
+      const open = addChoice === entry.id;
+      const item = element('div', null, 'account-item');
+      const choose = disclosure(`choice:${entry.id}`, '', open, () => {
+        addChoice = open ? null : entry.id;
+        renderAccounts();
+      });
+      choose.classList.add('account-choice');
+      choose.prepend(nameBlock(entry.title, `${entry.via}, ${entry.cost}`));
+      item.append(choose);
+      if (open) {
+        const more = element('div', null, 'account-more');
+        more.append(factList([['Needs', entry.needs], ['Cost', entry.cost_note], ['Privacy', entry.privacy_note], ['Saved', entry.saved_note]]),
+          ...connectControls(entry));
+        item.append(more);
+      }
+      return item;
+    }));
+    parts.push(list);
+  }
+  if (offered.length && !first) {
+    const add = button(addOpen ? 'Cancel' : null, 'add', () => {
+      addOpen = !addOpen;
+      addChoice = null;
+      renderAccounts();
+    }, 'quiet');
+    add.setAttribute('aria-expanded', String(addOpen));
+    if (!addOpen) {
+      add.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg>');
+      add.append('Add account');
     }
-    return card;
-  }));
+    parts.push(add);
+  }
+  grid.replaceChildren(...parts);
 }
 
 let sampleTest = null;
@@ -276,23 +346,17 @@ let sampleRunning = false;
 // Two clicks: the first shows what the bundled sample test would cost, the second sends it. No lecture of yours is read or changed.
 function sampleTestButton(acct) {
   if (sampleRunning) {
-    const cancel = element('button', 'Cancel test');
-    cancel.type = 'button';
-    cancel.id = 'cancel-sample-test';
-    cancel.onclick = () => {
+    const cancel = button('Cancel test', `sample:${acct.id}`, () => {
       cancel.disabled = true;
       send({ action: 'cancel_notes' });
-    };
+    });
+    cancel.id = 'cancel-sample-test';
     return cancel;
   }
   const armed = sampleTest && sampleTest.account_id === acct.id && sampleTest.sha256;
-  const btn = element('button', armed ? `Send bundled sample (${sampleTest.cost}) · click to confirm` : 'Test with bundled sample');
-  btn.type = 'button';
-  btn.id = 'sample-test';
-  btn.onclick = () => {
+  const btn = button(armed ? `Send sample (${sampleTest.cost})` : 'Test with sample', `sample:${acct.id}`, () => {
     if (!armed) {
       sampleTest = { account_id: acct.id, sha256: '', cost: '' };
-      btn.disabled = true;
       send({ action: 'preview_sample_test', account_id: acct.id });
       return;
     }
@@ -302,88 +366,128 @@ function sampleTestButton(acct) {
     dialogFeedback('#account-feedback', 'Sending the bundled sample to your selected provider…', false);
     send({ action: 'run_sample_test', account_id: approved.account_id, approved_sha256: approved.sha256, max_cost_usd: '' });
     renderAccounts();
-  };
+  });
+  btn.id = 'sample-test';
   return btn;
+}
+
+function accountItem(acct) {
+  const entry = (accountState.catalog || []).find(e => e.id === acct.provider);
+  const selected = acct.id === accountState.selected_id;
+  const name = entry ? entry.title : acct.label;
+  const detail = entry
+    ? [entry.via, acct.provider === 'claude_api' && entry.cost, acct.provider === 'chatgpt_plan' && acct.identity].filter(Boolean).join(', ')
+    : '';
+  const spoken = [name, detail].filter(Boolean).join(', ');
+  const problem = acct.retired
+    ? 'Retired: this account type is no longer used.'
+    : acct.last_error || (acct.status === 'connected' ? '' : `Status: ${acct.status}`);
+  const open = problem ? !closedProblems.has(acct.id) : openAccount === acct.id;
+
+  const item = element('div', null, 'account-item' + (selected ? ' active' : ''));
+  const row = element('div', null, 'account-row');
+  const pick = element('label', null, 'account-pick');
+  const radio = element('input');
+  radio.type = 'radio';
+  radio.name = 'account-pick';
+  radio.dataset.key = `pick:${acct.id}`;
+  radio.checked = selected;
+  radio.disabled = acct.retired;
+  radio.onchange = () => send({ action: 'select_account', id: acct.id });
+  pick.append(radio, nameBlock(name, detail));
+  row.append(pick);
+  if (acct.available_models && acct.available_models.length) {
+    const sel = element('select');
+    sel.dataset.key = `model:${acct.id}`;
+    sel.setAttribute('aria-label', `Model for ${spoken}`);
+    if (!acct.model) sel.append(new Option('Choose a model', '', true, true));
+    acct.available_models.forEach(slug => {
+      sel.append(new Option(modelName(acct, slug), slug, false, slug === acct.model));
+    });
+    sel.onchange = () => { if (sel.value) send({ action: 'select_model', id: acct.id, model: sel.value }); };
+    row.append(sel);
+  }
+  row.append(disclosure(`details:${acct.id}`, `Details for ${spoken}`, open, () => {
+    if (problem) closedProblems[open ? 'add' : 'delete'](acct.id);
+    else openAccount = open ? null : acct.id;
+    renderAccounts();
+  }));
+  item.append(row);
+  if (problem) item.append(element('p', problem, 'account-problem'));
+  if (!open) return item;
+
+  const more = element('div', null, 'account-more');
+  if (entry) {
+    more.append(factList([
+      ['Plan', acct.provider === 'claude_api' ? '' : acct.usage_note],
+      ['Cost', entry.cost_note],
+      ['Privacy', entry.privacy_note],
+      ['Saved', acct.provider === 'claude_api' ? 'Your key is in this computer’s keyring.'
+        : acct.credential_backend ? savedNote(acct.credential_backend) : ''],
+    ]));
+  }
+  const actions = element('div', null, 'account-actions');
+  if (entry) actions.append(button('Usage', `usage:${acct.id}`, () => send({ action: 'open_usage', provider: acct.provider })));
+  if (['chatgpt_plan', 'codex', 'claude_api'].includes(acct.provider) && !acct.retired) {
+    actions.append(button('Refresh models', `refresh:${acct.id}`, () => {
+      dialogFeedback('#account-feedback', 'Asking the account which models it can use. No lecture text is sent.', false);
+      send({ action: 'refresh_models', id: acct.id });
+    }));
+  }
+  if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && selected) actions.append(sampleTestButton(acct));
+  if (acct.provider === 'chatgpt_plan') {
+    const reconnect = button(loginBusy ? 'Waiting…' : 'Reconnect', `reconnect:${acct.id}`, () => {
+      loginBusy = true;
+      reconnect.disabled = true;
+      dialogFeedback('#account-feedback', 'Reconnecting your ChatGPT plan registration in your browser…', false);
+      send({ action: 'connect_chatgpt', account_id: acct.id });
+    });
+    reconnect.disabled = loginBusy;
+    actions.append(reconnect);
+  }
+  actions.append(button('Disconnect', `disconnect:${acct.id}`, () => send({ action: 'disconnect_account', id: acct.id }), 'danger-ghost'));
+  more.append(actions);
+  item.append(more);
+  return item;
 }
 
 function renderAccounts() {
   updateAccountChip();
-  $('#vault-badge').textContent = accountState.vault_backend ? `Vault: ${accountState.vault_backend}` : 'Vault ready';
   if (accountState.error) dialogFeedback('#account-feedback', accountState.error, true);
-  renderProviderGrid();
+  const ids = accountState.accounts.map(a => a.id);
+  // A newly connected account ends the Add account choice.
+  if (ids.some(id => !knownAccounts.has(id))) { addOpen = false; addChoice = null; }
+  knownAccounts = new Set(ids);
 
+  const focused = accountsDialog.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+  const caret = focused === 'claude-key' ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   const list = $('#account-list');
-  if (!accountState.accounts.length) {
-    list.replaceChildren(element('p', 'No account connected or selected. Pick a ChatGPT plan or Claude below to write study notes.', 'empty-note'));
-    return;
-  }
-  list.replaceChildren(...accountState.accounts.map(acct => {
-    const row = element('div', null, 'account-row' + (acct.id === accountState.selected_id ? ' active' : ''));
-    const info = element('div', null, 'account-info');
-    const title = element('div', null, 'account-title');
-    title.append(element('strong', acct.label));
-    title.append(element('span', acct.status, 'tag' + (acct.status === 'error' ? ' caveat' : '')));
-    info.append(title);
-    info.append(element('small', [acct.usage_note, acct.billing_note].filter(Boolean).join(' · ')));
-    if (acct.available_models && acct.available_models.length) {
-      const selWrap = element('label', 'Model: ', 'inline-select');
-      const sel = element('select');
-      if (!acct.model) sel.append(new Option('Choose a model', '', true, true));
-      acct.available_models.forEach(slug => {
-        sel.append(new Option(modelName(acct, slug), slug, false, slug === acct.model));
-      });
-      sel.onchange = () => { if (sel.value) send({ action: 'select_model', id: acct.id, model: sel.value }); };
-      selWrap.append(sel);
-      info.append(selWrap);
-    }
-    if (acct.retired) info.append(element('small', 'Retired: this account type is no longer used. Choose one of the options below.', 'warn-text'));
-    if (acct.last_error) info.append(element('small', acct.last_error, 'warn-text'));
+  list.hidden = !ids.length;
+  list.replaceChildren(...accountState.accounts.map(accountItem));
+  renderProviderGrid();
+  if (!focused) return;
+  const again = accountsDialog.querySelector(`[data-key="${CSS.escape(focused)}"]`);
+  // A control that is gone, such as a disconnected account's, would otherwise drop focus out of the window.
+  (again || $('#close-accounts')).focus();
+  if (again && caret) again.setSelectionRange(...caret);
+}
 
-    const actions = element('div', null, 'account-actions');
-    if (acct.provider === 'chatgpt_plan') {
-      const reconBtn = element('button', loginBusy ? 'Waiting…' : 'Reconnect');
-      reconBtn.type = 'button';
-      reconBtn.disabled = loginBusy;
-      reconBtn.onclick = () => {
-        loginBusy = true;
-        reconBtn.disabled = true;
-        dialogFeedback('#account-feedback', 'Reconnecting your ChatGPT plan registration in your browser…', false);
-        send({ action: 'connect_chatgpt', account_id: acct.id });
-      };
-      const usageBtn = element('button', 'Usage');
-      usageBtn.type = 'button';
-      usageBtn.onclick = () => send({ action: 'open_usage', provider: 'chatgpt_plan' });
-      actions.append(reconBtn, usageBtn);
-    }
-    if (['claude_code', 'codex', 'claude_api'].includes(acct.provider)) {
-      const usageBtn = element('button', 'Usage');
-      usageBtn.type = 'button';
-      usageBtn.onclick = () => send({ action: 'open_usage', provider: acct.provider });
-      actions.append(usageBtn);
-    }
-    if (['chatgpt_plan', 'codex', 'claude_api'].includes(acct.provider) && !acct.retired) {
-      const refreshBtn = element('button', 'Refresh models');
-      refreshBtn.type = 'button';
-      refreshBtn.onclick = () => {
-        dialogFeedback('#account-feedback', 'Asking the account which models it can use. No lecture text is sent.', false);
-        send({ action: 'refresh_models', id: acct.id });
-      };
-      actions.append(refreshBtn);
-    }
-    if (NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && acct.id === accountState.selected_id) {
-      actions.append(sampleTestButton(acct));
-    }
-    const useBtn = element('button', acct.id === accountState.selected_id ? 'Selected' : 'Use');
-    useBtn.type = 'button';
-    useBtn.disabled = acct.retired || acct.id === accountState.selected_id;
-    useBtn.onclick = () => send({ action: 'select_account', id: acct.id });
-    const discBtn = element('button', 'Disconnect');
-    discBtn.type = 'button';
-    discBtn.onclick = () => send({ action: 'disconnect_account', id: acct.id });
-    actions.append(useBtn, discBtn);
-    row.append(info, actions);
-    return row;
-  }));
+function showAccountsWindow() {
+  openAccount = null;
+  addOpen = false;
+  addChoice = null;
+  closedProblems.clear();
+  showAccountsInfo(false);
+  dialogFeedback('#account-feedback', '');
+  clearPendingSigninDom();
+  renderAccounts();
+  accountsDialog.showModal();
+  send({ action: 'accounts_state' });
+}
+
+function showAccountsInfo(open) {
+  $('#accounts-info').setAttribute('aria-expanded', String(open));
+  $('#accounts-privacy').hidden = !open;
 }
 
 async function refreshCatalog() {
@@ -2051,10 +2155,7 @@ $('#notes-open-accounts').onclick = () => {
   notesPreview = null;
   notesBinding = null;
   notesConsentDialog.close();
-  dialogFeedback('#account-feedback', '');
-  clearPendingSigninDom();
-  accountsDialog.showModal();
-  send({ action: 'accounts_state' });
+  showAccountsWindow();
 };
 $('#cancel-notes-consent').onclick = () => {
   notesPreviewRequest++;
@@ -2663,12 +2764,8 @@ async function finishDeleteSuccess(deleted, message) {
   }
 }
 
-$('#open-accounts').onclick = () => {
-  dialogFeedback('#account-feedback', '');
-  clearPendingSigninDom();
-  accountsDialog.showModal();
-  send({ action: 'accounts_state' });
-};
+$('#open-accounts').onclick = showAccountsWindow;
+$('#accounts-info').onclick = () => showAccountsInfo($('#accounts-privacy').hidden);
 $('#close-accounts').onclick = () => {
   clearPendingSigninDom();
   accountsDialog.close();
@@ -2940,7 +3037,9 @@ window.receive = message => {
     dialogFeedback('#account-feedback', message.value, false);
     notice(message.value, false);
   } else if (message.event === 'account_error') {
-    if (message.sample) { sampleRunning = false; renderAccounts(); }
+    if (message.sample) sampleRunning = false;
+    // Redrawn so that a pick the app refused does not stay checked.
+    if (accountsDialog.open || message.sample) renderAccounts();
     if (accountsDialog.open) dialogFeedback('#account-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'chatgpt_signin_state') {

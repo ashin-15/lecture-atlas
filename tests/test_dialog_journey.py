@@ -4,7 +4,8 @@ Intent: the spending cap a person sees and edits is the one that reaches the app
 nothing, the cap's label and field sit on their own line below the redaction field (a layout bug fix),
 after a failed second request a retry with the identical approval sends only that one and the dialog says so
 (requested),
-and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
+the AI accounts window shows cost and privacy before an account connects and keeps a typed key and focus when an
+account update redraws it (requested with the simpler window), and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
 
@@ -31,7 +32,7 @@ import test_cloud_notes as cloud
 import lecture_atlas.server as srv
 from lecture_atlas.__main__ import Desktop
 from lecture_atlas.library import Library
-from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig
+from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig, provider_info
 from lecture_atlas.redaction import NOTES_INSTRUCTIONS
 from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
@@ -79,14 +80,22 @@ DRIVER = """
     await openChapter(%(lecture)d);
     await wait(() => chapter && chapter.id === %(lecture)d, 'the synthetic lecture');
 
+    const press = key => document.querySelector(`[data-key="${key}"]`).click();
     $('#open-accounts').click();
-    await wait(() => $('#claude-key'), 'the Claude setup');
+    await wait(() => document.querySelector('[data-key="add"]'), 'Add account');
+    press('add');
+    press('choice:claude_api');
+    await note('before_connecting', $('#provider-grid').innerText);
     type($('#claude-key'), %(key)s);
-    [...document.querySelectorAll('button')].find(b => b.textContent === 'Check and save key').click();
+    $('#claude-key').focus();
+    renderAccounts();
+    await note('key_survives_redraw', [$('#claude-key').value === %(key)s, document.activeElement === $('#claude-key')]);
+    press('connect:claude_api');
     await wait(() => $('#account-feedback').textContent.includes('Claude key checked'), 'the key check');
-    await wait(() => $('#sample-test'), 'the sample test button');
+    await wait(() => accountState.selected_id === 'claude_api', 'the Claude selection');
+    press('details:claude_api');
     $('#sample-test').click();
-    await wait(() => $('#sample-test') && $('#sample-test').textContent.includes('click to confirm'), 'the sample cost');
+    await wait(() => $('#sample-test') && $('#sample-test').textContent.startsWith('Send sample'), 'the sample cost');
     $('#sample-test').click();
     await wait(() => $('#account-feedback').textContent.includes('Sample test passed'), 'the sample test');
     $('#close-accounts').click();
@@ -136,8 +145,7 @@ DRIVER = """
 
     $('#open-accounts').click();
     await wait(() => [...document.querySelectorAll('.account-row')].length === 2, 'both accounts');
-    const row = [...document.querySelectorAll('.account-row')].find(r => r.textContent.includes('ChatGPT'));
-    [...row.querySelectorAll('button')].find(b => b.textContent === 'Use').click();
+    press('pick:chatgpt_plan');
     await wait(() => accountState.selected_id === 'chatgpt_plan', 'the ChatGPT selection');
     $('#close-accounts').click();
 
@@ -302,6 +310,10 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertNotIn("failed", logged, logged.get("failed"))
             self.assertIs(logged.get("finished"), True)
             self.assertEqual(logged["default_cap"], "3")
+            claude_api = provider_info("claude_api")
+            self.assertIn(claude_api["cost_note"], logged["before_connecting"])
+            self.assertIn(claude_api["privacy_note"], logged["before_connecting"])
+            self.assertEqual(logged["key_survives_redraw"], [True, True])
             first, second = logged["both_requests_shown"]
             self.assertIn(marker, first)
             self.assertIn("from the first reply goes here", second)
