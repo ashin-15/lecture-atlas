@@ -8,6 +8,13 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
+## [Unreleased]
+
+### Fixed
+
+- Imported recordings no longer lose a phrase where one five-minute stretch of transcription meets the
+  next. Lectures already imported keep their transcript; import a recording again to redo it.
+
 ## [0.3.0] - 2026-12-26
 
 ### Breaking
