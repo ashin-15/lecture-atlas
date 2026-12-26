@@ -15,6 +15,10 @@ approved.
 - The README is shorter and shows the app and the full install command. Feature details moved to
   `docs/USER-GUIDE.md`.
 
+### Removed
+
+- The "Local audio · cloud notes" badge in the top bar.
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed

@@ -238,10 +238,6 @@ dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 @media (max-width: 1200px) {
   #account-chip { max-width: 11em; }
 }
-/* Below this the badge and whole toolbar names do not fit on one line. */
-@media (max-width: 880px) {
-  .brand .badge { display: none; }
-}
 
 /* Study notes and explanation: one column of text, no cards. Only a key result is boxed. */
 .nt-head, .nt-section, .nt-topic { display: grid; grid-template-columns: minmax(0, 1fr); }
