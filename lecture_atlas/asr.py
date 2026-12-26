@@ -95,18 +95,22 @@ def load_wav(audio: Path, start: int = 0, limit: int | None = None):
     return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def pause_near(samples, end: int) -> int:
-    """The quietest instant around frame `end`, the latest one if several are silent.
+def pause_in(samples) -> int:
+    """The middle of the quietest half second in the last 30 seconds, the latest one if several are silent.
 
-    Whisper's end times often run a fraction of a second into the next sentence, and a window that
-    starts there loses its first word.
+    The cut must be found in the sound: Whisper's own end times can be a second out, and a window that
+    starts inside a phrase there can lose the whole phrase.
     """
-    step = SAMPLE_RATE // 20
-    first, last = max(0, end - SAMPLE_RATE * 7 // 10), min(len(samples), end + SAMPLE_RATE * 3 // 10)
-    spots = range(first, last - step + 1, step)
-    if not spots:
-        return end
-    return min(reversed(spots), key=lambda at: abs(samples[at:at + step]).mean()) + step // 2
+    import numpy as np
+
+    step, width = SAMPLE_RATE // 20, 10
+    first = max(len(samples) // 2, len(samples) - 30 * SAMPLE_RATE)
+    levels = np.abs(samples[first:first + (len(samples) - first) // step * step]).reshape(-1, step).mean(axis=1)
+    if len(levels) < width:
+        return len(samples)
+    loudness = np.convolve(levels, np.ones(width), "valid")
+    latest = len(loudness) - 1 - int(np.argmin(loudness[::-1]))
+    return first + (latest + width // 2) * step
 
 
 def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[dict]:
@@ -124,35 +128,23 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
         # Pass PCM samples directly so faster-whisper skips PyAV decoding (av.open rejects
         # metadata_errors in newer PyAV releases).
         samples = load_wav(audio, start, window)
-        offset, length = start / SAMPLE_RATE, len(samples) / SAMPLE_RATE
         final = start + len(samples) >= total
+        if not final:
+            samples = samples[:pause_in(samples)]
+        offset, length = start / SAMPLE_RATE, len(samples) / SAMPLE_RATE
         segments, _ = engine.transcribe(samples, language="en")
-        found = []
         for s in segments:
-            found.append(s)
-            percent = min(99, int(100 * (start + min(s.end, length) * SAMPLE_RATE) / total))
+            # The model can time a segment past the end of its window, where the next one begins.
+            begins = max(offset + min(s.start, length), rows[-1]["end"] if rows else 0.0)
+            ends = max(offset + min(s.end, length), begins)
+            rows.append({"start": begins, "end": ends, "text": s.text, "avg_logprob": s.avg_logprob})
+            percent = min(99, int(100 * ends * SAMPLE_RATE / total))
             if percent > shown:
                 shown = percent
                 progress(percent)
-        # A window can end mid-sentence, so its last segment is heard again from the next window,
-        # which starts at the pause where the last kept one ended.
-        resume = length
-        if not final and found:
-            if len(found) > 1:
-                found.pop()
-                resume = found[-1].end
-            elif found[0].start > 0:
-                resume = found.pop().start
-        for s in found:
-            # A window that starts in a pause can time its first words before the last kept end.
-            begins = max(offset + s.start, rows[-1]["end"] if rows else 0.0)
-            rows.append({"start": begins, "end": max(offset + s.end, begins), "text": s.text,
-                         "avg_logprob": s.avg_logprob})
         if final:
             return rows
-        step = len(samples) if resume >= length else pause_near(samples, round(resume * SAMPLE_RATE))
-        # A segment can end at nothing; the next window must still move on.
-        start += step if step > 0 else len(samples)
+        start += len(samples)
 
 
 def report_progress(percent: int) -> None:

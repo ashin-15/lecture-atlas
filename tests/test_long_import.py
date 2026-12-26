@@ -1,9 +1,9 @@
 """Importing a long recording: windowed transcription, percentage, cancel and the close question.
 
-Intent (the approved long-lectures improvement): a recording is transcribed in windows that drop each
-one's last segment and resume where the last kept one ended, so times stay ordered across a window
-edge; the import shows a percentage; cancelling it from the notice leaves no lecture and no WAV; and
-closing the app during an import asks first.
+Intent (the approved long-lectures improvement): a recording is transcribed in windows that meet in a
+pause between words, so no words are lost and times stay ordered across a window edge; the import
+shows a percentage; cancelling it from the notice leaves no lecture and no WAV; and closing the app
+during an import asks first.
 
 The speech model is the offline stand-in; FFmpeg, the worker process, the window and its page are real.
 """
@@ -15,9 +15,11 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import gi
+import numpy  # noqa: F401 - loaded before a test restores sys.modules, since it cannot load twice
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
@@ -57,17 +59,43 @@ class WindowTest(unittest.TestCase):
         self.assertEqual((percents[0], percents[-1]), (20, 97))
         self.assertEqual(percents, sorted(set(percents)), "the percentage never goes back or repeats")
 
-
-    def test_next_window_starts_in_the_pause_when_the_end_time_runs_into_speech(self):
-        # Intent: no sentence loses its first word at a window edge. On the real model, a kept
-        # segment's end time ran 0.2 s past the onset of the next sentence.
+    def test_no_words_are_lost_when_a_segment_ends_inside_a_sentence(self):
+        # Intent: words spoken where two windows meet reach the transcript. On a real lecture the model
+        # ended a segment before "150,000 years", so the next window began there and skipped the phrase.
         cues = json.loads((SAMPLES / "history.json").read_text())["passages"]
-        samples = asr.load_wav(SAMPLES / "history.wav")
-        late = round((cues[2]["start"] + 0.2) * asr.SAMPLE_RATE)
-        cut = asr.pause_near(samples, late) / asr.SAMPLE_RATE
-        self.assertGreater(cut, cues[1]["end"] - 0.2)
-        self.assertLess(cut, cues[2]["start"] + 0.05)
-        self.assertLess(abs(samples[round(cut * asr.SAMPLE_RATE):][:160]).mean(), 0.001)
+        with TemporaryDirectory() as folder:
+            model = Path(folder) / "base.en"
+            model.mkdir()
+            (model / "tokenizer.json").touch()
+            with (
+                patch.object(sys, "path", [STANDIN, *sys.path]),
+                patch.dict(sys.modules),
+                patch.dict(os.environ, HF_HUB_OFFLINE="1"),
+            ):
+                sys.modules.pop("faster_whisper", None)
+                import faster_whisper
+
+                def halves(_engine, audio, *, language):
+                    begins, length = faster_whisper.heard(audio), len(audio) / asr.SAMPLE_RATE
+                    found = []
+                    for cue in cues:
+                        if not begins <= cue["start"] + 0.01 < begins + length:
+                            continue
+                        words, middle = cue["text"].split(), (cue["start"] + cue["end"]) / 2
+                        half = len(words) // 2
+                        for start, end, part in ((cue["start"], middle, words[:half]), (middle, cue["end"], words[half:])):
+                            if start < begins + length:
+                                found.append(SimpleNamespace(start=max(start - begins, 0.0), end=min(end - begins, length),
+                                                             text=" ".join(part), avg_logprob=-0.1))
+                    return iter(found), None
+
+                for seconds in (8, 12, 17, 20):
+                    with (self.subTest(window=seconds), patch.object(asr, "WINDOW_SECONDS", seconds),
+                          patch.object(faster_whisper.WhisperModel, "transcribe", halves)):
+                        rows = asr.recognize(SAMPLES / "history.wav", model)
+                        self.assertEqual(" ".join(r["text"] for r in rows), " ".join(c["text"] for c in cues))
+                        times = [t for r in rows for t in (r["start"], r["end"])]
+                        self.assertEqual(times, sorted(times))
 
 
 class ImportWindowTest(unittest.TestCase):
