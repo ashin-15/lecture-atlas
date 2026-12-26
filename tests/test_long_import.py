@@ -62,8 +62,8 @@ class WindowTest(unittest.TestCase):
             self.assertAlmostEqual(row["start"], cue["start"], places=3)
             self.assertAlmostEqual(row["end"], cue["end"], places=3)
             self.assertEqual(row["text"], "" if cue["tag"] == "Gap" else cue["text"])
-        # The last cue ends at 24.295 of 24.795 s, which is 97%, whichever window finishes last.
-        self.assertEqual(percents[-1], 97)
+        # Every window counts in full once done, and 99 is the most shown before the lecture is saved.
+        self.assertEqual(percents[-1], 99)
         self.assertEqual(percents, sorted(set(percents)), "the percentage never goes back or repeats")
 
     def test_windows_run_together_and_a_later_one_moves_the_percentage(self):

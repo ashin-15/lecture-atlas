@@ -158,10 +158,8 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
         for segment in segments:
             found.append(segment)
             report(index, min(segment.end, length))
-        # Silence after the last words still counts. The last window ends the recording, where 100
-        # would claim the lecture is saved.
-        if index < len(spans) - 1:
-            report(index, length)
+        # Silence after the last words still counts.
+        report(index, length)
         return found
 
     rows = []

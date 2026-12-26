@@ -140,7 +140,7 @@ def encode_replay(wav: Path, run=subprocess.run) -> Path:
         stderr=subprocess.DEVNULL,
     )
     if result.returncode:
-        # A large copy is better than throwing away a finished transcription.
+        # A large copy is better than throwing away the transcription.
         target.unlink(missing_ok=True)
         return wav
     return target
