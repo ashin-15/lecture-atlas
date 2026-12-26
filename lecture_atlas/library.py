@@ -4,6 +4,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -215,9 +216,13 @@ class Library:
         target = self.directory / f"{uuid4().hex}.wav"
         try:
             decode_audio(path, target, run)
-            passages = speech.transcribe(target)
-            seconds = duration(target)
-            replay = encode_replay(target, run)
+            # The replay copy is made while the model listens. Leaving this block waits for the
+            # encoder, so the cleanup below never removes files it is still writing.
+            with ThreadPoolExecutor(1) as beside:
+                encoding = beside.submit(encode_replay, target, run)
+                passages = speech.transcribe(target)
+                seconds = duration(target)
+                replay = encoding.result()
             before_save()
             with self.connect() as db:
                 lecture = self._insert(db, course, title, day, passages, replay, seconds)

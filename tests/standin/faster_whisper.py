@@ -30,7 +30,7 @@ def heard(audio):
 
 
 class WhisperModel:
-    def __init__(self, model, *, device, compute_type, local_files_only=False):
+    def __init__(self, model, *, device, compute_type, local_files_only=False, cpu_threads=0, num_workers=1):
         if not local_files_only or os.environ.get("HF_HUB_OFFLINE") != "1":
             raise ValueError("The worker must be offline.")
         if Path(model).name != "base.en" or not Path(model).is_dir():

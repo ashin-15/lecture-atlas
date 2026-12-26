@@ -1,0 +1,12 @@
+#!/bin/sh
+# A long replay encode: asked for Opus, it starts the file and then runs until it is killed, having
+# written its process ID. Every other command goes to the real FFmpeg.
+for argument do
+    if [ "$argument" = libopus ]; then
+        for target do :; done
+        printf OggS > "$target"
+        echo $$ > "$LECTURE_ATLAS_ENCODER_PID"
+        exec sleep 600
+    fi
+done
+exec "$LECTURE_ATLAS_REAL_FFMPEG" "$@"

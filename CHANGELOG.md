@@ -14,6 +14,9 @@ approved.
 
 - The AI accounts window is much simpler. Each account is one row with its model; details and actions
   are behind an arrow, and ways to connect are behind **Add account**.
+- Importing a recording takes about half as long, with the same transcript. It transcribes up to three
+  stretches at once and makes the replay copy meanwhile, using more of the processor and about 0.4 GB
+  more memory while it runs.
 - The README is shorter and shows the app and the full install command. Feature details moved to
   `docs/USER-GUIDE.md`.
 

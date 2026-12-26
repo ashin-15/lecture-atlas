@@ -5,12 +5,19 @@ pause between words, so no words are lost and times stay ordered across a window
 shows a percentage; cancelling it from the notice leaves no lecture and no WAV; and closing the app
 during an import asks first.
 
+Intent (the approved faster import): up to three windows are transcribed at once, two on four
+processor threads, the percentage moves while they run, the replay copy is made meanwhile, and
+Cancel and closing stop both programs.
+
 The speech model is the offline stand-in; FFmpeg, the worker process, the window and its page are real.
+The replay encoder is held by a stand-in that only replaces the Opus command.
 """
 
 import json
 import os
+import shutil
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -55,9 +62,63 @@ class WindowTest(unittest.TestCase):
             self.assertAlmostEqual(row["start"], cue["start"], places=3)
             self.assertAlmostEqual(row["end"], cue["end"], places=3)
             self.assertEqual(row["text"], "" if cue["tag"] == "Gap" else cue["text"])
-        # The first cue ends at 5.015 of 24.795 s and the last at 24.295, which is 20% and 97%.
-        self.assertEqual((percents[0], percents[-1]), (20, 97))
+        # The last cue ends at 24.295 of 24.795 s, which is 97%, whichever window finishes last.
+        self.assertEqual(percents[-1], 97)
         self.assertEqual(percents, sorted(set(percents)), "the percentage never goes back or repeats")
+
+    def test_windows_run_together_and_a_later_one_moves_the_percentage(self):
+        for threads, together in ((4, 2), (16, 3)):
+            with self.subTest(threads=threads), TemporaryDirectory() as folder:
+                model = Path(folder) / "base.en"
+                model.mkdir()
+                (model / "tokenizer.json").touch()
+                lock, full, over, moved = threading.Lock(), threading.Event(), threading.Event(), threading.Event()
+                running, most, moved_first, percents = 0, 0, [], []
+
+                def progress(percent):
+                    percents.append(percent)
+                    moved.set()
+
+                with (
+                    patch.object(asr, "WINDOW_SECONDS", 6),
+                    patch.object(asr.os, "sched_getaffinity", lambda _: range(threads)),
+                    patch.object(sys, "path", [STANDIN, *sys.path]),
+                    patch.dict(sys.modules),
+                    patch.dict(os.environ, HF_HUB_OFFLINE="1"),
+                ):
+                    sys.modules.pop("faster_whisper", None)
+                    import faster_whisper
+
+                    real = faster_whisper.WhisperModel.transcribe
+
+                    def held(engine, audio, *, language):
+                        segments, info = real(engine, audio, language=language)
+                        first = faster_whisper.heard(audio) == 0
+
+                        def stream():
+                            nonlocal running, most
+                            with lock:
+                                running += 1
+                                most = max(most, running)
+                                if running >= together:
+                                    full.set()
+                                if running > together:
+                                    over.set()
+                            full.wait(5)
+                            over.wait(0.2)  # room for one window too many to show itself
+                            if first:
+                                moved_first.append(moved.wait(5))
+                            yield from segments
+                            with lock:
+                                running -= 1
+
+                        return stream(), info
+
+                    with patch.object(faster_whisper.WhisperModel, "transcribe", held):
+                        asr.recognize(SAMPLES / "history.wav", model, progress)
+                self.assertEqual(most, together)
+                self.assertEqual(moved_first, [True], "the percentage waited for the first window")
+                self.assertEqual(percents, sorted(set(percents)))
 
     def test_no_words_are_lost_when_a_segment_ends_inside_a_sentence(self):
         # Intent: words spoken where two windows meet reach the transcript. On a real lecture the model
@@ -107,7 +168,15 @@ class ImportWindowTest(unittest.TestCase):
         (venv / "base.en").mkdir()
         (venv / "base.en/tokenizer.json").touch()
         self.enterContext(patch.object(asr, "VENV", venv))
-        self.enterContext(patch.dict(os.environ, PYTHONPATH=STANDIN, LECTURE_ATLAS_STANDIN_HOLD="1"))
+        self.encoder_pid = self.root / "encoder.pid"
+        self.enterContext(patch.dict(
+            os.environ,
+            PYTHONPATH=STANDIN,
+            LECTURE_ATLAS_STANDIN_HOLD="1",
+            PATH=os.pathsep.join((str(Path(STANDIN) / "held_encoder"), os.environ["PATH"])),
+            LECTURE_ATLAS_REAL_FFMPEG=shutil.which("ffmpeg"),
+            LECTURE_ATLAS_ENCODER_PID=str(self.encoder_pid),
+        ))
         # Closing the window ends the app's main loop, which these tests never start.
         self.enterContext(patch.object(Gtk, "main_quit"))
         self.library = Library(self.root / "library")
@@ -155,10 +224,19 @@ class ImportWindowTest(unittest.TestCase):
                            "document.querySelector('#details').requestSubmit(); ''")
         # The stand-in holds after the narration's first passage: 5.015 of 24.795 seconds.
         self.wait(lambda: "Transcribing 20%" in self.notices(desktop)[0])
+        job = desktop.job
+        # A Cancel that misses a program must fail the test, not leave the run waiting for that program.
+        self.addCleanup(lambda: [process.kill() for process in list(job.processes)])
+        # The replay copy is being made while the speech program is still running.
+        self.wait(lambda: self.encoder_pid.is_file() and self.encoder_pid.read_text().endswith("\n"))
 
     def assert_nothing_added(self):
         self.assertEqual(self.library.catalog(), self.before)
         self.assertEqual(list(self.library.directory.glob("*.wav")) + list(self.library.directory.glob("*.opus")), [])
+
+    def assert_encoder_stopped(self):
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(self.encoder_pid.read_text()), 0)
 
     def test_notice_shows_the_percentage_and_cancels_the_import(self):
         desktop = self.open_app()
@@ -169,6 +247,7 @@ class ImportWindowTest(unittest.TestCase):
         self.wait(lambda: "Import cancelled. No lecture was added." in self.notices(desktop)[1])
         self.assertEqual(self.notices(desktop)[0], "")
         self.assertEqual(self.page(desktop, "String(document.querySelector('#choose').disabled)"), "false")
+        self.assert_encoder_stopped()
         self.assert_nothing_added()
 
     def answer_close_question(self, desktop, response):
@@ -196,6 +275,7 @@ class ImportWindowTest(unittest.TestCase):
         self.assertEqual((self.closed, desktop.job, job.cancelled), ([], job, False))
         self.answer_close_question(desktop, Gtk.ResponseType.CLOSE)
         self.wait(lambda: self.closed)
+        self.assert_encoder_stopped()
         self.assert_nothing_added()
 
     def test_closing_with_nothing_importing_does_not_ask(self):

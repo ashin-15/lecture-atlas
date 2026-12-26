@@ -6,7 +6,9 @@ import os
 import subprocess
 import sys
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from .models import Passage
@@ -122,29 +124,56 @@ def recognize(audio: Path, model: Path, progress=lambda percent: None) -> list[d
     with wave.open(str(audio), "rb") as source:
         total = source.getnframes()
     window = WINDOW_SECONDS * SAMPLE_RATE
-    engine = WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True)
-    rows, start, shown = [], 0, 0
-    while True:
-        # Pass PCM samples directly so faster-whisper skips PyAV decoding (av.open rejects
-        # metadata_errors in newer PyAV releases).
-        samples = load_wav(audio, start, window)
-        final = start + len(samples) >= total
-        if not final:
-            samples = samples[:pause_in(samples)]
-        offset, length = start / SAMPLE_RATE, len(samples) / SAMPLE_RATE
-        segments, _ = engine.transcribe(samples, language="en")
-        for s in segments:
-            # The model can time a segment past the end of its window, where the next one begins.
-            begins = max(offset + min(s.start, length), rows[-1]["end"] if rows else 0.0)
-            ends = max(offset + min(s.end, length), begins)
-            rows.append({"start": begins, "end": ends, "text": s.text, "avg_logprob": s.avg_logprob})
-            percent = min(99, int(100 * ends * SAMPLE_RATE / total))
+    # Every cut is found before the model starts, so windows can be transcribed in any order.
+    cuts = [0]
+    while cuts[-1] < total:
+        samples = load_wav(audio, cuts[-1], window)
+        final = cuts[-1] + len(samples) >= total
+        cuts.append(total if final else cuts[-1] + pause_in(samples))
+    spans = list(zip(cuts, cuts[1:]))
+    # Three at once keeps the speech program under 1.5 GB; each needs two threads to be worth running.
+    cores = len(os.sched_getaffinity(0))
+    workers = max(1, min(3, cores // 2, len(spans)))
+    engine = WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True,
+                          cpu_threads=max(1, min(4, cores // workers)), num_workers=workers)
+    lock, heard, shown = Lock(), [0.0] * len(spans), 0
+
+    def report(index, seconds):
+        """Progress is the audio heard in all windows together, not the position in any one."""
+        nonlocal shown
+        with lock:
+            heard[index] = seconds
+            percent = min(99, int(100 * sum(heard) * SAMPLE_RATE / total))
             if percent > shown:
                 shown = percent
                 progress(percent)
-        if final:
-            return rows
-        start += len(samples)
+
+    def transcribe(index):
+        start, end = spans[index]
+        length = (end - start) / SAMPLE_RATE
+        # Pass PCM samples directly so faster-whisper skips PyAV decoding (av.open rejects
+        # metadata_errors in newer PyAV releases).
+        segments, _ = engine.transcribe(load_wav(audio, start, end - start), language="en")
+        found = []
+        for segment in segments:
+            found.append(segment)
+            report(index, min(segment.end, length))
+        # Silence after the last words still counts. The last window ends the recording, where 100
+        # would claim the lecture is saved.
+        if index < len(spans) - 1:
+            report(index, length)
+        return found
+
+    rows = []
+    with ThreadPoolExecutor(workers) as pool:
+        for (start, end), segments in zip(spans, pool.map(transcribe, range(len(spans)))):
+            offset, length = start / SAMPLE_RATE, (end - start) / SAMPLE_RATE
+            for s in segments:
+                # The model can time a segment past the end of its window, where the next one begins.
+                begins = max(offset + min(s.start, length), rows[-1]["end"] if rows else 0.0)
+                ends = max(offset + min(s.end, length), begins)
+                rows.append({"start": begins, "end": ends, "text": s.text, "avg_logprob": s.avg_logprob})
+    return rows
 
 
 def report_progress(percent: int) -> None:

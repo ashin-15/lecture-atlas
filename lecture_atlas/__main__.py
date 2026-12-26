@@ -68,7 +68,8 @@ class ImportJob:
 
     def __init__(self, progress=lambda percent: None):
         self.lock = Lock()
-        self.process = None
+        # Transcription and the replay encoder run at the same time.
+        self.processes = set()
         self.cancelled = False
         self.sealed = False
         self.progress = progress
@@ -77,34 +78,34 @@ class ImportJob:
         with self.lock:
             if self.cancelled:
                 raise ValueError("Import cancelled.")
-            self.process = subprocess.Popen(command, **kwargs)
+            process = subprocess.Popen(command, **kwargs)
+            self.processes.add(process)
         if kwargs.get("stdout") == subprocess.PIPE:
             # The speech worker reports its percentage while it runs. Its stderr is discarded, so
             # reading this one pipe cannot deadlock.
             lines = []
-            with self.process.stdout as pipe:
+            with process.stdout as pipe:
                 for line in pipe:
                     lines.append(line)
                     if line.startswith('{"progress":'):
                         self.progress(json.loads(line)["progress"])
-            self.process.wait()
+            process.wait()
             stdout, stderr = "".join(lines), None
         else:
-            stdout, stderr = self.process.communicate()
+            stdout, stderr = process.communicate()
         with self.lock:
-            code = self.process.returncode
-            self.process = None
+            self.processes.discard(process)
             if self.cancelled:
                 raise ValueError("Import cancelled.")
-        return subprocess.CompletedProcess(command, code, stdout, stderr)
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     def cancel(self):
         with self.lock:
             if self.sealed:
                 return
             self.cancelled = True
-            if self.process:
-                self.process.kill()
+            for process in self.processes:
+                process.kill()
 
     def seal(self):
         """Last step before the lecture is saved: after this, Cancel is too late."""
