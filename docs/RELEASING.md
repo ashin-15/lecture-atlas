@@ -111,3 +111,5 @@ commit than the one carrying the changelog, already on `main`, whose `install.py
 reviewed one (the digest cannot name the commit that contains it). Verify the exact command against the published release before announcing it. The installer
 only installs releases that are published, immutable and verified, so it complements this process and
 does not publish anything.
+
+`README.md` shows the same command under Install. Update it there whenever the command changes.

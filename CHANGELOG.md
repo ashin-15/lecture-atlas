@@ -8,6 +8,13 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
+## [Unreleased]
+
+### Changed
+
+- The README is shorter and shows the app and the full install command. Feature details moved to
+  `docs/USER-GUIDE.md`.
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed
