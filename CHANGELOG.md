@@ -8,7 +8,7 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
-## [0.3.0] - 2026-12-25
+## [0.3.0] - 2026-12-26
 
 ### Breaking
 
