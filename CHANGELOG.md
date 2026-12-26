@@ -8,7 +8,7 @@ under a `### Breaking` heading. Pending changes go under `## [Unreleased]`, whic
 release. Replace `Unreleased` in a version entry with the release date when that release is
 approved.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Breaking
 
@@ -88,6 +88,21 @@ approved.
   name is hidden to make room.
 - In the study notes review, the spending cap label and its field have their own line instead of running
   on from the redaction field.
+
+### Installation
+
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS, checks its sha256, and runs it without a GitHub sign-in:
+
+```sh
+( set -eu
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+curl -qfsS --proto '=https' --max-time 120 \
+  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
+echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
+/usr/bin/python3 -I install.py )
+```
 
 ## [0.2.0] - 2026-12-24
 
