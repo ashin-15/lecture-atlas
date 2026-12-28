@@ -45,7 +45,7 @@ The script asks before adding any missing system package, and puts Lecture Atlas
 
 ## What leaves your computer
 
-Your recordings never do. Transcript text, and any note photos you tick for Claude Code or Codex, leave only when you ask for notes or a map and approve them. Unticked photos stay on your computer. It goes to the one service you selected:
+Your recordings never do. Transcript text leaves only when you ask for notes or a map, after you have seen the exact text and approved it. With Claude Code or Codex, note photos you tick can also go with study notes; unticked photos stay on your computer. It goes to the one service you selected:
 
 | You use | Text goes to | Cost |
 | --- | --- | --- |

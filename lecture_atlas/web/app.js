@@ -1192,22 +1192,41 @@ const ORIGIN_LABELS = {
 
 const originOf = item => (item.origin === 'lecture' && item.matched === false ? 'unmatched' : item.origin || 'lecture');
 
+function photoCaption(photoSources) {
+  const usable = (photoSources || []).filter(p => p && p.id);
+  if (!usable.length) return ORIGIN_LABELS.photo;
+  const names = usable.map(p => {
+    const index = currentPhotos.findIndex(item => item.id === p.id);
+    return index !== -1 ? `${index + 1}` : `${p.number} (removed)`;
+  });
+  const noun = usable.length === 1 ? 'photo' : 'photos';
+  return `From your ${noun} ${names.join(', ')}, not heard in the lecture`;
+}
+
+function photoGroupKey(photoSources) {
+  const usable = (photoSources || []).filter(p => p && p.id);
+  if (!usable.length) return 'photo';
+  return 'photo:' + usable.map(p => p.id).sort().join(',');
+}
+
 // Neighbours with one origin share one side rule, and only a topic's first rule of a kind shows its caption, so nothing is labelled line by line.
 function groupByOrigin(pieces) {
   const out = [];
   const captioned = new Set();
   let group = null, current = '';
-  pieces.forEach(({ origin, node }) => {
+  pieces.forEach(({ origin, node, photoSources }) => {
     if (origin === 'lecture') {
       current = '';
       out.push(node);
       return;
     }
-    if (origin !== current) {
-      current = origin;
+    const key = origin === 'photo' ? photoGroupKey(photoSources) : origin;
+    if (key !== current) {
+      current = key;
       group = element('div', null, `nt-origin ${origin}`);
-      group.append(element('span', ORIGIN_LABELS[origin], 'nt-origin-label' + (captioned.has(origin) ? ' repeat' : '')));
-      captioned.add(origin);
+      const label = origin === 'photo' ? photoCaption(photoSources) : ORIGIN_LABELS[origin];
+      group.append(element('span', label, 'nt-origin-label' + (captioned.has(key) ? ' repeat' : '')));
+      captioned.add(key);
       out.push(group);
     }
     group.append(node);
@@ -1294,8 +1313,29 @@ function topicPieces(blocks, id, origin) {
       node.append(body);
       mine = [{ origin: originOf(block), node }];
     }
-    mine.forEach(p => p.node.classList.add('nt-block'));
-    attachSources(mine[mine.length - 1].node, block.sources, `notes-src-${id}-${i}`, origin, block.checks, block.photo_sources);
+    mine.forEach(p => {
+      p.node.classList.add('nt-block');
+      if (p.origin === 'photo' && block.photo_sources) p.photoSources = block.photo_sources;
+    });
+    // Attach timed transcript quotes only to a non-photo piece so a photo step never gets a lecture time.
+    const timedTarget = [...mine].reverse().find(p => p.origin !== 'photo');
+    const photoTarget = mine.find(p => p.origin === 'photo') || mine[mine.length - 1];
+    if (timedTarget) {
+      const sameTarget = timedTarget === photoTarget;
+      attachSources(
+        timedTarget.node,
+        block.sources,
+        `notes-src-${id}-${i}`,
+        origin,
+        block.checks,
+        sameTarget ? block.photo_sources : [],
+      );
+      if (!sameTarget && block.photo_sources?.length) {
+        attachSources(photoTarget.node, [], `notes-psrc-${id}-${i}`, origin, [], block.photo_sources);
+      }
+    } else if (block.photo_sources?.length || block.checks?.length) {
+      attachSources(mine[mine.length - 1].node, [], `notes-src-${id}-${i}`, origin, block.checks, block.photo_sources);
+    }
     pieces.push(...mine);
   });
   return pieces;
@@ -1785,7 +1825,16 @@ function renderExplanation() {
         if (math) blocks.push({ ...base, type: 'formula', ...math, matched: base.matched, key_result: step.kind === 'result' || Boolean(step.math.boxed) });
       });
     } else if (node.summary) {
-      blocks.push({ type: 'paragraph', text: node.summary_runs || [node.summary], origin: node.origin || 'lecture', matched: node.verified, sources: node.spans, checks: node.issues });
+      const isPhoto = node.origin === 'photo';
+      blocks.push({
+        type: 'paragraph',
+        text: node.summary_runs || [node.summary],
+        origin: node.origin || 'lecture',
+        matched: isPhoto ? false : node.verified,
+        sources: isPhoto ? [] : node.spans,
+        photo_sources: node.photo_sources,
+        checks: node.issues,
+      });
     }
     (node.qualifications || []).filter(q => q.verified).forEach(q => {
       blocks.push({ type: 'remark', kind: 'note', text: [`the lecture qualifies this later: “${q.quote}”`], origin: 'lecture', sources: [q] });
@@ -2112,6 +2161,8 @@ function selectedNotesPhotoIds(acct = selectedAccount()) {
   return currentPhotos.filter(p => notesSelectedPhotoIds.has(p.id)).map(p => p.id);
 }
 
+let notesPickerKey = '';
+
 function renderNotesPhotoPicker(acct) {
   const section = $('#notes-photo-section');
   const picks = $('#notes-photo-picks');
@@ -2119,38 +2170,59 @@ function renderNotesPhotoPicker(acct) {
   const note = $('#notes-photo-note');
   if (!section || !picks) return;
   const hasPhotos = Boolean(chapter && currentPhotos.length);
-  section.hidden = !hasPhotos;
-  if (!hasPhotos) {
+  if (!hasPhotos || !acct) {
+    section.hidden = true;
     picks.replaceChildren();
+    notesPickerKey = '';
     return;
   }
-  const canSendPhotos = Boolean(acct && PHOTO_PROVIDERS.includes(acct.provider));
-  const selectedCount = canSendPhotos ? selectedNotesPhotoIds(acct).length : 0;
-  allBtn.hidden = !canSendPhotos;
+  section.hidden = false;
+  const canSendPhotos = PHOTO_PROVIDERS.includes(acct.provider);
+  if (!canSendPhotos) {
+    allBtn.hidden = true;
+    picks.hidden = true;
+    picks.replaceChildren();
+    notesPickerKey = '';
+    note.textContent = 'This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include photos.';
+    return;
+  }
+  picks.hidden = false;
+  allBtn.hidden = false;
+  const selectedCount = selectedNotesPhotoIds(acct).length;
   allBtn.textContent = selectedCount === currentPhotos.length ? 'Clear all' : 'Include all';
-  note.textContent = canSendPhotos
-    ? 'Hiding emails, phones and names works on text only. A ticked photo is sent exactly as you see it.'
-    : 'This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include photos.';
+  note.textContent = 'Hiding emails, phones and names works on text only. A ticked photo is sent exactly as you see it. Select a photo to view it full size.';
+  const nextKey = currentPhotos.map(p => p.id).join(',');
+  if (notesPickerKey === nextKey) {
+    picks.querySelectorAll('input[type="checkbox"]').forEach(box => {
+      box.checked = notesSelectedPhotoIds.has(box.dataset.photoId);
+    });
+    return;
+  }
+  notesPickerKey = nextKey;
   const cards = currentPhotos.map((photo, index) => {
-    const label = element('label', null, `notes-photo-pick${canSendPhotos ? '' : ' disabled'}`);
+    const card = element('div', null, 'notes-photo-pick');
+    const viewBtn = element('button', null, 'notes-photo-view');
+    viewBtn.type = 'button';
+    viewBtn.id = `notes-photo-view-${photo.id}`;
+    viewBtn.setAttribute('aria-label', `View photo ${index + 1} full size`);
     const img = document.createElement('img');
     img.src = `photo/${photo.id}`;
     img.alt = `Note photo ${index + 1}`;
-    const row = element('span');
+    viewBtn.append(img);
+    viewBtn.onclick = () => openPhotoDialog(photo.id, viewBtn.id);
+    const label = element('label', null, 'notes-photo-check');
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.checked = canSendPhotos && notesSelectedPhotoIds.has(photo.id);
-    box.disabled = !canSendPhotos;
+    box.checked = notesSelectedPhotoIds.has(photo.id);
     box.dataset.photoId = photo.id;
     box.onchange = () => {
       if (box.checked) notesSelectedPhotoIds.add(photo.id);
       else notesSelectedPhotoIds.delete(photo.id);
-      renderNotesPhotoPicker(selectedAccount());
       requestNotesPreview();
     };
-    row.append(box, element('span', `Send photo ${index + 1}`));
-    label.append(img, row);
-    return label;
+    label.append(box, element('span', `Send photo ${index + 1}`));
+    card.append(viewBtn, label);
+    return card;
   });
   picks.replaceChildren(...cards);
 }
@@ -2234,6 +2306,7 @@ function requestNotesPreview() {
 function openNotesConsentDialog() {
   if (!chapter || isClassChangeBusy()) return;
   notesSelectedPhotoIds = new Set();
+  notesPickerKey = '';
   $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
   $('#notes-progress-bar').hidden = true;
@@ -2249,7 +2322,6 @@ $('#notes-photos-all').onclick = () => {
   } else {
     notesSelectedPhotoIds = new Set(currentPhotos.map(p => p.id));
   }
-  renderNotesPhotoPicker(acct);
   requestNotesPreview();
 };
 

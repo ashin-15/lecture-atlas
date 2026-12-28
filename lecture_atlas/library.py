@@ -927,7 +927,7 @@ class Library:
         return [dict(r) for r in rows]
 
     def selected_photos(self, lecture_id: int, photo_ids: list[str] | tuple[str, ...] | None) -> list[dict]:
-        """Resolve ordered note photos belonging to a lecture for outgoing study-notes requests."""
+        """Resolve ordered note photos belonging to a lecture, numbered by their place in the lecture."""
         if not photo_ids:
             return []
         ordered_ids: list[str] = []
@@ -940,24 +940,24 @@ class Library:
                 ordered_ids.append(raw)
         with self.connect() as db:
             rows = db.execute(
-                "SELECT id, sha256, position FROM photos WHERE lecture=?",
+                "SELECT id, sha256 FROM photos WHERE lecture=? ORDER BY position, id",
                 (lecture_id,),
             ).fetchall()
-        by_id = {row["id"]: row for row in rows}
+        by_id = {row["id"]: (idx, str(row["sha256"])) for idx, row in enumerate(rows, 1)}
         selected: list[dict] = []
-        for idx, photo_id in enumerate(ordered_ids, 1):
-            row = by_id.get(photo_id)
-            if row is None:
+        for photo_id in ordered_ids:
+            entry = by_id.get(photo_id)
+            if entry is None:
                 raise ValueError("A chosen photo no longer belongs to this lecture. Review and approve again.")
+            number, digest = entry
             target = self.photo_file(photo_id)
             if target is None:
                 raise ValueError("A chosen photo file is missing. Remove it and add it again.")
             selected.append(
                 {
                     "id": photo_id,
-                    "number": idx,
-                    "sha256": str(row["sha256"]),
-                    "position": int(row["position"]),
+                    "number": number,
+                    "sha256": digest,
                     "path": str(target),
                 }
             )

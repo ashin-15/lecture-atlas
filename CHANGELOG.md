@@ -10,6 +10,10 @@ approved.
 
 ## [Unreleased]
 
+### Added
+
+- Keep up to 20 note photos with each lecture (turned upright, capped at 2,000 px, without location data) and choose which ones to send as context when creating study notes with Claude Code or Codex.
+
 ### Changed
 
 - The AI accounts window is much simpler. Each account is one row with its model; details and actions

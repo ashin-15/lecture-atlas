@@ -174,7 +174,6 @@ class _Ctx:
         self.shortfalls: list[str] = []
         self.verified_blocks = 0
         self.flagged_blocks = 0
-        self.photo_items = 0
 
     def withhold(self, what: str, text: str, reason: str) -> None:
         self.withheld.append({"what": what, "text": str(text)[:240], "reason": reason})
@@ -351,7 +350,7 @@ def _origin(raw: dict, ctx: _Ctx) -> tuple[str, list[dict], list[dict]]:
             if isinstance(num, int) and not isinstance(num, bool) and num in ctx.photo_by_number and num not in seen_photos:
                 seen_photos.add(num)
                 photo = ctx.photo_by_number[num]
-                photo_sources.append({"number": num, "id": photo.photo_id, "verified": True})
+                photo_sources.append({"number": num, "id": photo.photo_id})
     origin = str(raw.get("origin", "")).strip().lower()
     if origin not in ORIGINS:
         ctx.fell_short("A block came without an origin and is shown as added.")
@@ -530,8 +529,8 @@ def _first_sentence(text: str) -> tuple[str, str]:
 
 def _count(block: dict, ctx: _Ctx) -> None:
     if block["origin"] == "photo":
-        ctx.photo_items += 1
-    elif block["matched"] and block["origin"] != "uncertain":
+        return
+    if block["matched"] and block["origin"] != "uncertain":
         ctx.verified_blocks += 1
     else:
         ctx.flagged_blocks += 1
@@ -945,15 +944,17 @@ def validate_cloud_notes(
             "title": plain_text(text_runs(t["title"], 200)),
             "summary": plain_text(runs),
             "kind": "claim",
-            "spans": [src for c in t["claims"] for src in c["sources"]][:3],
+            "spans": [] if idea.get("origin") == "photo" else [src for c in t["claims"] for src in c["sources"]][:3],
         }
-        for t, runs in zip(listed_topics, summaries, strict=True)
+        for t, runs, idea in zip(listed_topics, summaries, ideas, strict=True)
     ]
     map_data = validate_concept_map({"concepts": concepts}, passages, seconds, reject_empty=False)
     for node, listed, runs, idea in zip(map_data["nodes"], listed_topics, summaries, ideas, strict=True):
         node["title_runs"] = text_runs(listed["title"], 200)
         node["summary_runs"] = runs
         node["origin"] = idea.get("origin", "lecture")
+        if idea.get("photo_sources"):
+            node["photo_sources"] = idea["photo_sources"]
 
     label = (
         f"Cloud notes · transcript + {len(sent_photos)} {'photo' if len(sent_photos) == 1 else 'photos'}"
@@ -985,7 +986,6 @@ def validate_cloud_notes(
     }
     if sent_photos:
         document["photos"] = [{"number": p.number, "id": p.photo_id} for p in sent_photos]
-        document["photo_items"] = ctx.photo_items
     return document, map_data
 
 

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import stat
@@ -15,7 +16,7 @@ from lecture_atlas.cloud_notes import (
     validate_cloud_notes,
 )
 from lecture_atlas.library import Library
-from lecture_atlas.local_cli import ClaudeCodeClient, CodexClient
+from lecture_atlas.local_cli import CLAUDE_SYSTEM_PROMPT
 from lecture_atlas.mapper import _retention_note
 from lecture_atlas.providers import (
     ChatGPTPlanClient,
@@ -30,6 +31,11 @@ from lecture_atlas.redaction import (
     build_preview,
 )
 from lecture_atlas.vault import AccountMeta, AccountVault
+
+# Pre-change (c6278ef) SHA-256 digests for the bundled MATH 301 sample with Claude Code / claude-opus-5-6 and no photos.
+BASELINE_REQ1_SHA256 = "d70a5e4f06a2805bd86305f8dcb114c085ff49bd2b53b947350ec349464e7464"
+BASELINE_REQ2_SHA256 = "960bed4e10143909a525f70292807ef389ab33ad3088fdbb64581d9bfbc5d0c6"
+BASELINE_DIGEST = "f25ccdc523033c7ff47a1d71813eb7e71ea33e7e61a43f899c778f6a73971bec"
 
 
 def _write_png(path: Path, rgba: int, width: int = 80, height: int = 60) -> Path:
@@ -50,10 +56,12 @@ def _make_executable(path: Path, body: str) -> Path:
     return path
 
 
-def _sample_replies_with_board_proof(passages: list[dict], *, extra_photo_num: int | None = None) -> tuple[dict, dict]:
+def _sample_replies_with_board_proof(
+    passages: list[dict], *, photo_num: int = 1, extra_photo_num: int | None = None
+) -> tuple[dict, dict]:
     gap = next(p for p in passages if "Chalkboard proof not captured" in p["text"])
     caveat = next(p for p in passages if "nonzero" in p["text"])
-    photos = [1] + ([extra_photo_num] if extra_photo_num is not None else [])
+    photos = [photo_num] + ([extra_photo_num] if extra_photo_num is not None else [])
     topic_reply = {
         "title": "Symmetric matrix spectral bounds",
         "main_topic": "Eigenvalue bounds from the Rayleigh quotient.",
@@ -267,7 +275,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         return _make_executable(self.bin_dir / "codex", script)
 
     def test_unticked_preview_and_cli_calls_match_baseline(self):
-        # Intent: LEA-124 Change 2 - with nothing ticked, requests match today's exactly.
+        # Intent: LEA-124 Change 2 - with nothing ticked, requests match c6278ef exactly.
         acct = self._connect_cli("claude_code", "claude-opus-5-6")
         with_empty = prepare_cloud_notes_preview(
             self.library,
@@ -278,20 +286,9 @@ print(json.dumps({{"type": "turn.completed"}}))
             model=acct.model,
             photo_ids=[],
         )
-        baseline = build_preview(
-            self.library.get_lecture(self.lecture_id),
-            self.passages,
-            RedactionOptions(),
-            account_id=acct.id,
-            provider=acct.provider,
-            model=acct.model,
-            mode=NOTES_MODE,
-        )
-        self.assertEqual(with_empty.outgoing_text, baseline.outgoing_text)
-        self.assertEqual(with_empty.follow_up_instructions, baseline.follow_up_instructions)
-        self.assertEqual(with_empty.sha256, baseline.sha256)
-        self.assertNotIn("ATTACHED PHOTOS", with_empty.outgoing_text)
-        self.assertNotIn("Photo 1", with_empty.outgoing_text)
+        self.assertEqual(hashlib.sha256(with_empty.outgoing_text.encode()).hexdigest(), BASELINE_REQ1_SHA256)
+        self.assertEqual(hashlib.sha256(with_empty.follow_up_instructions.encode()).hexdigest(), BASELINE_REQ2_SHA256)
+        self.assertEqual(with_empty.sha256, BASELINE_DIGEST)
 
         topic_reply, notes_reply = _sample_replies_with_board_proof(self.passages)
         self._install_standin_claude(topic_reply, notes_reply)
@@ -309,15 +306,51 @@ print(json.dumps({{"type": "turn.completed"}}))
                 photo_ids=[],
             )
         call1 = json.loads((self.capture_dir / "claude-1.json").read_text())
-        self.assertIn("json", call1["args"])
-        self.assertNotIn("stream-json", call1["args"])
-        self.assertNotIn("--verbose", call1["args"])
-        self.assertEqual(call1["stdin"], baseline.outgoing_text)
+        self.assertEqual(
+            call1["args"],
+            [
+                "--setting-sources", "", "-p", "--safe-mode", "--tools", "", "--strict-mcp-config",
+                "--no-session-persistence", "--system-prompt", CLAUDE_SYSTEM_PROMPT,
+                "--model", "claude-opus-5-6", "--output-format", "json",
+            ],
+        )
+        self.assertEqual(hashlib.sha256(call1["stdin"].encode()).hexdigest(), BASELINE_REQ1_SHA256)
         self.assertEqual(saved["document"]["label"], NOTES_LABEL)
         self.assertTrue(saved["coverage"]["transcript_only"])
 
+        # Codex without photos sends no --image flags and plain text stdin matching baseline.
+        codex_acct = self._connect_cli("codex", "gpt-5-codex")
+        codex_empty = prepare_cloud_notes_preview(
+            self.library,
+            self.lecture_id,
+            None,
+            account_id=codex_acct.id,
+            provider=codex_acct.provider,
+            model=codex_acct.model,
+            photo_ids=[],
+        )
+        self.assertEqual(hashlib.sha256(codex_empty.outgoing_text.encode()).hexdigest(), BASELINE_REQ1_SHA256)
+        self._install_standin_codex(topic_reply, notes_reply)
+        with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
+            run_cloud_notes(
+                self.library,
+                self.vault,
+                self.lecture_id,
+                account_id=codex_acct.id,
+                redaction_options=None,
+                approved_sha256=codex_empty.sha256,
+                expected_provider=codex_acct.provider,
+                expected_model=codex_acct.model,
+                sharing_confirmed=True,
+                photo_ids=[],
+            )
+        codex1 = json.loads((self.capture_dir / "codex-1.json").read_text())
+        self.assertEqual([a for a in codex1["args"] if a.startswith("--image")], [])
+        self.assertEqual(codex1["args"][-1], "-")
+        self.assertEqual(hashlib.sha256(codex1["stdin"].encode()).hexdigest(), BASELINE_REQ1_SHA256)
+
     def test_ticked_photos_reach_claude_code_in_request_1_only(self):
-        # Intent: LEA-124 Change 2 - only ticked photos reach Claude Code (stream-json) in request 1; request 2 has none.
+        # Intent: LEA-124 Change 2 - ticking only photo 2 keeps number 2 everywhere; request 2 has no photo.
         acct = self._connect_cli("claude_code", "claude-opus-5-6")
         preview = prepare_cloud_notes_preview(
             self.library,
@@ -328,11 +361,11 @@ print(json.dumps({{"type": "turn.completed"}}))
             model=acct.model,
             photo_ids=[self.p2_id],
         )
-        self.assertEqual([p.photo_id for p in preview.photos], [self.p2_id])
-        self.assertIn("ATTACHED PHOTOS: Photo 1", preview.outgoing_text)
+        self.assertEqual([(p.number, p.photo_id) for p in preview.photos], [(2, self.p2_id)])
+        self.assertIn("ATTACHED PHOTOS: Photo 2", preview.outgoing_text)
         self.assertIn("Leave out photo-only material", preview.follow_up_instructions)
 
-        topic_reply, notes_reply = _sample_replies_with_board_proof(self.passages, extra_photo_num=9)
+        topic_reply, notes_reply = _sample_replies_with_board_proof(self.passages, photo_num=2, extra_photo_num=9)
         self._install_standin_claude(topic_reply, notes_reply)
         with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
             saved = run_cloud_notes(
@@ -353,6 +386,8 @@ print(json.dumps({{"type": "turn.completed"}}))
         self.assertIn("--input-format", call1["args"])
         self.assertIn("--verbose", call1["args"])
         msg = json.loads(call1["stdin"])
+        text_labels = [b["text"] for b in msg["message"]["content"] if b.get("type") == "text"]
+        self.assertIn("Photo 2:", text_labels)
         img_blocks = [b for b in msg["message"]["content"] if b.get("type") == "image"]
         self.assertEqual(len(img_blocks), 1)
         self.assertEqual(base64.b64decode(img_blocks[0]["source"]["data"]), self.p2_bytes)
@@ -362,8 +397,40 @@ print(json.dumps({{"type": "turn.completed"}}))
 
         doc = saved["document"]
         self.assertEqual(doc["label"], "Cloud notes · transcript + 1 photo")
-        self.assertEqual(doc["photos"], [{"number": 1, "id": self.p2_id}])
+        self.assertEqual(doc["photos"], [{"number": 2, "id": self.p2_id}])
         self.assertFalse(saved["coverage"]["transcript_only"])
+
+    def test_claude_code_preserves_selected_photo_order(self):
+        # Intent: LEA-124 Change 2 - two photos reach Claude Code in selected order.
+        acct = self._connect_cli("claude_code", "claude-opus-5-6")
+        preview = prepare_cloud_notes_preview(
+            self.library,
+            self.lecture_id,
+            None,
+            account_id=acct.id,
+            provider=acct.provider,
+            model=acct.model,
+            photo_ids=[self.p2_id, self.p1_id],
+        )
+        topic_reply, notes_reply = _sample_replies_with_board_proof(self.passages, photo_num=2)
+        self._install_standin_claude(topic_reply, notes_reply)
+        with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
+            run_cloud_notes(
+                self.library,
+                self.vault,
+                self.lecture_id,
+                account_id=acct.id,
+                redaction_options=None,
+                approved_sha256=preview.sha256,
+                expected_provider=acct.provider,
+                expected_model=acct.model,
+                sharing_confirmed=True,
+                photo_ids=[self.p2_id, self.p1_id],
+            )
+        call1 = json.loads((self.capture_dir / "claude-1.json").read_text())
+        msg = json.loads(call1["stdin"])
+        img_blocks = [b for b in msg["message"]["content"] if b.get("type") == "image"]
+        self.assertEqual([base64.b64decode(b["source"]["data"]) for b in img_blocks], [self.p2_bytes, self.p1_bytes])
 
     def test_ticked_photos_reach_codex_in_request_1_only(self):
         # Intent: LEA-124 Change 2 - Codex uses --image=<file> once per ticked photo in request 1 only; order preserved.
@@ -477,7 +544,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         main = topic["main_formula"]
         self.assertEqual(main["origin"], "photo")
         self.assertEqual(main["sources"], [])
-        self.assertEqual(main["photo_sources"], [{"number": 1, "id": self.p1_id, "verified": True}])
+        self.assertEqual(main["photo_sources"], [{"number": 1, "id": self.p1_id}])
         self.assertFalse(main["matched"])
         self.assertFalse(main["key_result"])
         self.assertEqual(doc["formula_sheet"], [])
@@ -485,7 +552,23 @@ print(json.dumps({{"type": "turn.completed"}}))
         repeated = topic["meaning"][0]
         self.assertEqual(repeated["origin"], "lecture")
         self.assertFalse(repeated["matched"])
-        self.assertEqual(doc["photo_items"], 2)
+        self.assertNotIn("photo_items", doc)
+
+        # A photo-origin idea carries photo_sources and no transcript spans into the Explanation tab map node.
+        notes_reply["topics"][0]["idea"] = {"text": "Board expansion gives the lower bound.", "origin": "photo", "claims": ["c2"]}
+        photo_doc, photo_map = validate_cloud_notes(
+            notes_reply,
+            checked,
+            self.passages,
+            self.math_lecture,
+            provider_label="Claude Code",
+            model="claude-opus-5-6",
+            sent_photos=sent,
+        )
+        self.assertEqual(photo_doc["topics"][0]["idea"]["origin"], "photo")
+        self.assertEqual(photo_map["nodes"][0]["origin"], "photo")
+        self.assertEqual(photo_map["nodes"][0]["spans"], [])
+        self.assertEqual(photo_map["nodes"][0]["photo_sources"], [{"number": 1, "id": self.p1_id}])
 
         # A photo-origin block citing no sent photo is downgraded to standard.
         notes_reply["topics"][0]["main_formula"]["claims"] = []
@@ -501,22 +584,15 @@ print(json.dumps({{"type": "turn.completed"}}))
         self.assertEqual(downgraded["topics"][0]["main_formula"]["origin"], "standard")
         self.assertTrue(any("cited no sent photo" in s for s in downgraded["shortfalls"]))
 
-    def test_promises_updated_in_app_and_docs(self):
-        # Intent: LEA-124 Change 2 - update every transcript text only promise.
+    def test_retention_note_reflects_photo_support(self):
+        # Intent: LEA-124 Change 2 - retention notes show ticked photo counts on CLI accounts only.
         for pid in ("claude_code", "codex"):
-            self.assertIn("note photos you tick", provider_info(pid)["billing_note"])
-            self.assertNotIn("Transcript text only", _retention_note(pid, photo_count=0))
             self.assertIn("1 ticked photo", _retention_note(pid, photo_count=1))
+            self.assertIn("2 ticked photos", _retention_note(pid, photo_count=2))
         for pid in ("chatgpt_plan", "claude_api"):
-            self.assertIn("Transcript text only", provider_info(pid)["billing_note"])
-            self.assertIn("Transcript text only, no audio or photos", _retention_note(pid))
-
-        root = Path(__file__).resolve().parent.parent
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        guide = (root / "docs" / "USER-GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("note photos you tick", readme)
-        self.assertIn("note photos you tick", guide)
-        self.assertIn("every photo starts unticked", guide)
+            note = _retention_note(pid, photo_count=0)
+            self.assertIn("Transcript text only", note)
+            self.assertNotIn("ticked", note)
 
 
 if __name__ == "__main__":

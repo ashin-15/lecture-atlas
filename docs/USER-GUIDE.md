@@ -11,6 +11,7 @@ How to use the app, and what it stores and sends. To install it, see the [README
 - Select a passage or **Timeline** point in **Context** to move to that part of the recording. Press **Play** or the Space bar to listen, drag the time slider or step 10 seconds back and forward, and choose a speed from 1× to 2×. Space keeps its usual job in text fields, and on a button you reached with Tab. Switch to **Concept map** to inspect validated concepts, qualifications and gap flags and jump to their exact verified source times.
 - Search all lectures. A passage matches when it holds all the words, in any order, and passages with the exact phrase come first. Put words in quotation marks to match them exactly. The last word can be partial. Select a highlighted result to return to its place in the lecture. The reader shows up to 100 matches in relevance order.
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
+- Add up to 20 note photos to any lecture with **+ Add photos** under its title. The app keeps its own upright JPEG copy (at most 2,000 pixels on the long side, with location data stripped) and leaves your original untouched. Select a thumbnail to open it full size or remove it.
 
 ## AI accounts
 

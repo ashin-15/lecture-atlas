@@ -377,12 +377,13 @@ button.photo-add:hover:not(:disabled) { border-color: var(--accent); color: var(
 .notes-photo-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
 .notes-photo-head button { padding: 4px 10px; font-size: 12.5px; }
 .notes-photo-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
-.notes-photo-pick { display: grid; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); cursor: pointer; font-size: 12.5px; color: var(--body); }
+.notes-photo-pick { display: grid; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); font-size: 12.5px; color: var(--body); }
 .notes-photo-pick:has(input:checked) { border-color: var(--accent); }
-.notes-photo-pick.disabled { opacity: 0.6; cursor: not-allowed; }
-.notes-photo-pick img { display: block; width: 100%; height: 84px; object-fit: cover; background: var(--bg); }
-.notes-photo-pick span { display: flex; align-items: center; gap: 6px; padding: 6px 8px; }
-.notes-photo-pick input { margin: 0; accent-color: var(--accent); }
+button.notes-photo-view { display: block; width: 100%; padding: 0; border: 0; border-radius: 0; background: var(--bg); cursor: pointer; }
+button.notes-photo-view:hover:not(:disabled), button.notes-photo-view:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--bg); }
+.notes-photo-view img { display: block; width: 100%; height: 112px; object-fit: contain; background: var(--bg); }
+.notes-photo-check { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; }
+.notes-photo-check input { margin: 0; accent-color: var(--accent); }
 .photo-limit-note { font-size: 12px; color: var(--muted); }
 dialog.photo-dialog { width: min(920px, 95vw); }
 .photo-dialog-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }

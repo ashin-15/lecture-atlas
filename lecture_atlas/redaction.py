@@ -312,7 +312,6 @@ class RedactedPreview:
             "estimated_cost": self.estimated_cost,
             "retention_note": self.retention_note,
             "photos": [p.to_dict() for p in self.photos],
-            "photo_ids": [p.photo_id for p in self.photos],
         }
 
 
@@ -379,7 +378,7 @@ def build_preview(
         tuple(
             SelectedPhoto(
                 photo_id=str(p["id"]),
-                number=idx,
+                number=int(p.get("number", idx)),
                 sha256=str(p["sha256"]),
                 path=str(p["path"]),
             )
