@@ -1615,6 +1615,7 @@ class Desktop:
                 model=str(message.get("model", "")),
                 include_reconstruction=bool(message.get("include_reconstruction", False)),
                 max_cost_usd=message.get("max_cost_usd"),
+                photo_ids=message.get("photo_ids"),
             )
             payload = preview.to_dict()
             payload["request_id"] = message.get("request_id")
@@ -1645,6 +1646,7 @@ class Desktop:
                 sharing_confirmed=bool(message.get("sharing_confirmed", False)),
                 include_reconstruction=bool(message.get("include_reconstruction", False)),
                 max_cost_usd=message.get("max_cost_usd"),
+                photo_ids=message.get("photo_ids"),
                 chatgpt_config=self.chatgpt_config,
                 claude_base_url=self.claude_base_url,
                 cancel_event=self._notes_cancel,

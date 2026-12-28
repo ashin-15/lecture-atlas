@@ -926,6 +926,43 @@ class Library:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def selected_photos(self, lecture_id: int, photo_ids: list[str] | tuple[str, ...] | None) -> list[dict]:
+        """Resolve ordered note photos belonging to a lecture for outgoing study-notes requests."""
+        if not photo_ids:
+            return []
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in photo_ids:
+            if not is_safe_photo_id(raw):
+                raise ValueError("Invalid photo selection.")
+            if raw not in seen:
+                seen.add(raw)
+                ordered_ids.append(raw)
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, sha256, position FROM photos WHERE lecture=?",
+                (lecture_id,),
+            ).fetchall()
+        by_id = {row["id"]: row for row in rows}
+        selected: list[dict] = []
+        for idx, photo_id in enumerate(ordered_ids, 1):
+            row = by_id.get(photo_id)
+            if row is None:
+                raise ValueError("A chosen photo no longer belongs to this lecture. Review and approve again.")
+            target = self.photo_file(photo_id)
+            if target is None:
+                raise ValueError("A chosen photo file is missing. Remove it and add it again.")
+            selected.append(
+                {
+                    "id": photo_id,
+                    "number": idx,
+                    "sha256": str(row["sha256"]),
+                    "position": int(row["position"]),
+                    "path": str(target),
+                }
+            )
+        return selected
+
     def photo_file(self, photo_id: str) -> Path | None:
         if not is_safe_photo_id(photo_id):
             return None

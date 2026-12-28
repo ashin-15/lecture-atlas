@@ -8,6 +8,7 @@ thrown away.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -186,15 +187,34 @@ class ClaudeCodeClient:
         return str(plan)
 
     def write(self, preview: RedactedPreview, *, model: str, cancel_event=None, timeout: float = CLI_TIMEOUT_SECONDS) -> tuple[str, str]:
-        """Send exactly the approved text and return (reply text, model that replied)."""
+        """Send exactly the approved text (plus ticked photos in stream-json) and return (reply text, model that replied)."""
         self.plan()
+        if preview.photos:
+            content: list[dict] = [{"type": "text", "text": preview.outgoing_text}]
+            for photo in preview.photos:
+                try:
+                    data = base64.b64encode(Path(photo.path).read_bytes()).decode("ascii")
+                except OSError as error:
+                    raise ProviderError(f"Could not read Photo {photo.number} to send it. Existing notes were kept.") from error
+                content.append({"type": "text", "text": f"Photo {photo.number}:"})
+                content.append(
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
+                    }
+                )
+            stdin_text = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+            format_args = ("--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
+        else:
+            stdin_text = preview.outgoing_text
+            format_args = ("--output-format", "json")
         command = self._command(
             "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-            "--system-prompt", CLAUDE_SYSTEM_PROMPT, "--model", model, "--output-format", "json",
+            "--system-prompt", CLAUDE_SYSTEM_PROMPT, "--model", model, *format_args,
         )
         with tempfile.TemporaryDirectory(prefix="lecture-atlas-claude-") as scratch:
             code, out, err = _run(
-                command, label=self.label, stdin_text=preview.outgoing_text, cwd=scratch,
+                command, label=self.label, stdin_text=stdin_text, cwd=scratch,
                 cancel_event=cancel_event, timeout=timeout,
             )
         return parse_claude_code_result(code, out, err, model=model)
@@ -334,7 +354,7 @@ class CodexClient:
         return replies
 
     def write(self, preview: RedactedPreview, *, model: str, cancel_event=None, timeout: float = CLI_TIMEOUT_SECONDS) -> tuple[str, str]:
-        """Send exactly the approved text and return (reply text, model asked for; Codex names no other)."""
+        """Send exactly the approved text (plus ticked photos via --image=<file>) and return (reply text, model asked for)."""
         with tempfile.TemporaryDirectory(prefix="lecture-atlas-codex-") as scratch:
             command = [
                 find_program("codex", self.label), "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
@@ -342,6 +362,14 @@ class CodexClient:
             ]
             for setting in _CODEX_SETTINGS:
                 command += ["-c", setting]
+            for photo in preview.photos:
+                staged = Path(scratch) / f"photo-{photo.number}.jpg"
+                try:
+                    shutil.copyfile(photo.path, staged)
+                except OSError as error:
+                    raise ProviderError(f"Could not read Photo {photo.number} to send it. Existing notes were kept.") from error
+                # Equals sign is required so Codex does not consume the trailing '-' prompt marker as an image path.
+                command.append(f"--image={staged}")
             command.append("-")
             code, out, err = _run(
                 command, label=self.label, stdin_text=preview.outgoing_text, cwd=scratch,

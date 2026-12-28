@@ -35,6 +35,7 @@ from .redaction import (
     TOPICS_HEADING,
     RedactedPreview,
     RedactionOptions,
+    SelectedPhoto,
     build_preview,
     redact_text,
     verify_consent_digest,
@@ -42,6 +43,7 @@ from .redaction import (
 
 NOTES_LABEL = "Cloud notes · transcript only"
 NOTES_PROVIDERS = ("claude_code", "chatgpt_plan", "codex", "claude_api")
+PHOTO_PROVIDERS = ("claude_code", "codex")
 DOCUMENT_VERSION = 3
 MAX_OUTGOING_CHARS = 600_000
 # The second request's length is unknown until the first reply, so this ceiling is what the cost shown before consent assumes.
@@ -57,7 +59,7 @@ MAX_BLOCKS = 40
 MAX_TABLE_COLS = 8
 MAX_TABLE_ROWS = 40
 MAX_MAP_NODES = 60
-ORIGINS = ("lecture", "standard", "uncertain")
+ORIGINS = ("lecture", "standard", "uncertain", "photo")
 CLAIM_KINDS = {
     "definition", "formula", "step", "example", "statement", "condition", "caveat", "exam_hint", "opinion", "announcement", "gap",
 }
@@ -106,11 +108,15 @@ def prepare_cloud_notes_preview(
     model: str = "",
     include_reconstruction: bool = False,
     max_cost_usd: object = None,
+    photo_ids: list[str] | tuple[str, ...] | None = None,
 ) -> RedactedPreview:
     """Build both requests as far as they are known, bound to destination, with the estimate for the two shown before consent."""
     lecture = library.get_lecture(lecture_id)
     if not lecture:
         raise ValueError("Lecture not found.")
+    selected = library.selected_photos(lecture_id, photo_ids) if photo_ids else []
+    if selected and provider and provider not in PHOTO_PROVIDERS:
+        raise ValueError("This account sends transcript text only and cannot include note photos.")
     passages = library.passages(lecture_id)
     options = RedactionOptions.from_dict(redaction_options)
     draft = build_preview(
@@ -122,9 +128,15 @@ def prepare_cloud_notes_preview(
         model=model,
         mode=NOTES_MODE,
         include_reconstruction=include_reconstruction,
+        photos=selected,
     )
     cost_line, retention_note = destination_notes(
-        provider, model, draft.outgoing_text, max_cost_usd, follow_up_bytes=follow_up_bytes(draft)
+        provider,
+        model,
+        draft.outgoing_text,
+        max_cost_usd,
+        follow_up_bytes=follow_up_bytes(draft),
+        photo_count=len(selected),
     )
     return build_preview(
         lecture,
@@ -137,6 +149,7 @@ def prepare_cloud_notes_preview(
         include_reconstruction=include_reconstruction,
         estimated_cost=cost_line,
         retention_note=retention_note,
+        photos=selected,
     )
 
 
@@ -146,11 +159,13 @@ def prepare_cloud_notes_preview(
 
 
 class _Ctx:
-    def __init__(self, passages: list[dict], seconds: float | None):
+    def __init__(self, passages: list[dict], seconds: float | None, sent_photos: tuple[SelectedPhoto, ...] = ()):
         self.passages = passages
         self.seconds = seconds
         self.by_id = {int(p["id"]): p for p in passages}
         self.order = {int(p["id"]): i for i, p in enumerate(passages)}
+        self.sent_photos = sent_photos
+        self.photo_by_number = {p.number: p for p in sent_photos}
         self.claims: dict[str, dict] = {}
         # Every formula the notes may state again, with where it came from.
         self.formulas: dict[str, dict] = {}
@@ -159,6 +174,7 @@ class _Ctx:
         self.shortfalls: list[str] = []
         self.verified_blocks = 0
         self.flagged_blocks = 0
+        self.photo_items = 0
 
     def withhold(self, what: str, text: str, reason: str) -> None:
         self.withheld.append({"what": what, "text": str(text)[:240], "reason": reason})
@@ -220,7 +236,14 @@ def _time_range(start_id: object, end_id: object, ctx: _Ctx) -> dict | None:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def check_topic_list(raw: object, passages: list[dict], lecture: dict, options: RedactionOptions) -> dict:
+def check_topic_list(
+    raw: object,
+    passages: list[dict],
+    lecture: dict,
+    options: RedactionOptions,
+    *,
+    sent_photos: tuple[SelectedPhoto, ...] = (),
+) -> dict:
     """The first reply reduced to what the lecture supports. Ids and times are the app's own.
 
     A claim whose quotes all fail stays, without sources, so the second pass can still use or correct it, but
@@ -228,7 +251,7 @@ def check_topic_list(raw: object, passages: list[dict], lecture: dict, options: 
     """
     if not isinstance(raw, dict):
         raise ValueError("The topic list must be a JSON object. The second request was not sent. Existing notes were kept.")
-    ctx = _Ctx(passages, lecture.get("seconds"))
+    ctx = _Ctx(passages, lecture.get("seconds"), sent_photos=sent_photos)
     # Question lines are removed whole, line by line; a claim about one is not itself such a line.
     clean_options = replace(options, redact_qa=False)
 
@@ -253,17 +276,22 @@ def check_topic_list(raw: object, passages: list[dict], lecture: dict, options: 
                 # The model saw only redacted text, so a quote redaction would change is not one it could have read.
                 if span["verified"] and redact_text(span["quote"], clean_options)[0] == span["quote"]:
                     sources.append({"passage_id": span["passage_id"], "quote": span["quote"]})
+            photo_numbers: list[int] = []
+            for num in _items(claim.get("photos"), 20):
+                if isinstance(num, int) and not isinstance(num, bool) and num in ctx.photo_by_number and num not in photo_numbers:
+                    photo_numbers.append(num)
             kind = str(claim.get("kind", "")).strip().lower()
-            claims.append(
-                {
-                    "id": "",
-                    "kind": kind if kind in CLAIM_KINDS else "statement",
-                    "text": text,
-                    "latex": latex or None,
-                    "garbled": bool(claim.get("garbled")),
-                    "sources": sources,
-                }
-            )
+            entry_claim: dict = {
+                "id": "",
+                "kind": kind if kind in CLAIM_KINDS else "statement",
+                "text": text,
+                "latex": latex or None,
+                "garbled": bool(claim.get("garbled")),
+                "sources": sources,
+            }
+            if photo_numbers:
+                entry_claim["photos"] = photo_numbers
+            claims.append(entry_claim)
         if not claims:
             continue
         emphasis = str(entry.get("emphasis", "")).strip().lower()
@@ -306,22 +334,36 @@ def notes_request_text(preview: RedactedPreview, topic_list: dict) -> str:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _origin(raw: dict, ctx: _Ctx) -> tuple[str, list[dict]]:
-    """(origin, verified sources). A block without an origin is never taken as said in the lecture."""
+def _origin(raw: dict, ctx: _Ctx) -> tuple[str, list[dict], list[dict]]:
+    """(origin, verified lecture sources, verified photo sources). A photo origin never gets transcript times."""
     sources, seen = [], set()
+    photo_sources, seen_photos = [], set()
     for cid in _items(raw.get("claims"), MAX_CLAIMS):
-        for src in ctx.claims.get(str(cid).strip(), {}).get("sources", []):
+        claim = ctx.claims.get(str(cid).strip(), {})
+        for src in claim.get("sources", []):
             key = (src["passage_id"], src["quote"])
             if key in seen:
                 continue
             seen.add(key)
             passage = ctx.by_id[src["passage_id"]]
             sources.append({**src, "start": passage.get("start"), "end": passage.get("end"), "verified": True})
+        for num in claim.get("photos", []):
+            if isinstance(num, int) and not isinstance(num, bool) and num in ctx.photo_by_number and num not in seen_photos:
+                seen_photos.add(num)
+                photo = ctx.photo_by_number[num]
+                photo_sources.append({"number": num, "id": photo.photo_id, "verified": True})
     origin = str(raw.get("origin", "")).strip().lower()
     if origin not in ORIGINS:
         ctx.fell_short("A block came without an origin and is shown as added.")
         origin = "standard"
-    return origin, sources
+    if origin == "photo":
+        if not photo_sources:
+            ctx.fell_short("A block marked as from a photo cited no sent photo and is shown as added.")
+            origin = "standard"
+        else:
+            # Material labelled as from a photo never carries lecture timestamps or counts as lecture evidence.
+            sources = []
+    return origin, sources, photo_sources
 
 
 def _is_spoken(latex: str, spoken: object, sources: list[dict], ctx: _Ctx) -> bool:
@@ -342,7 +384,7 @@ def _learn_heard(topic: dict, ctx: _Ctx) -> None:
     for block in (topic.get("main_formula"), *_items(topic.get("meaning"), MAX_BLOCKS), *_items(topic.get("working"), MAX_BLOCKS)):
         if not isinstance(block, dict):
             continue
-        origin, sources = _origin(block, ctx)
+        origin, sources, _ = _origin(block, ctx)
         for part in (block, *_items(block.get("steps"))):
             latex = clean_latex(part.get("latex")) if isinstance(part, dict) else ""
             if latex and str(part.get("origin") or origin).strip().lower() == "lecture" and _is_spoken(latex, part.get("spoken"), sources, ctx):
@@ -369,23 +411,27 @@ def _formula(raw: object, ctx: _Ctx, *, default_name: str = "") -> dict | None:
         if raw.get("latex"):
             ctx.withhold("formula", str(raw.get("latex")), "too long to draw")
         return None
-    origin, sources = _origin(raw, ctx)
-    matched = origin != "lecture" or _is_spoken(latex, raw.get("spoken"), sources, ctx)
-    _remember(latex, origin, matched, ctx)
-    return {
+    origin, sources, photo_sources = _origin(raw, ctx)
+    matched = False if origin == "photo" else (origin != "lecture" or _is_spoken(latex, raw.get("spoken"), sources, ctx))
+    if origin != "photo":
+        _remember(latex, origin, matched, ctx)
+    out = {
         "type": "formula",
         "name": _runs(raw.get("name"), ctx, limit=200) or ([default_name] if default_name else []),
         "latex": latex,
         "conditions": _runs(raw.get("conditions"), ctx, limit=400),
-        "key_result": bool(raw.get("key_result")) and matched and origin != "uncertain",
+        "key_result": bool(raw.get("key_result")) and matched and origin not in ("uncertain", "photo"),
         "origin": origin,
         "matched": matched,
         "sources": sources,
     }
+    if photo_sources:
+        out["photo_sources"] = photo_sources
+    return out
 
 
 def _working(raw: dict, kind: str, ctx: _Ctx) -> dict | None:
-    origin, sources = _origin(raw, ctx)
+    origin, sources, photo_sources = _origin(raw, ctx)
     title = _runs(raw.get("title"), ctx, limit=200)
     if kind == "example" and origin == "lecture" and not sources:
         ctx.withhold("example", plain_text(title), "marked as the lecture's own, but no lecture quote backs it")
@@ -396,12 +442,18 @@ def _working(raw: dict, kind: str, ctx: _Ctx) -> dict | None:
             continue
         step_origin = str(raw_step.get("origin") or origin).strip().lower()
         step_origin = step_origin if step_origin in ORIGINS else origin
+        if step_origin == "photo" and not photo_sources:
+            step_origin = "standard"
         latex = clean_latex(raw_step.get("latex"))
         why = _runs(raw_step.get("why"), ctx, step_origin, limit=600)
         if not latex and not why:
             continue
-        matched = step_origin != "lecture" or not latex or _is_spoken(latex, raw_step.get("spoken"), sources, ctx)
-        if latex:
+        matched = (
+            False
+            if step_origin == "photo"
+            else (step_origin != "lecture" or not latex or _is_spoken(latex, raw_step.get("spoken"), sources, ctx))
+        )
+        if latex and step_origin != "photo":
             _remember(latex, step_origin, matched, ctx)
         if latex and not why:
             ctx.fell_short("A derivation step has no line explaining it.")
@@ -411,16 +463,19 @@ def _working(raw: dict, kind: str, ctx: _Ctx) -> dict | None:
     if not any(s["latex"] for s in steps):
         ctx.fell_short("A derivation or example shows no equation.")
     last = steps[-1]
-    return {
+    out = {
         "type": kind,
         "title": title,
         "setup": _runs(raw.get("setup"), ctx, origin, limit=1200),
         "steps": steps,
-        "key_result": bool(raw.get("key_result")) and bool(last["latex"]) and last["matched"] and last["origin"] != "uncertain",
+        "key_result": bool(raw.get("key_result")) and bool(last["latex"]) and last["matched"] and last["origin"] not in ("uncertain", "photo"),
         "origin": origin,
-        "matched": origin != "lecture" or bool(sources),
+        "matched": False if origin == "photo" else (origin != "lecture" or bool(sources)),
         "sources": sources,
     }
+    if photo_sources:
+        out["photo_sources"] = photo_sources
+    return out
 
 
 def _block(raw: object, ctx: _Ctx) -> dict | None:
@@ -431,8 +486,15 @@ def _block(raw: object, ctx: _Ctx) -> dict | None:
         return _formula(raw, ctx)
     if btype in ("derivation", "example"):
         return _working(raw, btype, ctx)
-    origin, sources = _origin(raw, ctx)
-    block: dict = {"type": btype, "origin": origin, "matched": origin != "lecture" or bool(sources), "sources": sources}
+    origin, sources, photo_sources = _origin(raw, ctx)
+    block: dict = {
+        "type": btype,
+        "origin": origin,
+        "matched": False if origin == "photo" else (origin != "lecture" or bool(sources)),
+        "sources": sources,
+    }
+    if photo_sources:
+        block["photo_sources"] = photo_sources
     if btype == "remark":
         text = _runs(raw.get("text"), ctx, may_narrate=True)
         if not text:
@@ -467,7 +529,9 @@ def _first_sentence(text: str) -> tuple[str, str]:
 
 
 def _count(block: dict, ctx: _Ctx) -> None:
-    if block["matched"] and block["origin"] != "uncertain":
+    if block["origin"] == "photo":
+        ctx.photo_items += 1
+    elif block["matched"] and block["origin"] != "uncertain":
         ctx.verified_blocks += 1
     else:
         ctx.flagged_blocks += 1
@@ -488,8 +552,15 @@ def _topic(raw: dict, listed: dict, ctx: _Ctx, *, related: bool = False) -> dict
 
     idea = None
     if first:
-        origin, sources = _origin(idea_raw, ctx)
-        idea = {"text": _runs(first, ctx, origin), "origin": origin, "matched": origin != "lecture" or bool(sources), "sources": sources}
+        origin, sources, photo_sources = _origin(idea_raw, ctx)
+        idea = {
+            "text": _runs(first, ctx, origin),
+            "origin": origin,
+            "matched": False if origin == "photo" else (origin != "lecture" or bool(sources)),
+            "sources": sources,
+        }
+        if photo_sources:
+            idea["photo_sources"] = photo_sources
         if rest:
             meaning.insert(0, {"type": "paragraph", **idea, "text": _runs(rest, ctx, origin)})
     else:
@@ -501,8 +572,16 @@ def _topic(raw: dict, listed: dict, ctx: _Ctx, *, related: bool = False) -> dict
     principle_raw = raw.get("principle") if isinstance(raw.get("principle"), dict) else {}
     name, why = _runs(principle_raw.get("name"), ctx, limit=200), _runs(principle_raw.get("why"), ctx, limit=1200)
     if name and why:
-        origin, sources = _origin(principle_raw, ctx)
-        principle = {"name": name, "why": why, "origin": origin, "matched": origin != "lecture" or bool(sources), "sources": sources}
+        origin, sources, photo_sources = _origin(principle_raw, ctx)
+        principle = {
+            "name": name,
+            "why": why,
+            "origin": origin,
+            "matched": False if origin == "photo" else (origin != "lecture" or bool(sources)),
+            "sources": sources,
+        }
+        if photo_sources:
+            principle["photo_sources"] = photo_sources
     elif not related:
         ctx.fell_short(f"\"{title}\" does not name a principle and say why it matters.")
 
@@ -776,9 +855,17 @@ def _uncovered(ranges: list[dict], ctx: _Ctx) -> list[dict]:
     return gaps
 
 
-def build_source_note(provider_label: str, model: str) -> str:
+def build_source_note(provider_label: str, model: str, *, photo_count: int = 0) -> str:
     """Stated by the app from how the requests were really sent, never by the model."""
     who = f"{provider_label} ({model})" if model else provider_label
+    if photo_count:
+        photos_phrase = f"{photo_count} ticked {'photo' if photo_count == 1 else 'photos'}"
+        return (
+            f"Written by {who} in two steps: topics and claims from the transcript and {photos_phrase} you reviewed, "
+            "then notes from that list without sending the photos again. No audio was sent. "
+            "Text marked Added is standard knowledge, not something said in the lecture. "
+            "Text marked as from your photo never counts as lecture evidence or gets a time."
+        )
     return (
         f"Written by {who} in two steps: topics and claims from the transcript you reviewed, then notes from that list. "
         "No audio was sent. Text marked Added is standard knowledge, not something said in the lecture."
@@ -794,12 +881,13 @@ def validate_cloud_notes(
     provider_label: str = "",
     model: str = "",
     include_reconstruction: bool = False,
+    sent_photos: tuple[SelectedPhoto, ...] = (),
 ) -> tuple[dict, dict]:
     """Check the second reply against the topic list and return (document, concept map data)."""
     if not isinstance(raw, dict):
         raise ValueError("Study notes payload must be a JSON object.")
     seconds = lecture.get("seconds")
-    ctx = _Ctx(passages, seconds)
+    ctx = _Ctx(passages, seconds, sent_photos=sent_photos)
     ctx.claims = {c["id"]: c for t in topic_list["topics"] for c in t["claims"]}
 
     replies: dict[str, dict] = {}
@@ -867,16 +955,21 @@ def validate_cloud_notes(
         node["summary_runs"] = runs
         node["origin"] = idea.get("origin", "lecture")
 
+    label = (
+        f"Cloud notes · transcript + {len(sent_photos)} {'photo' if len(sent_photos) == 1 else 'photos'}"
+        if sent_photos
+        else NOTES_LABEL
+    )
     document = {
         "version": DOCUMENT_VERSION,
         "mode": NOTES_MODE,
-        "label": NOTES_LABEL,
+        "label": label,
         "title": title,
         "course": lecture.get("course", ""),
         "day": lecture.get("day", ""),
         "main_topic": text_runs(topic_list["main_topic"], 400),
         "overview": overview,
-        "source_note": build_source_note(provider_label, model),
+        "source_note": build_source_note(provider_label, model, photo_count=len(sent_photos)),
         "timeline_gaps": _uncovered([t["range"] for t in topic_list["topics"]], ctx),
         "map": concept_map,
         "topics": in_notes,
@@ -890,6 +983,9 @@ def validate_cloud_notes(
         "verified_items": ctx.verified_blocks,
         "flagged_items": ctx.flagged_blocks,
     }
+    if sent_photos:
+        document["photos"] = [{"number": p.number, "id": p.photo_id} for p in sent_photos]
+        document["photo_items"] = ctx.photo_items
     return document, map_data
 
 
@@ -949,14 +1045,14 @@ def _dispatch(
 
     if held:
         topic_list = held.topic_list
-        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list))
+        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list), photos=())
     else:
         progress("sending", f"Request 1 of 2: {account.label} is listing the topics, times and claims…")
         raw_topics, _ = send(preview)
         _check_cancel(cancel_event, "Cancelled after the first request. The second was not sent. Existing notes were kept.")
         progress("checking", "Checking every quote and time against the transcript…")
-        topic_list = check_topic_list(raw_topics, passages, lecture, options)
-        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list))
+        topic_list = check_topic_list(raw_topics, passages, lecture, options, sent_photos=preview.photos)
+        second = replace(preview, outgoing_text=notes_request_text(preview, topic_list), photos=())
         # Only a list that fits the second request is kept, or every retry would fail on it again.
         if kept is not None:
             kept[preview.lecture_id] = FirstReply(preview.sha256, options, topic_list, list(billed))
@@ -972,6 +1068,7 @@ def _dispatch(
         provider_label=account.label,
         model=replied,
         include_reconstruction=preview.include_reconstruction,
+        sent_photos=preview.photos,
     )
     if billed:
         spend = 0.0
@@ -1005,6 +1102,7 @@ def run_cloud_notes(
     sharing_confirmed: bool = False,
     include_reconstruction: bool = False,
     max_cost_usd: object = None,
+    photo_ids: list[str] | tuple[str, ...] | None = None,
     chatgpt_config: ChatGPTAuthConfig | None = None,
     claude_base_url: str | None = None,
     cancel_event=None,
@@ -1028,6 +1126,7 @@ def run_cloud_notes(
         model=expected_model,
         include_reconstruction=include_reconstruction,
         max_cost_usd=max_cost_usd,
+        photo_ids=photo_ids,
     )
     verify_consent_digest(
         lecture_id,
@@ -1038,6 +1137,7 @@ def run_cloud_notes(
         model=expected_model,
         mode=NOTES_MODE,
         include_reconstruction=preview.include_reconstruction,
+        photo_sha256s=tuple(p.sha256 for p in preview.photos),
     )
     if not account_id:
         raise ValueError("Connect and select an account in AI Accounts first.")
@@ -1078,7 +1178,7 @@ def run_cloud_notes(
         "excluded_ranges": [],
         "missing_ranges": [],
         "complete": True,
-        "transcript_only": True,
+        "transcript_only": not bool(preview.photos),
     }
     saved = library.save_study_notes(
         lecture_id,

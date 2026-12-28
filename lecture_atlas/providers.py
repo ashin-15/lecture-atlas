@@ -66,7 +66,7 @@ PROVIDER_CATALOG = (
         "cost": "plan limits",
         "needs": "Claude Code installed and signed in on this computer.",
         "cost_note": "Uses your Claude plan's limits. Extra usage is billed only if you turned it on.",
-        "billing_note": "Lecture Atlas runs Claude Code, which you install and sign in to yourself. Extra usage is billed only if you turned it on. Transcript text only; no audio is sent.",
+        "billing_note": "Lecture Atlas runs Claude Code, which you install and sign in to yourself. Extra usage is billed only if you turned it on. Transcript text and any note photos you tick; no audio or unticked photos are sent.",
         "privacy_note": "Anthropic keeps approved text 30 days, or 5 years if you allow model improvement. Claude Code also sends the date, your operating system and possibly your account email.",
         "usage_url": CLAUDE_PLAN_USAGE_URL,
         "requires_credentials": False,
@@ -92,7 +92,7 @@ PROVIDER_CATALOG = (
         "cost": "plan limits",
         "needs": "Codex installed and signed in on this computer.",
         "cost_note": "Uses your ChatGPT plan's Codex limits. OpenAI decides which plans and models work.",
-        "billing_note": "Lecture Atlas runs Codex, which you install and sign in to yourself. OpenAI decides which plans and models work. Transcript text only; no audio is sent.",
+        "billing_note": "Lecture Atlas runs Codex, which you install and sign in to yourself. OpenAI decides which plans and models work. Transcript text and any note photos you tick; no audio or unticked photos are sent.",
         "privacy_note": "OpenAI keeps approved text as your ChatGPT data controls say. Codex adds its own instructions, and your global AGENTS.md file if you have one.",
         "usage_url": DEFAULT_CHATGPT_USAGE_URL,
         "requires_credentials": False,
@@ -869,6 +869,8 @@ class ChatGPTPlanClient:
         """Call Responses API with input array, store=false, stream=true, requiring response.completed."""
         if not model or not model.strip():
             raise ProviderError("Select an eligible model before mapping with ChatGPT.")
+        if preview.photos:
+            raise ProviderError("ChatGPT plan (browser sign-in) sends transcript text only and cannot include note photos.")
         url = self.config.resource + "/responses"
         body = {
             "model": model.strip(),
@@ -1093,6 +1095,8 @@ class ClaudeAPIClient:
         """Send exactly the approved text as one user message and return (parsed JSON, token usage)."""
         if not model or not model.strip():
             raise ProviderError("Select a Claude model before writing notes.")
+        if preview.photos:
+            raise ProviderError("Claude (API key) sends transcript text only and cannot include note photos.")
         body = {
             "model": model.strip(),
             "max_tokens": int(max_tokens),

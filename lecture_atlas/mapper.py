@@ -547,33 +547,43 @@ def validate_concept_map(
     }
 
 
-def _retention_note(provider: str) -> str:
+def _retention_note(provider: str, *, photo_count: int = 0) -> str:
     if provider == "claude_api":
-        return "Transcript text only, no audio. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
+        return "Transcript text only, no audio or photos. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
     if provider == "claude_code":
+        what = (
+            f"Transcript text and {photo_count} ticked {'photo' if photo_count == 1 else 'photos'}, no audio."
+            if photo_count
+            else "Transcript text (and any note photos you tick), no audio."
+        )
         return (
-            "Transcript text only, no audio. Sent to Anthropic by Claude Code with a one-line instruction and its own short "
+            f"{what} Sent to Anthropic by Claude Code with a one-line instruction and its own short "
             "details (date, operating system, possibly your account email). Anthropic keeps it 30 days, or 5 years if you "
             "allow model improvement."
         )
     if provider == "codex":
-        note = "Transcript text only, no audio. Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
+        what = (
+            f"Transcript text and {photo_count} ticked {'photo' if photo_count == 1 else 'photos'}, no audio."
+            if photo_count
+            else "Transcript text (and any note photos you tick), no audio."
+        )
+        note = f"{what} Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
         instructions = codex_instructions_file()
         if instructions:
             note += f" Codex also sends your global instructions file, {instructions}."
         return note
-    return "Transcript text only, no audio. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
+    return "Transcript text only, no audio or photos. Sent to OpenAI with store=false; OpenAI may keep abuse-monitoring logs."
 
 
 def destination_notes(
-    provider: str, model: str, outgoing_text: str, max_cost_usd: object, *, follow_up_bytes: int = 0
+    provider: str, model: str, outgoing_text: str, max_cost_usd: object, *, follow_up_bytes: int = 0, photo_count: int = 0
 ) -> tuple[str, str]:
     """(cost line, retention line) that a review dialog shows before consent."""
     estimate = estimate_cost(provider, model, outgoing_text, follow_up_bytes=follow_up_bytes)
     cost_line = estimate["summary"]
     if estimate["billable"]:
         cost_line += f" Your cap for this lecture: ${parse_cap(max_cost_usd):.2f}."
-    return cost_line, _retention_note(provider)
+    return cost_line, _retention_note(provider, photo_count=photo_count)
 
 
 def prepare_consent_preview(

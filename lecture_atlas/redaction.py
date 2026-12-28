@@ -120,6 +120,19 @@ NOTES_INSTRUCTIONS = (
     )
 )
 
+TOPIC_PHOTO_INSTRUCTIONS = (
+    "\n\nPhotos (Photo 1, Photo 2, ...) are extra context for this lecture. "
+    "Use them only for this lecture's topics; leave out unrelated facts. "
+    'Add "photos": [int] on any claim that uses a photo, and never guess times from photos.'
+)
+
+NOTES_PHOTO_INSTRUCTIONS = (
+    "\n\nPhotos were included in request 1. "
+    'Use origin "photo" for material from a photo (list its claims; never cite it as lecture evidence or give it a time). '
+    'If a photo disagrees with the lecture, follow the lecture and mark the photo\'s version "uncertain". '
+    "Leave out photo-only material the lecture never mentions."
+)
+
 TOPICS_HEADING = "EXTRACTED TOPICS:"
 
 RECONSTRUCTION_INSTRUCTIONS = (
@@ -246,6 +259,21 @@ class RedactedPassage:
 
 
 @dataclass(frozen=True)
+class SelectedPhoto:
+    photo_id: str
+    number: int
+    sha256: str
+    path: str
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.photo_id,
+            "number": self.number,
+            "sha256": self.sha256,
+        }
+
+
+@dataclass(frozen=True)
 class RedactedPreview:
     lecture_id: int
     seconds: float | None
@@ -260,6 +288,8 @@ class RedactedPreview:
     include_reconstruction: bool = False
     # Study notes only: the fixed start of the second request. The checked topic list from the first reply follows it.
     follow_up_instructions: str = ""
+    # Study notes only, request 1 only: ordered note photos approved for sending.
+    photos: tuple[SelectedPhoto, ...] = ()
 
     @property
     def approved_text(self) -> str:
@@ -281,6 +311,8 @@ class RedactedPreview:
             "mode": self.mode,
             "estimated_cost": self.estimated_cost,
             "retention_note": self.retention_note,
+            "photos": [p.to_dict() for p in self.photos],
+            "photo_ids": [p.photo_id for p in self.photos],
         }
 
 
@@ -338,10 +370,24 @@ def build_preview(
     mode: str = "",
     estimated_cost: str = "",
     retention_note: str = "",
+    photos: list[dict] | tuple[dict, ...] | None = None,
 ) -> RedactedPreview:
     """Build the exact final prompt payload (instructions + redacted passages) before consent."""
     effective_mode = mode or ("explain" if include_explanations else "map")
     effective_reconstruction = bool(include_reconstruction) and effective_mode == NOTES_MODE
+    selected_photos = (
+        tuple(
+            SelectedPhoto(
+                photo_id=str(p["id"]),
+                number=idx,
+                sha256=str(p["sha256"]),
+                path=str(p["path"]),
+            )
+            for idx, p in enumerate(photos, 1)
+        )
+        if effective_mode == NOTES_MODE and photos
+        else ()
+    )
     totals = {"qa": 0, "emails": 0, "phones": 0, "urls": 0, "ids": 0, "custom": 0}
     redacted_rows: list[RedactedPassage] = []
     formatted_lines: list[str] = []
@@ -369,14 +415,22 @@ def build_preview(
 
     follow_up = ""
     if effective_mode == NOTES_MODE:
-        instructions = TOPIC_INSTRUCTIONS
-        follow_up = NOTES_INSTRUCTIONS + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
+        instructions = TOPIC_INSTRUCTIONS + (TOPIC_PHOTO_INSTRUCTIONS if selected_photos else "")
+        follow_up = (
+            NOTES_INSTRUCTIONS
+            + (NOTES_PHOTO_INSTRUCTIONS if selected_photos else "")
+            + (RECONSTRUCTION_INSTRUCTIONS if effective_reconstruction else "")
+        )
     elif effective_mode == "explain":
         instructions = EXPLANATION_INSTRUCTIONS
     else:
         instructions = MAPPER_INSTRUCTIONS
 
     outgoing = f"{instructions}\n\nLECTURE PASSAGES:\n" + "\n".join(formatted_lines)
+    if selected_photos:
+        labels = ", ".join(f"Photo {p.number}" for p in selected_photos)
+        outgoing += f"\n\nATTACHED PHOTOS: {labels}"
+    photo_sha256s = tuple(p.sha256 for p in selected_photos)
     digest = compute_consent_digest(
         int(lecture["id"]),
         _approved_text(outgoing, follow_up),
@@ -387,6 +441,7 @@ def build_preview(
         include_explanations=include_explanations,
         include_reconstruction=effective_reconstruction,
         mode=effective_mode,
+        photo_sha256s=photo_sha256s,
     )
     return RedactedPreview(
         lecture_id=int(lecture["id"]),
@@ -401,6 +456,7 @@ def build_preview(
         estimated_cost=estimated_cost,
         retention_note=retention_note,
         follow_up_instructions=follow_up,
+        photos=selected_photos,
     )
 
 
@@ -415,19 +471,22 @@ def compute_consent_digest(
     include_explanations: bool = False,
     include_reconstruction: bool = False,
     mode: str = "",
+    photo_sha256s: tuple[str, ...] | list[str] = (),
 ) -> str:
     effective_mode = mode or ("explain" if include_explanations else "map")
     if effective_mode == "map":
-        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}".encode()
+        payload_text = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0{outgoing_text}"
     elif effective_mode == "explain":
-        payload = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}".encode()
+        payload_text = f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0explain\0{outgoing_text}"
     else:
         rec_flag = "rec:1" if include_reconstruction else "rec:0"
-        payload = (
+        payload_text = (
             f"{lecture_id}\0{account_id}\0{provider}\0{endpoint}\0{model}\0"
             f"{effective_mode}\0{rec_flag}\0{outgoing_text}"
-        ).encode()
-    return hashlib.sha256(payload).hexdigest()
+        )
+    if photo_sha256s:
+        payload_text += "\0photos:" + ",".join(photo_sha256s)
+    return hashlib.sha256(payload_text.encode()).hexdigest()
 
 
 def verify_consent_digest(
@@ -442,6 +501,7 @@ def verify_consent_digest(
     include_explanations: bool = False,
     include_reconstruction: bool = False,
     mode: str = "",
+    photo_sha256s: tuple[str, ...] | list[str] = (),
 ) -> None:
     expected = compute_consent_digest(
         lecture_id,
@@ -453,10 +513,11 @@ def verify_consent_digest(
         include_explanations=include_explanations,
         include_reconstruction=include_reconstruction,
         mode=mode,
+        photo_sha256s=photo_sha256s,
     )
     if not approved_sha256:
         raise ValueError("Approve the exact outgoing text before sending or exporting.")
     if approved_sha256 != expected:
         raise ValueError(
-            "The lecture text or destination changed after your consent preview. Review and approve again."
+            "The lecture text, selected photos or destination changed after your consent preview. Review and approve again."
         )
