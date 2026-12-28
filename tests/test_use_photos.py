@@ -498,6 +498,47 @@ print(json.dumps({{"type": "turn.completed"}}))
                     )
         self.assertEqual(list(self.capture_dir.glob("claude-*.json")), [])
 
+        # Replacing photo 2 with a different image under the same number keeps identical request text,
+        # so only the photo SHA-256 hash inside the consent digest catches the swap.
+        photo2_approved = prepare_cloud_notes_preview(
+            self.library,
+            self.lecture_id,
+            None,
+            account_id=acct.id,
+            provider=acct.provider,
+            model=acct.model,
+            photo_ids=[self.p2_id],
+        )
+        self.library.delete_photo(self.lecture_id, self.p2_id)
+        replacement = _write_png(self.originals / "replacement2.png", 0x229944FF)
+        replacement_id = self.library.add_photos(self.lecture_id, [replacement])[-1]["id"]
+        replacement_preview = prepare_cloud_notes_preview(
+            self.library,
+            self.lecture_id,
+            None,
+            account_id=acct.id,
+            provider=acct.provider,
+            model=acct.model,
+            photo_ids=[replacement_id],
+        )
+        self.assertEqual(replacement_preview.outgoing_text, photo2_approved.outgoing_text)
+        self.assertNotEqual(replacement_preview.sha256, photo2_approved.sha256)
+        with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
+            with self.assertRaisesRegex(ValueError, "changed after your consent preview"):
+                run_cloud_notes(
+                    self.library,
+                    self.vault,
+                    self.lecture_id,
+                    account_id=acct.id,
+                    redaction_options=None,
+                    approved_sha256=photo2_approved.sha256,
+                    expected_provider=acct.provider,
+                    expected_model=acct.model,
+                    sharing_confirmed=True,
+                    photo_ids=[replacement_id],
+                )
+        self.assertEqual(list(self.capture_dir.glob("claude-*.json")), [])
+
     def test_other_providers_reject_photos(self):
         # Intent: LEA-124 - ChatGPT plan and Claude API key stay transcript only.
         for provider in ("chatgpt_plan", "claude_api"):
