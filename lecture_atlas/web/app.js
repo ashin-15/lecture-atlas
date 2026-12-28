@@ -12,17 +12,21 @@ const renameForm = $('#rename-form');
 const renameTitleInput = $('#rename-title-input');
 const renameCourseInput = $('#rename-course-input');
 const deleteDialog = $('#delete-dialog');
+const photoDialog = $('#photo-dialog');
+const deletePhotoDialog = $('#delete-photo-dialog');
 const speechDialog = $('#speech-dialog');
 const fields = $('#details').elements;
 const MAX_TITLE_UTF16 = 240;
 const MAX_COURSE_UTF16 = 80;
+const MAX_PHOTOS_PER_LECTURE = 20;
 
 let chapters = [], chapter, rows = [], active, pendingSeek, request = 0, catalogSeq = 0;
 // Keys of the course headings that are open. Memory only: each launch serves a new local origin,
 // so browser storage would not survive a restart.
 const openCourses = new Set();
 let accountState = { vault_backend: '', selected_id: null, accounts: [], catalog: [] };
-let currentMap = null, currentNotes = null, contextTab = 'timeline';
+let currentMap = null, currentNotes = null, currentPhotos = [], contextTab = 'timeline';
+let openPhotoId = null, pendingDeletePhoto = null, photoReturnFocusId = '';
 let gemmaFiles = { present: false, bytes: 0 };
 let readerMode = 'notes', activeConceptIndex = null, activeSectionId = null, returnTarget = null;
 const hiddenReconstructions = new Set();
@@ -599,6 +603,7 @@ function syncClassActionVisibility() {
   $('#rename-class').disabled = !show || busy;
   $('#delete-class').hidden = !show;
   $('#delete-class').disabled = !show || busy;
+  renderPhotoStrip();
   for (const row of document.querySelectorAll('#chapters .chapter-row')) {
     const isCurrent = Number(row.dataset.lectureId) === chapter?.id;
     row.classList.toggle('is-current', isCurrent);
@@ -641,7 +646,7 @@ function patchChapterLabels(updated) {
 }
 
 function hasActiveHandoff() {
-  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open || speechDialog.open;
+  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open || speechDialog.open || photoDialog.open || deletePhotoDialog.open;
 }
 
 function busyReasonForDelete() {
@@ -716,6 +721,13 @@ function clearReaderState() {
   $('#rename-class').disabled = true;
   $('#delete-class').hidden = true;
   $('#delete-class').disabled = true;
+  currentPhotos = [];
+  openPhotoId = null;
+  pendingDeletePhoto = null;
+  if (photoDialog.open) photoDialog.close();
+  if (deletePhotoDialog.open) deletePhotoDialog.close();
+  $('#photo-strip').replaceChildren();
+  $('#photo-strip').hidden = true;
 }
 
 function showEmptyLibrary(refreshFailed = false) {
@@ -756,6 +768,7 @@ function setNavigationFrozen(frozen) {
   }
   $('#rename-class').disabled = frozen || !chapter || isSearching();
   $('#delete-class').disabled = frozen || !chapter || isSearching();
+  for (const btn of document.querySelectorAll('#photo-strip button')) btn.disabled = frozen;
 }
 
 async function loadLibrary(selected, auto = false, position = 0) {
@@ -798,10 +811,11 @@ async function openChapter(id, target, auto = false, position = 0) {
     if (auto && hasActiveHandoff()) return;
     if (!auto) navEpoch++;
     const prevNav = navEpoch;
-    const [passages, mapData, notesData] = await Promise.all([
+    const [passages, mapData, notesData, photosData] = await Promise.all([
       read(`passages/${id}`),
       read(`concept-map/${id}`).catch(() => null),
       read(`study-notes/${id}`).catch(() => null),
+      read(`photos/${id}`).catch(() => []),
     ]);
     if (ticket !== request) return;
     if (hasActiveHandoff() || navEpoch !== prevNav) {
@@ -818,6 +832,7 @@ async function openChapter(id, target, auto = false, position = 0) {
     rows = passages;
     currentMap = mapData;
     currentNotes = notesData;
+    currentPhotos = Array.isArray(photosData) ? photosData : [];
     activeConceptIndex = null;
     activeSectionId = null;
     returnTarget = null;
@@ -833,6 +848,7 @@ async function openChapter(id, target, auto = false, position = 0) {
     seek.max = chapter.seconds || 0;
     meter(0);
     renderChapterList();
+    renderPhotoStrip();
     renderTimeline();
     renderConceptMap();
     renderStudyNotes();
@@ -2710,8 +2726,12 @@ async function finishDeleteSuccess(deleted, message) {
   activeModelRequest = null;
   invalidateConsentDialog();
   if (notesConsentDialog.open) notesConsentDialog.close();
+  if (deletePhotoDialog.open) deletePhotoDialog.close();
+  if (photoDialog.open) photoDialog.close();
   if (deleteDialog.open) deleteDialog.close();
   deleteTarget = null;
+  openPhotoId = null;
+  pendingDeletePhoto = null;
   for (const key of Array.from(hiddenReconstructions)) {
     if (key.startsWith(`${deleted.id}:`)) hiddenReconstructions.delete(key);
   }
@@ -2933,6 +2953,39 @@ window.receive = message => {
     } else {
       notice(message.value || 'Could not delete this class.', true);
     }
+  } else if (message.event === 'photos_updated') {
+    if (message.lecture === chapter?.id && Array.isArray(message.value)) {
+      currentPhotos = message.value;
+      renderPhotoStrip();
+      if (message.removed) {
+        if (deletePhotoDialog.open) deletePhotoDialog.close();
+        pendingDeletePhoto = null;
+        if (photoDialog.open && openPhotoId === message.removed) {
+          openPhotoId = null;
+          photoDialog.close();
+        }
+        if (message.cleanup_status === 'pending') {
+          notice('Removed the photo from the lecture, but removing its local copy is still pending.', true);
+        } else if (message.cleanup_status === 'refused') {
+          notice(message.cleanup_error || 'Removed the photo from the lecture. The local copy was kept because it did not pass safety checks.', true);
+        } else {
+          notice('Removed note photo from this lecture.');
+        }
+        restoreFocusTo('photo-add-btn', 'rename-class');
+      } else if (message.added) {
+        const noun = message.added === 1 ? 'photo' : 'photos';
+        notice(`Added ${message.added} note ${noun}.`);
+      }
+    }
+  } else if (message.event === 'photo_error') {
+    if (deletePhotoDialog.open) {
+      $('#cancel-delete-photo').disabled = false;
+      $('#confirm-delete-photo').disabled = false;
+      $('#confirm-delete-photo').textContent = 'Remove photo';
+      dialogFeedback('#delete-photo-feedback', message.value || 'Could not update photos.', true);
+    } else {
+      notice(message.value || 'Could not update photos.', true);
+    }
   } else if (message.event === 'import_progress') {
     // A percentage already queued when Cancel was pressed must not bring the button back.
     if (importBusy && !$('#cancel-import').hidden) importNotice(`Transcribing ${message.value}%… You can keep reading.`);
@@ -3120,6 +3173,127 @@ window.receive = message => {
     notice(message.value, true);
   }
 };
+function renderPhotoStrip() {
+  const strip = $('#photo-strip');
+  if (!strip) return;
+  const show = Boolean(chapter && !isSearching());
+  strip.hidden = !show;
+  if (!show) {
+    strip.replaceChildren();
+    return;
+  }
+  const items = [];
+  currentPhotos.forEach((photo, index) => {
+    const btn = element('button', null, 'photo-thumb');
+    btn.type = 'button';
+    btn.id = `photo-thumb-${photo.id}`;
+    btn.setAttribute('aria-label', `Open photo ${index + 1}`);
+    const img = document.createElement('img');
+    img.src = `photo/${photo.id}`;
+    img.alt = `Note photo ${index + 1}`;
+    img.loading = 'lazy';
+    btn.append(img);
+    btn.disabled = isClassChangeBusy();
+    btn.onclick = () => openPhotoDialog(photo.id, btn.id);
+    items.push(btn);
+  });
+  if (currentPhotos.length < MAX_PHOTOS_PER_LECTURE) {
+    const addBtn = element('button', '+ Add photos', `photo-add${currentPhotos.length ? '' : ' empty'}`);
+    addBtn.type = 'button';
+    addBtn.id = 'photo-add-btn';
+    addBtn.disabled = isClassChangeBusy();
+    addBtn.onclick = () => {
+      if (!chapter || isClassChangeBusy()) return;
+      send({ action: 'add_photos', lecture: chapter.id });
+    };
+    items.push(addBtn);
+  } else {
+    items.push(element('span', `${MAX_PHOTOS_PER_LECTURE} / ${MAX_PHOTOS_PER_LECTURE} photos`, 'photo-limit-note'));
+  }
+  strip.replaceChildren(...items);
+}
+
+function updatePhotoDialogContent() {
+  const index = currentPhotos.findIndex(p => p.id === openPhotoId);
+  if (index === -1) return false;
+  const photo = currentPhotos[index];
+  $('#photo-dialog-title').textContent = `Photo ${index + 1} of ${currentPhotos.length}`;
+  const large = $('#photo-large');
+  large.src = `photo/${photo.id}`;
+  large.alt = `Note photo ${index + 1} of ${currentPhotos.length}`;
+  const multi = currentPhotos.length > 1;
+  $('#photo-prev').hidden = !multi;
+  $('#photo-next').hidden = !multi;
+  $('#photo-prev').disabled = index <= 0;
+  $('#photo-next').disabled = index >= currentPhotos.length - 1;
+  return true;
+}
+
+function openPhotoDialog(photoId, triggerId = '') {
+  if (!currentPhotos.some(p => p.id === photoId)) return;
+  openPhotoId = photoId;
+  photoReturnFocusId = triggerId;
+  if (!updatePhotoDialogContent()) return;
+  if (!photoDialog.open) photoDialog.showModal();
+  $('#close-photo').focus({ preventScroll: true });
+}
+
+function stepPhotoDialog(delta) {
+  const index = currentPhotos.findIndex(p => p.id === openPhotoId);
+  if (index === -1) return;
+  const next = currentPhotos[index + delta];
+  if (!next) return;
+  openPhotoId = next.id;
+  updatePhotoDialogContent();
+}
+
+function openDeletePhotoDialog(photoId) {
+  const index = currentPhotos.findIndex(p => p.id === photoId);
+  if (index === -1 || !chapter) return;
+  pendingDeletePhoto = { lectureId: chapter.id, photoId, index };
+  $('#delete-photo-title').textContent = `Remove photo ${index + 1}?`;
+  $('#cancel-delete-photo').disabled = false;
+  $('#confirm-delete-photo').disabled = false;
+  $('#confirm-delete-photo').textContent = 'Remove photo';
+  dialogFeedback('#delete-photo-feedback', '');
+  deletePhotoDialog.showModal();
+  $('#cancel-delete-photo').focus({ preventScroll: true });
+}
+
+$('#photo-prev').onclick = () => stepPhotoDialog(-1);
+$('#photo-next').onclick = () => stepPhotoDialog(1);
+$('#close-photo').onclick = () => photoDialog.close();
+$('#remove-photo').onclick = () => {
+  if (openPhotoId) openDeletePhotoDialog(openPhotoId);
+};
+photoDialog.addEventListener('keydown', event => {
+  if (event.key === 'ArrowLeft') stepPhotoDialog(-1);
+  else if (event.key === 'ArrowRight') stepPhotoDialog(1);
+});
+photoDialog.addEventListener('close', () => {
+  openPhotoId = null;
+  if (chapter && !isSearching() && !deletePhotoDialog.open) {
+    restoreFocusTo(photoReturnFocusId, 'photo-add-btn');
+  }
+});
+$('#cancel-delete-photo').onclick = () => {
+  pendingDeletePhoto = null;
+  dialogFeedback('#delete-photo-feedback', '');
+  deletePhotoDialog.close();
+};
+$('#confirm-delete-photo').onclick = () => {
+  if (!pendingDeletePhoto) return;
+  $('#cancel-delete-photo').disabled = true;
+  $('#confirm-delete-photo').disabled = true;
+  $('#confirm-delete-photo').textContent = 'Removing…';
+  dialogFeedback('#delete-photo-feedback', 'Removing photo…', false);
+  send({
+    action: 'delete_photo',
+    lecture: pendingDeletePhoto.lectureId,
+    photo_id: pendingDeletePhoto.photoId,
+  });
+};
+
 read('last-read').catch(() => null)
   .then(last => loadLibrary(last?.lecture, false, last?.position))
   .catch(showError);

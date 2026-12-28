@@ -80,7 +80,16 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "search":
                 query = parse_qs(url.query).get("q", [""])[0]
                 data = library.search(query[:200]) if query.strip() else []
-            elif match := re.fullmatch(r"(passages|audio|concept-map|study-notes)/([0-9]{1,18})", route):
+            elif match := re.fullmatch(r"photo/([0-9a-f]{32})", route):
+                photo = library.photo_file(match[1])
+                if not photo:
+                    return self.send_error(404)
+                try:
+                    data = photo.read_bytes()
+                except OSError:
+                    return self.send_error(404)
+                return self.reply("image/jpeg", data)
+            elif match := re.fullmatch(r"(passages|audio|concept-map|study-notes|photos)/([0-9]{1,18})", route):
                 lecture = int(match[2])
                 if match[1] == "audio":
                     audio = library.audio(lecture)
@@ -91,6 +100,8 @@ class Handler(BaseHTTPRequestHandler):
                     data = library.concept_map(lecture)
                 elif match[1] == "study-notes":
                     data = library.study_notes(lecture)
+                elif match[1] == "photos":
+                    data = library.photos(lecture)
                 else:
                     data = library.passages(lecture)
             else:
@@ -102,7 +113,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, mime: str, data: bytes):
         self.send_response(200)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
+        content_type = mime if mime == "image/jpeg" else f"{mime}; charset=utf-8"
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":

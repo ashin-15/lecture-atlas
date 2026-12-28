@@ -14,6 +14,7 @@ from . import DATA_FORMAT
 from .asr import TranscriptionHook
 from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, encode_replay, read_transcript
 from .models import Passage, annotate
+from .photos import MAX_PHOTOS_PER_LECTURE, is_safe_photo_id, is_safe_photo_name, save_normalized_jpeg
 
 SAMPLES = Path(__file__).parent / "samples"
 REPLAY_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:wav|opus)$")
@@ -74,6 +75,21 @@ CREATE TABLE IF NOT EXISTS excluded_samples (
 CREATE TABLE IF NOT EXISTS pending_audio_cleanup (
     id INTEGER PRIMARY KEY,
     audio_name TEXT NOT NULL UNIQUE,
+    lecture_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS photos (
+    id TEXT PRIMARY KEY,
+    lecture INTEGER NOT NULL REFERENCES lectures,
+    filename TEXT NOT NULL UNIQUE,
+    sha256 TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    added_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS photos_lecture_order ON photos(lecture, position, id);
+CREATE TABLE IF NOT EXISTS pending_photo_cleanup (
+    id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL UNIQUE,
     lecture_id INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -227,7 +243,11 @@ class Library:
             with self.connect() as db:
                 lecture = self._insert(db, course, title, day, passages, replay, seconds)
                 if replay != target:
-                    db.execute("UPDATE library_meta SET value = ? WHERE key = 'data_format'", (str(DATA_FORMAT),))
+                    # Opus replay copies require format 2; format 3 is reserved for libraries holding photos.
+                    db.execute(
+                        "UPDATE library_meta SET value = CAST(MAX(CAST(value AS INTEGER), 2) AS TEXT) "
+                        "WHERE key = 'data_format'"
+                    )
         except Exception:
             target.unlink(missing_ok=True)
             target.with_suffix(".opus").unlink(missing_ok=True)
@@ -369,12 +389,55 @@ class Library:
         with self._write_transaction() as db:
             db.execute("DELETE FROM pending_audio_cleanup WHERE audio_name = ?", (audio_name,))
 
+    def _validate_and_unlink_photo(self, filename: str) -> tuple[str, str | None]:
+        """Validate ownership, regular file type, single link and location before unlinking a photo copy."""
+        if not is_safe_photo_name(filename):
+            return "refused", "Refused to delete an unsafe photo filename."
+        with self.connect() as db:
+            ref = db.execute("SELECT 1 FROM photos WHERE filename = ?", (filename,)).fetchone()
+        if ref is not None:
+            return "refused", "Photo file is still referenced by another class."
+        try:
+            lib_dir = self.directory.resolve(strict=True)
+        except OSError as error:
+            return "pending", f"Could not access the library directory: {error}"
+        target = lib_dir / filename
+        if target.parent != lib_dir:
+            return "refused", "Refused to delete a file outside the library directory."
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return "absent", None
+        except OSError as error:
+            return "pending", f"Could not inspect the local photo copy: {error}"
+        if not stat.S_ISREG(st.st_mode):
+            return "refused", "Refused to delete a non-regular file or symbolic link."
+        if st.st_nlink != 1:
+            return "refused", "Refused to delete a linked photo file."
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return "absent", None
+        except OSError as error:
+            return "pending", f"Could not remove the local photo copy: {error}"
+        return "deleted", None
+
+    def _clear_photo_cleanup_record(self, filename: str) -> None:
+        with self._write_transaction() as db:
+            db.execute("DELETE FROM pending_photo_cleanup WHERE filename = ?", (filename,))
+
     def retry_pending_cleanups(self) -> dict:
         with self.connect() as db:
             pending_rows = [
                 r["audio_name"]
                 for r in db.execute(
                     "SELECT audio_name FROM pending_audio_cleanup ORDER BY id"
+                ).fetchall()
+            ]
+            pending_photos = [
+                r["filename"]
+                for r in db.execute(
+                    "SELECT filename FROM pending_photo_cleanup ORDER BY id"
                 ).fetchall()
             ]
         summary = {"cleaned": [], "pending": [], "refused": []}
@@ -387,6 +450,15 @@ class Library:
                 summary["refused"].append(audio_name)
             else:
                 summary["pending"].append(audio_name)
+        for filename in pending_photos:
+            status, _ = self._validate_and_unlink_photo(filename)
+            if status in ("deleted", "absent"):
+                self._clear_photo_cleanup_record(filename)
+                summary["cleaned"].append(filename)
+            elif status == "refused":
+                summary["refused"].append(filename)
+            else:
+                summary["pending"].append(filename)
         return summary
 
     def delete_lecture(
@@ -402,6 +474,7 @@ class Library:
             raise ValueError("Invalid class identifier.")
 
         audio_to_clean: str | None = None
+        photos_to_clean: list[str] = []
         cleanup_status = "none"
         cleanup_error: str | None = None
         now = datetime.now(timezone.utc).isoformat()
@@ -461,6 +534,31 @@ class Library:
                     )
                     audio_to_clean = audio_name
 
+            photo_rows = db.execute(
+                "SELECT filename FROM photos WHERE lecture = ? ORDER BY position, id",
+                (lecture_id,),
+            ).fetchall()
+            for prow in photo_rows:
+                filename = prow["filename"]
+                other_photo_ref = db.execute(
+                    "SELECT 1 FROM photos WHERE filename = ? AND lecture != ?",
+                    (filename, lecture_id),
+                ).fetchone()
+                if other_photo_ref is not None:
+                    cleanup_status = "refused"
+                    cleanup_error = cleanup_error or "A photo file is referenced by another class; file kept."
+                elif not is_safe_photo_name(filename):
+                    cleanup_status = "refused"
+                    cleanup_error = cleanup_error or "A photo file did not pass ownership checks; file kept."
+                else:
+                    db.execute(
+                        "INSERT OR IGNORE INTO pending_photo_cleanup(filename, lecture_id, created_at) "
+                        "VALUES(?, ?, ?)",
+                        (filename, lecture_id, now),
+                    )
+                    photos_to_clean.append(filename)
+
+            db.execute("DELETE FROM photos WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM study_notes WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM concept_maps WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM passages WHERE lecture = ?", (lecture_id,))
@@ -471,6 +569,30 @@ class Library:
             if cleanup_status in ("deleted", "absent"):
                 self._clear_cleanup_record(audio_to_clean)
 
+        photo_cleanup_status = "none"
+        photo_cleanup_error: str | None = None
+        for filename in photos_to_clean:
+            status, error = self._validate_and_unlink_photo(filename)
+            if status in ("deleted", "absent"):
+                self._clear_photo_cleanup_record(filename)
+                if photo_cleanup_status == "none":
+                    photo_cleanup_status = status
+            elif status == "refused":
+                photo_cleanup_status = "refused"
+                photo_cleanup_error = photo_cleanup_error or error
+            elif status == "pending" and photo_cleanup_status != "refused":
+                photo_cleanup_status = "pending"
+                photo_cleanup_error = photo_cleanup_error or error
+
+        if photo_cleanup_status == "refused" and cleanup_status != "refused":
+            cleanup_status = "refused"
+            cleanup_error = photo_cleanup_error or cleanup_error
+        elif photo_cleanup_status == "pending" and cleanup_status not in ("refused", "pending"):
+            cleanup_status = "pending"
+            cleanup_error = photo_cleanup_error or cleanup_error
+        elif cleanup_status == "none" and photo_cleanup_status != "none":
+            cleanup_status = photo_cleanup_status
+
         return {
             "status": "deleted",
             "lecture_id": lecture_id,
@@ -479,6 +601,7 @@ class Library:
             "day": day,
             "sample": is_sample,
             "had_audio": bool(audio_name),
+            "had_photos": bool(photo_rows),
             "cleanup_status": cleanup_status,
             "cleanup_error": cleanup_error,
         }
@@ -794,6 +917,143 @@ class Library:
             row = db.execute("SELECT audio,sample FROM lectures WHERE id=?", (lecture,)).fetchone()
         if row and row["audio"]:
             return (SAMPLES if row["sample"] else self.directory) / row["audio"]
+
+    def photos(self, lecture: int) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, lecture, position, added_at FROM photos WHERE lecture=? ORDER BY position, id",
+                (lecture,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def photo_file(self, photo_id: str) -> Path | None:
+        if not is_safe_photo_id(photo_id):
+            return None
+        with self.connect() as db:
+            row = db.execute("SELECT filename FROM photos WHERE id=?", (photo_id,)).fetchone()
+        if not row or not is_safe_photo_name(row["filename"]):
+            return None
+        try:
+            lib_dir = self.directory.resolve(strict=True)
+        except OSError:
+            return None
+        target = lib_dir / row["filename"]
+        if target.parent != lib_dir:
+            return None
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return target
+
+    def add_photos(self, lecture_id: int, paths: list[Path]) -> list[dict]:
+        if isinstance(lecture_id, bool) or not isinstance(lecture_id, int) or lecture_id <= 0:
+            raise ValueError("Invalid class identifier.")
+        if not paths:
+            return self.photos(lecture_id)
+        with self.connect() as db:
+            exists = db.execute("SELECT 1 FROM lectures WHERE id=?", (lecture_id,)).fetchone()
+            if not exists:
+                raise ValueError("This class no longer exists.")
+            count = db.execute("SELECT COUNT(*) FROM photos WHERE lecture=?", (lecture_id,)).fetchone()[0]
+        remaining = MAX_PHOTOS_PER_LECTURE - int(count)
+        if len(paths) > remaining:
+            if remaining <= 0:
+                raise ValueError(f"This class already has the maximum of {MAX_PHOTOS_PER_LECTURE} photos.")
+            noun = "photo" if remaining == 1 else "photos"
+            raise ValueError(f"A class can hold up to {MAX_PHOTOS_PER_LECTURE} photos. You can add {remaining} more {noun}.")
+
+        prepared: list[tuple[str, str, str, Path]] = []
+        try:
+            for source in paths:
+                photo_id = uuid4().hex
+                filename = f"{photo_id}.jpg"
+                target = self.directory / filename
+                digest = save_normalized_jpeg(Path(source), target)
+                prepared.append((photo_id, filename, digest, target))
+
+            now = datetime.now(timezone.utc).isoformat()
+            with self._write_transaction() as db:
+                exists = db.execute("SELECT 1 FROM lectures WHERE id=?", (lecture_id,)).fetchone()
+                if not exists:
+                    raise ValueError("This class no longer exists.")
+                row = db.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(MAX(position), -1) AS max_pos FROM photos WHERE lecture=?",
+                    (lecture_id,),
+                ).fetchone()
+                if int(row["cnt"]) + len(prepared) > MAX_PHOTOS_PER_LECTURE:
+                    raise ValueError(f"A class can hold up to {MAX_PHOTOS_PER_LECTURE} photos.")
+                position = int(row["max_pos"]) + 1
+                for photo_id, filename, digest, _ in prepared:
+                    db.execute(
+                        "INSERT INTO photos(id, lecture, filename, sha256, position, added_at) VALUES(?,?,?,?,?,?)",
+                        (photo_id, lecture_id, filename, digest, position, now),
+                    )
+                    position += 1
+                # Record format 3 only once a library holds at least one note photo.
+                db.execute(
+                    "UPDATE library_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
+                    "WHERE key = 'data_format'",
+                    (DATA_FORMAT,),
+                )
+        except BaseException:
+            for _, _, _, target in prepared:
+                target.unlink(missing_ok=True)
+            raise
+        return self.photos(lecture_id)
+
+    def delete_photo(self, lecture_id: int, photo_id: str) -> dict:
+        if isinstance(lecture_id, bool) or not isinstance(lecture_id, int) or lecture_id <= 0:
+            raise ValueError("Invalid class identifier.")
+        if not is_safe_photo_id(photo_id):
+            raise ValueError("Invalid photo identifier.")
+
+        filename_to_clean: str | None = None
+        cleanup_status = "none"
+        cleanup_error: str | None = None
+        now = datetime.now(timezone.utc).isoformat()
+
+        with self._write_transaction() as db:
+            row = db.execute(
+                "SELECT id, filename FROM photos WHERE id=? AND lecture=?",
+                (photo_id, lecture_id),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found", "photo_id": photo_id, "lecture_id": lecture_id}
+            filename = row["filename"]
+            other_ref = db.execute(
+                "SELECT 1 FROM photos WHERE filename=? AND id!=?",
+                (filename, photo_id),
+            ).fetchone()
+            if other_ref is not None:
+                cleanup_status = "refused"
+                cleanup_error = "Photo file is referenced by another class; file kept."
+            elif not is_safe_photo_name(filename):
+                cleanup_status = "refused"
+                cleanup_error = "Photo file did not pass ownership checks; file kept."
+            else:
+                db.execute(
+                    "INSERT OR IGNORE INTO pending_photo_cleanup(filename, lecture_id, created_at) "
+                    "VALUES(?, ?, ?)",
+                    (filename, lecture_id, now),
+                )
+                filename_to_clean = filename
+            db.execute("DELETE FROM photos WHERE id=? AND lecture=?", (photo_id, lecture_id))
+
+        if filename_to_clean is not None:
+            cleanup_status, cleanup_error = self._validate_and_unlink_photo(filename_to_clean)
+            if cleanup_status in ("deleted", "absent"):
+                self._clear_photo_cleanup_record(filename_to_clean)
+
+        return {
+            "status": "deleted",
+            "photo_id": photo_id,
+            "lecture_id": lecture_id,
+            "cleanup_status": cleanup_status,
+            "cleanup_error": cleanup_error,
+        }
 
     def search(self, query: str):
         # (word or quoted text, may be partial). Every term is quoted, so input never acts as an FTS operator;

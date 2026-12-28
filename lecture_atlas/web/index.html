@@ -48,6 +48,7 @@
           </div>
           <h1></h1>
           <div id="meta"></div>
+          <div id="photo-strip" class="photo-strip" aria-label="Note photos" hidden></div>
           <div class="heading-actions">
             <button type="button" id="rename-class" class="secondary-ghost" hidden>Edit class…</button>
             <button type="button" id="delete-class" class="danger-ghost" hidden>Delete class…</button>
@@ -127,6 +128,33 @@
     <div class="actions">
       <button type="button" id="cancel-delete">Cancel</button>
       <button type="button" id="confirm-delete" class="danger">Delete class</button>
+    </div>
+  </dialog>
+
+  <dialog id="photo-dialog" class="wide photo-dialog" aria-labelledby="photo-dialog-title">
+    <div class="photo-dialog-head">
+      <h1 id="photo-dialog-title"></h1>
+      <div class="photo-dialog-nav">
+        <button type="button" id="photo-prev" aria-label="Previous photo">Previous</button>
+        <button type="button" id="photo-next" aria-label="Next photo">Next</button>
+      </div>
+    </div>
+    <figure class="photo-stage">
+      <img id="photo-large" alt="">
+    </figure>
+    <div class="photo-dialog-foot">
+      <button type="button" id="remove-photo" class="danger-ghost">Remove photo…</button>
+      <button type="button" id="close-photo" class="primary">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="delete-photo-dialog" aria-labelledby="delete-photo-title" aria-describedby="delete-photo-desc">
+    <h1 id="delete-photo-title"></h1>
+    <p id="delete-photo-desc" class="delete-desc">This removes the copy saved in Lecture Atlas. Your original file stays untouched.</p>
+    <p id="delete-photo-feedback" class="dialog-feedback" role="status" hidden></p>
+    <div class="actions">
+      <button type="button" id="cancel-delete-photo">Cancel</button>
+      <button type="button" id="confirm-delete-photo" class="danger">Remove photo</button>
     </div>
   </dialog>
 

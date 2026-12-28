@@ -44,6 +44,7 @@ from .intake import AUDIO, TRANSCRIPTS
 from .library import Library
 from .local_cli import ClaudeCodeClient, CodexClient
 from .mapper import prepare_consent_preview, refresh_account_models, run_mapping
+from .photos import PHOTO_EXTENSIONS, is_safe_photo_id
 from .providers import (
     CLAUDE_PLAN_MODELS,
     CLAUDE_RATES,
@@ -275,6 +276,7 @@ class Desktop:
         self.notes_busy = False
         self.delete_busy = False
         self.rename_busy = False
+        self.photo_busy = False
         self._notes_cancel = Event()
         self._map_cancel = Event()
         self.login_busy = False
@@ -356,6 +358,30 @@ class Desktop:
         try:
             if chooser.run() == Gtk.ResponseType.OK and chooser.get_filename():
                 return Path(chooser.get_filename())
+        finally:
+            chooser.destroy()
+
+    def choose_photos(self) -> list[Path]:
+        chooser = Gtk.FileChooserDialog(
+            title="Add note photos", transient_for=self.window, action=Gtk.FileChooserAction.OPEN
+        )
+        chooser.set_select_multiple(True)
+        chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add photos", Gtk.ResponseType.OK)
+        chooser.set_default_response(Gtk.ResponseType.OK)
+        images = Gtk.FileFilter()
+        images.set_name("Photos · JPEG, PNG, WebP, HEIC")
+        for suffix in PHOTO_EXTENSIONS:
+            images.add_pattern("*" + suffix)
+            images.add_pattern("*" + suffix.upper())
+        chooser.add_filter(images)
+        all_files = Gtk.FileFilter()
+        all_files.set_name("All files")
+        all_files.add_pattern("*")
+        chooser.add_filter(all_files)
+        try:
+            if chooser.run() == Gtk.ResponseType.OK:
+                return [Path(p) for p in chooser.get_filenames()]
+            return []
         finally:
             chooser.destroy()
 
@@ -456,6 +482,10 @@ class Desktop:
             self._handle_delete_lecture(message)
         elif action == "rename_lecture":
             self._handle_rename_lecture(message)
+        elif action == "add_photos":
+            self._handle_add_photos(message)
+        elif action == "delete_photo":
+            self._handle_delete_photo(message)
         elif action == "accounts_state":
             self.notify("accounts", self.accounts_payload())
             self.notify(
@@ -784,6 +814,66 @@ class Desktop:
                     request_id=req_id,
                     status="stale",
                 )
+
+        self._start_critical_thread(_worker)
+
+    def _idle_finish_photo(self, event, value=None, **details):
+        def _deliver():
+            self.photo_busy = False
+            self.notify(event, value, **details)
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def _handle_add_photos(self, message: dict):
+        raw_id = message.get("lecture")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            self.notify("photo_error", "Invalid class identifier.", lecture=raw_id)
+            return
+        if self.photo_busy or self.delete_busy or self.rename_busy or self.job:
+            self.notify("photo_error", "Wait for the current operation to finish before adding photos.", lecture=raw_id)
+            return
+        paths = self.choose_photos()
+        if not paths:
+            return
+        self.photo_busy = True
+
+        def _worker():
+            try:
+                photos = self.library.add_photos(raw_id, paths)
+            except (ValueError, OSError, sqlite3.Error) as error:
+                self._idle_finish_photo("photo_error", scrub_secrets(str(error)), lecture=raw_id)
+                return
+            self._idle_finish_photo("photos_updated", photos, lecture=raw_id, added=len(paths))
+
+        self._start_critical_thread(_worker)
+
+    def _handle_delete_photo(self, message: dict):
+        raw_id = message.get("lecture")
+        photo_id = message.get("photo_id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0 or not is_safe_photo_id(photo_id):
+            self.notify("photo_error", "Invalid photo identifier.", lecture=raw_id)
+            return
+        if self.photo_busy or self.delete_busy or self.rename_busy:
+            self.notify("photo_error", "Wait for the current operation to finish before removing a photo.", lecture=raw_id)
+            return
+        self.photo_busy = True
+
+        def _worker():
+            try:
+                result = self.library.delete_photo(raw_id, photo_id)
+                photos = self.library.photos(raw_id)
+            except (ValueError, OSError, sqlite3.Error) as error:
+                self._idle_finish_photo("photo_error", scrub_secrets(str(error)), lecture=raw_id)
+                return
+            self._idle_finish_photo(
+                "photos_updated",
+                photos,
+                lecture=raw_id,
+                removed=photo_id,
+                cleanup_status=result.get("cleanup_status"),
+                cleanup_error=result.get("cleanup_error"),
+            )
 
         self._start_critical_thread(_worker)
 
