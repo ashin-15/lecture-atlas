@@ -229,12 +229,15 @@ IMAGES_DRIVER = PRELUDE + """
     await note('error_after_cancel', row().error);
     await add(1, 'the first image');
     await note('create_text_only', {...row(), note: textNote()});
-    await remove(0, 0);
     confirm();
     $('#approve-notes').click();
     await note('add_disabled_while_writing', $('#notes-add-images').disabled);
     await wait(() => !notesConsentDialog.open && currentNotes, 'the saved notes');
 
+    update();
+    await wait(shown, 'the populated Update preview');
+    await remove(0, 0);
+    $('#cancel-notes-consent').click();
     update();
     await wait(shown, 'the empty Update preview');
     await note('update_empty', row());
