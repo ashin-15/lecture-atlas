@@ -10,9 +10,16 @@ approved.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Breaking
+
+- Once a library holds a note photo, earlier versions refuse to open it, and the installer blocks rolling back to them. Removing the photo later does not lower the library's format, so the block stays. Back up the library before you add the first photo.
+
 ### Added
 
 - Keep up to 20 note photos with each lecture (turned upright, capped at 2,000 px, without location data) and choose which ones to send as context when creating study notes with Claude Code or Codex.
+- Sending note photos to Claude Code or Codex has not yet been confirmed with the live services. The checks so far used stand-ins.
 - Add images from the Create study notes and Update notes dialogs without leaving them.
 
 ### Changed
@@ -29,6 +36,21 @@ approved.
 ### Removed
 
 - The "Local audio · cloud notes" badge in the top bar.
+
+### Installation
+
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS, checks its sha256, and runs it without a GitHub sign-in:
+
+```sh
+( set -eu
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+curl -qfsS --proto '=https' --max-time 120 \
+  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
+echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
+/usr/bin/python3 -I install.py )
+```
 
 ## [0.3.1] - 2026-12-26
 
