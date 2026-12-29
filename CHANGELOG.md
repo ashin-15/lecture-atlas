@@ -13,6 +13,7 @@ approved.
 ### Added
 
 - Keep up to 20 note photos with each lecture (turned upright, capped at 2,000 px, without location data) and choose which ones to send as context when creating study notes with Claude Code or Codex.
+- Add images from the Create study notes and Update notes dialogs without leaving them.
 
 ### Changed
 

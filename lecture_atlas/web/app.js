@@ -2151,6 +2151,7 @@ function capValue(selector) {
 function updateNotesApproveButton() {
   const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && activeNotesRequest == null);
   $('#approve-notes').disabled = !ready || !$('#confirm-notes-sharing').checked;
+  $('#notes-add-images').disabled = activeNotesRequest != null;
 }
 
 const PHOTO_PROVIDERS = ['claude_code', 'codex'];
@@ -2163,35 +2164,29 @@ function selectedNotesPhotoIds(acct = selectedAccount()) {
 
 let notesPickerKey = '';
 
+// Adding only saves to the lecture, so every account gets it; ticks exist only where photos can be sent.
 function renderNotesPhotoPicker(acct) {
-  const section = $('#notes-photo-section');
   const picks = $('#notes-photo-picks');
   const allBtn = $('#notes-photos-all');
+  const addBtn = $('#notes-add-images');
+  const limit = $('#notes-photo-limit');
   const note = $('#notes-photo-note');
-  if (!section || !picks) return;
-  const hasPhotos = Boolean(chapter && currentPhotos.length);
-  if (!hasPhotos || !acct) {
-    section.hidden = true;
-    picks.replaceChildren();
-    notesPickerKey = '';
-    return;
-  }
-  section.hidden = false;
-  const canSendPhotos = PHOTO_PROVIDERS.includes(acct.provider);
+  const canSendPhotos = Boolean(acct && PHOTO_PROVIDERS.includes(acct.provider));
+  const full = currentPhotos.length >= MAX_PHOTOS_PER_LECTURE;
+  const addHadFocus = document.activeElement === addBtn;
+  addBtn.hidden = full;
+  limit.hidden = !full;
+  limit.textContent = `${currentPhotos.length} / ${MAX_PHOTOS_PER_LECTURE} photos`;
+  allBtn.hidden = !canSendPhotos || !currentPhotos.length;
+  allBtn.textContent = selectedNotesPhotoIds(acct).length === currentPhotos.length ? 'Clear all' : 'Include all';
   if (!canSendPhotos) {
-    allBtn.hidden = true;
-    picks.hidden = true;
-    picks.replaceChildren();
-    notesPickerKey = '';
-    note.textContent = 'This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include photos.';
-    return;
+    note.textContent = 'Images stay with the lecture. This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include them.';
+  } else if (!currentPhotos.length) {
+    note.textContent = 'Images stay with the lecture, even if you cancel. Tick the ones you want to send.';
+  } else {
+    note.textContent = 'Hiding emails, phones and names works on text only. A ticked photo is sent exactly as you see it. Select a photo to view it full size.';
   }
-  picks.hidden = false;
-  allBtn.hidden = false;
-  const selectedCount = selectedNotesPhotoIds(acct).length;
-  allBtn.textContent = selectedCount === currentPhotos.length ? 'Clear all' : 'Include all';
-  note.textContent = 'Hiding emails, phones and names works on text only. A ticked photo is sent exactly as you see it. Select a photo to view it full size.';
-  const nextKey = currentPhotos.map(p => p.id).join(',');
+  const nextKey = `${canSendPhotos}:${currentPhotos.map(p => p.id).join(',')}`;
   if (notesPickerKey === nextKey) {
     picks.querySelectorAll('input[type="checkbox"]').forEach(box => {
       box.checked = notesSelectedPhotoIds.has(box.dataset.photoId);
@@ -2221,10 +2216,13 @@ function renderNotesPhotoPicker(acct) {
       requestNotesPreview();
     };
     label.append(box, element('span', `Send photo ${index + 1}`));
-    card.append(viewBtn, label);
+    card.append(viewBtn);
+    if (canSendPhotos) card.append(label);
     return card;
   });
   picks.replaceChildren(...cards);
+  // The last free slot hides the button that had focus.
+  if (full && addHadFocus) picks.querySelector('button').focus();
 }
 
 // A held first reply means the same approval sends only request 2.
@@ -2310,9 +2308,16 @@ function openNotesConsentDialog() {
   $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
   $('#notes-progress-bar').hidden = true;
+  dialogFeedback('#notes-photo-feedback', '');
   requestNotesPreview();
   notesConsentDialog.showModal();
 }
+
+$('#notes-add-images').onclick = () => {
+  if (!chapter || isClassChangeBusy()) return;
+  dialogFeedback('#notes-photo-feedback', '');
+  send({ action: 'add_photos', lecture: chapter.id });
+};
 
 $('#notes-photos-all').onclick = () => {
   const acct = selectedAccount();
@@ -3124,9 +3129,13 @@ window.receive = message => {
       currentPhotos = message.value;
       renderPhotoStrip();
       if (currentNotes) renderStudyNotes();
+      if (message.removed) notesSelectedPhotoIds.delete(message.removed);
+      // A new preview clears the sharing confirmation, so approval never outlives the photos it was shown with.
+      if (notesConsentDialog.open) {
+        dialogFeedback('#notes-photo-feedback', '');
+        requestNotesPreview();
+      }
       if (message.removed) {
-        notesSelectedPhotoIds.delete(message.removed);
-        if (notesConsentDialog.open) requestNotesPreview();
         if (deletePhotoDialog.open) deletePhotoDialog.close();
         pendingDeletePhoto = null;
         if (photoDialog.open && openPhotoId === message.removed) {
@@ -3140,7 +3149,9 @@ window.receive = message => {
         } else {
           notice('Removed note photo from this lecture.');
         }
-        restoreFocusTo('photo-add-btn', 'rename-class');
+        // The title strip is inert behind the notes dialog.
+        if (notesConsentDialog.open) restoreFocusTo('notes-add-images', 'notes-photos-all');
+        else restoreFocusTo('photo-add-btn', 'rename-class');
       } else if (message.added) {
         const noun = message.added === 1 ? 'photo' : 'photos';
         notice(`Added ${message.added} note ${noun}.`);
@@ -3152,6 +3163,8 @@ window.receive = message => {
       $('#confirm-delete-photo').disabled = false;
       $('#confirm-delete-photo').textContent = 'Remove photo';
       dialogFeedback('#delete-photo-feedback', message.value || 'Could not update photos.', true);
+    } else if (notesConsentDialog.open && message.lecture === chapter?.id) {
+      dialogFeedback('#notes-photo-feedback', message.value || 'Could not update photos.', true);
     } else {
       notice(message.value || 'Could not update photos.', true);
     }

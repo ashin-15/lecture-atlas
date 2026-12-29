@@ -374,8 +374,12 @@ button.photo-add:hover:not(:disabled) { border-color: var(--accent); color: var(
 
 /* Note photo picker in the study-notes approval dialog */
 .notes-photo-section { margin: 12px 0; display: grid; gap: 8px; }
-.notes-photo-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.notes-photo-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; }
+.notes-photo-head strong { margin-right: auto; }
 .notes-photo-head button { padding: 4px 10px; font-size: 12.5px; }
+#notes-add-images { border: 1px dashed #32435c; }
+#notes-add-images:hover:not(:disabled) { border-color: var(--accent); }
+.notes-photo-section .dialog-feedback { margin: 0; }
 .notes-photo-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
 .notes-photo-pick { display: grid; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); font-size: 12.5px; color: var(--body); }
 .notes-photo-pick:has(input:checked) { border-color: var(--accent); }
@@ -394,3 +398,4 @@ dialog.photo-dialog { width: min(920px, 95vw); }
 #photo-large { display: block; max-width: 100%; max-height: 68vh; width: auto; height: auto; object-fit: contain; }
 .photo-dialog-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; }
 #delete-photo-dialog .actions { flex-wrap: wrap; }
+.notes-photo-picks:empty { display: none; }

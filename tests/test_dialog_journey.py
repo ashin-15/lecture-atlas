@@ -5,7 +5,11 @@ nothing, the cap's label and field sit on their own line below the redaction fie
 after a failed second request a retry with the identical approval sends only that one and the dialog says so
 (requested),
 the AI accounts window shows cost and privacy before an account connects and keeps a typed key and focus when an
-account update redraws it (requested with the simpler window), and each selected provider's route can finish. Everything is synthetic and every provider is a disposable
+account update redraws it (requested with the simpler window), and each selected provider's route can finish.
+Both Create study notes and Update notes have a row that adds images (requested: "when I am clicking on update
+or create notes there should be a section or row to add images as context"), and the approved plan for it: every
+account can add, new images start unticked and clear the sharing confirmation, errors and the 20-photo limit show
+in the dialog. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
 
@@ -21,6 +25,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import synthetic_notes as sn
 import test_cloud_notes as cloud
+from test_use_photos import _write_png
 
 import lecture_atlas.server as srv
 from lecture_atlas.__main__ import Desktop
@@ -38,7 +44,7 @@ from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 
 JOURNEY_ACTIONS = {
     "accounts_state", "connect_claude", "preview_sample_test", "run_sample_test", "preview_notes_consent",
-    "run_study_notes", "select_account", "toggle_checklist", "last_read",
+    "run_study_notes", "select_account", "toggle_checklist", "last_read", "add_photos", "delete_photo",
 }
 
 # WebKit delivers page messages, and GLib delivers events, one at a time and in order. Overlapping requests here
@@ -58,7 +64,7 @@ window.webkit = {messageHandlers: {library: {postMessage(text) {
 """
 
 # The page script is one classic script, so the driver sees the same top-level names the app does.
-DRIVER = """
+PRELUDE = """
 ;(async () => {
   const wait = async (check, what) => {
     for (let i = 0; i < 400; i++) {
@@ -70,6 +76,9 @@ DRIVER = """
   const expect = (ok, what) => { if (!ok) throw new Error('expected ' + what); };
   const note = (name, value) => fetch('__log', {method: 'POST', body: JSON.stringify({name, value})});
   const type = (input, value) => { input.value = value; input.dispatchEvent(new Event('input', {bubbles: true})); };
+"""
+
+DRIVER = PRELUDE + """
   const previewShown = () => !$('#notes-consent-preview').textContent.startsWith('Loading') && notesPreview;
   const reopenConsent = async () => {
     $('#open-mapper').click();
@@ -165,6 +174,83 @@ DRIVER = """
 """
 
 
+IMAGES_DRIVER = PRELUDE + """
+  const shown = () => notesConsentDialog.open && notesPreview && !$('#notes-consent-preview').textContent.startsWith('Loading');
+  const visible = selector => $(selector).getClientRects().length > 0;
+  const thumbs = () => [...document.querySelectorAll('.notes-photo-pick')];
+  const ticks = () => [...document.querySelectorAll('.notes-photo-pick input')].map(box => box.checked);
+  const confirm = () => { $('#confirm-notes-sharing').checked = true; $('#confirm-notes-sharing').dispatchEvent(new Event('change')); };
+  const row = () => ({add: visible('#notes-add-images'), all: visible('#notes-photos-all'), thumbs: thumbs().length,
+    ticks: ticks(), confirmed: $('#confirm-notes-sharing').checked, approvable: !$('#approve-notes').disabled,
+    error: visible('#notes-photo-feedback') ? $('#notes-photo-feedback').textContent : '',
+    limit: visible('#notes-photo-limit') ? $('#notes-photo-limit').textContent : ''});
+  // The stand-in chooser answers in the order the test queued its choices.
+  const add = async (count, what) => {
+    $('#notes-add-images').focus();
+    $('#notes-add-images').click();
+    await wait(() => thumbs().length === count && shown(), what);
+  };
+  try {
+    await wait(() => !$('#open-accounts').disabled && chapter, 'the library');
+    await openChapter(%(lecture)d);
+    await wait(() => chapter && chapter.id === %(lecture)d && $('#create-notes-btn'), 'the lecture without notes');
+
+    $('#create-notes-btn').click();
+    await wait(shown, 'the Create preview');
+    await note('create_empty', row());
+    confirm();
+    $('#notes-add-images').click();  // the chooser is cancelled
+    $('#notes-add-images').click();  // a file that is not an image
+    await wait(() => visible('#notes-photo-feedback'), 'the import error');
+    await note('after_cancel_and_error', row());
+    await add(1, 'the first image');
+    await note('create_text_only', row());
+    confirm();
+    $('#approve-notes').click();
+    await note('add_disabled_while_writing', $('#notes-add-images').disabled);
+    await wait(() => !notesConsentDialog.open && currentNotes, 'the saved notes');
+
+    $('#open-accounts').click();
+    await wait(() => document.querySelector('[data-key="pick:codex"]'), 'both accounts');
+    document.querySelector('[data-key="pick:codex"]').click();
+    await wait(() => accountState.selected_id === 'codex', 'the Codex selection');
+    $('#close-accounts').click();
+
+    const update = () => [...document.querySelectorAll('#study-notes button')].find(b => b.textContent === 'Update notes').click();
+    update();
+    await wait(shown, 'the Update preview');
+    await note('update_populated', row());
+    document.querySelector('.notes-photo-pick input').click();
+    $('#nred-emails').click();
+    await wait(shown, 'the preview with one tick');
+    confirm();
+    await add(2, 'the second image');
+    await note('after_adding', {...row(), emails: $('#nred-emails').checked});
+
+    await add(20, 'a full lecture');
+    await note('full', {...row(), focus_in_dialog: notesConsentDialog.contains(document.activeElement) && document.activeElement !== notesConsentDialog});
+
+    document.querySelectorAll('.notes-photo-view')[1].click();
+    await wait(() => photoDialog.open, 'the full-size view');
+    $('#remove-photo').click();
+    $('#confirm-delete-photo').click();
+    await wait(() => !photoDialog.open && thumbs().length === 19 && shown(), 'the removal');
+    await new Promise(r => setTimeout(r, 200));  // dialog close events arrive after the dialogs close
+    await note('after_removal', {...row(), focus: document.activeElement.id});
+
+    $('#cancel-notes-consent').click();
+    update();
+    await wait(shown, 'the reopened preview');
+    await note('reopened', row());
+    await note('finished', true);
+  } catch (error) {
+    await note('failed', String(error && error.message || error));
+  }
+  await fetch('__done', {method: 'POST', body: ''});
+})();
+"""
+
+
 class FakeResult:
     def __init__(self, text):
         self.text = text
@@ -178,55 +264,21 @@ class FakeResult:
 
 @unittest.skipUnless(shutil.which("chromium"), "needs a Chromium browser")
 class AccountAndConsentDialogJourney(unittest.TestCase):
-    def test_cap_edits_reach_the_app_and_each_selected_provider_finishes(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        library = Library(root / "lib")
-        lecture_id, passages = sn.build_lecture(library)
-        full = sn.full_reply(passages)
-        unusable = [{"title": "Partial"}]
-
-        def reply(body):
-            answer = full(body)
-            # Only the lecture's first answer to request 2 fails.
-            return unusable.pop() if "main_topic" not in answer and unusable else answer
-
-        marker = passages[0]["text"]
-        lecture_words = passages[1]["text"]
-
-        vault = AccountVault(root / "vault", store=MemoryStore())
-        vault.upsert_account(
-            AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
-                        billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
-                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
-            {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
-             "scope": REQUIRED_CHATGPT_SCOPE},
-            select=False,
-        )
-
-        def pick(lecture_reply, sample_reply):
-            return lambda body: (lecture_reply if lecture_words in json.dumps(body) else sample_reply)(body)
-
-        sample = cloud.SampleTestTests.sample_reply(None)
-
+    def _desktop(self, library, vault):
+        """The app's own handlers without a window; what they would show the page is queued."""
         events: deque = deque()
-        sent: list[dict] = []
-        logged: dict = {}
-        finished = threading.Event()
         desktop = object.__new__(Desktop)
         for name, value in dict(
             library=library, vault=vault, pending=None, job=None, import_thread=None, map_busy=False, notes_busy=False,
-            delete_busy=False, rename_busy=False, login_busy=False, disconnect_busy=False, _closing=False,
-            _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={},
-            first_replies={},
-            _critical_threads=set(),
+            delete_busy=False, rename_busy=False, photo_busy=False, login_busy=False, disconnect_busy=False,
+            _closing=False, _signin_seq=0, _pending_signin=None, selection_epoch=0, _disconnect_epochs={},
+            first_replies={}, _critical_threads=set(),
         ).items():
             setattr(desktop, name, value)
         desktop._notes_cancel = threading.Event()
         desktop._map_cancel = threading.Event()
         desktop._signin_lock = threading.Lock()
         desktop._critical_lock = threading.Lock()
-        from concurrent.futures import ThreadPoolExecutor
-
         desktop._account_executor = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(desktop._account_executor.shutdown, wait=True)
         desktop.notify = lambda event, value=None, **details: events.append(dict(event=event, value=value, **details))
@@ -234,6 +286,13 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         # Read when delivered, as the app does on its main thread, so a slower thread cannot queue an old list last.
         desktop._idle_notify_accounts = lambda: events.append(lambda: dict(event="accounts", value=desktop.accounts_payload()))
         desktop.view = mock.Mock()
+        return desktop, events
+
+    def _run_page(self, root, library, desktop, events, driver):
+        """Serve the real page with the driver appended, run it in Chromium and return what it sent and noted."""
+        sent: list[dict] = []
+        logged: dict = {}
+        finished = threading.Event()
 
         class Bridge(srv.Handler):
             def route(self):
@@ -272,13 +331,9 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
 
         web = root / "web"
         shutil.copytree(srv.WEB, web)
-        (web / "app.js").write_text(BRIDGE_STUB + (web / "app.js").read_text() + DRIVER % {"key": json.dumps(cloud.CLAUDE_KEY), "lecture": lecture_id})
+        (web / "app.js").write_text(BRIDGE_STUB + (web / "app.js").read_text() + driver)
 
-        with cloud.StandIn(claude_reply=pick(reply, sample), claude_events=None) as claude, \
-                cloud.StandIn(chatgpt_reply=pick(reply, sample)) as gpt, \
-                mock.patch.object(srv, "WEB", web), mock.patch.object(srv, "Handler", Bridge), \
-                mock.patch.object(Desktop, "claude_base_url", claude.base), \
-                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)), \
+        with mock.patch.object(srv, "WEB", web), mock.patch.object(srv, "Handler", Bridge), \
                 srv.serve(library) as url:
             desktop.url = url
             desktop.view.get_uri.return_value = url
@@ -306,6 +361,110 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                 browser.wait()
             for thread in list(desktop._critical_threads):
                 thread.join(10)
+        return sent, logged
+
+    def test_both_notes_dialogs_add_images_and_share_only_new_ticks(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        library = Library(root / "lib")
+        lecture_id, passages = sn.build_lecture(library)
+        pictures = [_write_png(root / f"board{n}.png", 0x114488FF + n * 0x100) for n in range(20)]
+        broken = root / "broken.png"
+        broken.write_bytes(b"not an image")
+
+        vault = AccountVault(root / "vault", store=MemoryStore())
+        vault.upsert_account(
+            AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
+                        billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
+                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
+            {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
+             "scope": REQUIRED_CHATGPT_SCOPE},
+            select=True,
+        )
+        # Previews only: nothing runs Codex here.
+        vault.upsert_account(AccountMeta(id="codex", provider="codex", label="Codex", status="connected",
+                                         billing_note="Plan allowance", model="synthetic-codex"))
+
+        desktop, events = self._desktop(library, vault)
+        choices = [[], [broken], pictures[:1], pictures[1:2], pictures[2:]]
+        desktop.choose_photos = lambda: choices.pop(0)
+
+        def finish_photo(event, value=None, **details):
+            desktop.photo_busy = False
+            desktop.notify(event, value, **details)
+
+        desktop._idle_finish_photo = finish_photo
+
+        with cloud.StandIn(chatgpt_reply=sn.full_reply(passages)) as gpt, \
+                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)):
+            sent, logged = self._run_page(root, library, desktop, events, IMAGES_DRIVER % {"lecture": lecture_id})
+
+            self.assertNotIn("failed", logged, logged.get("failed"))
+            self.assertIs(logged.get("finished"), True)
+            empty = {"add": True, "all": False, "thumbs": 0, "ticks": [], "confirmed": False, "approvable": False,
+                     "error": "", "limit": ""}
+            self.assertEqual(logged["create_empty"], empty)
+            refused = logged["after_cancel_and_error"]
+            self.assertIn("broken.png", refused.pop("error"))
+            self.assertEqual(refused, {"add": True, "all": False, "thumbs": 0, "ticks": [], "confirmed": True,
+                                       "approvable": True, "limit": ""})
+            self.assertEqual(logged["create_text_only"], {**empty, "thumbs": 1})
+            self.assertIs(logged["add_disabled_while_writing"], True)
+            self.assertEqual(logged["update_populated"], {**empty, "all": True, "thumbs": 1, "ticks": [False]})
+            self.assertEqual(logged["after_adding"],
+                             {**empty, "all": True, "thumbs": 2, "ticks": [True, False], "emails": False})
+            self.assertEqual(logged["full"], {**empty, "add": False, "all": True, "thumbs": 20,
+                                              "ticks": [True] + [False] * 19, "limit": "20 / 20 photos",
+                                              "focus_in_dialog": True})
+            self.assertEqual(logged["after_removal"], {**empty, "all": True, "thumbs": 19,
+                                                       "ticks": [True] + [False] * 18, "focus": "notes-add-images"})
+            self.assertEqual(logged["reopened"], {**empty, "all": True, "thumbs": 19, "ticks": [False] * 19})
+
+            first = library.photos(lecture_id)[0]["id"]
+            ticked = [m["photo_ids"] for m in sent if m["action"] == "preview_notes_consent" and m["photo_ids"]]
+            # After the tick, the redaction change, and each later addition and removal.
+            self.assertEqual(ticked, [[first]] * 5)
+            self.assertEqual([m["photo_ids"] for m in sent if m["action"] == "run_study_notes"], [[]])
+            self.assertEqual(len(gpt.sends()), 2)
+            self.assertNotIn("image", json.dumps([r["body"]["input"] for r in gpt.sends()]))
+
+    def test_cap_edits_reach_the_app_and_each_selected_provider_finishes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        library = Library(root / "lib")
+        lecture_id, passages = sn.build_lecture(library)
+        full = sn.full_reply(passages)
+        unusable = [{"title": "Partial"}]
+
+        def reply(body):
+            answer = full(body)
+            # Only the lecture's first answer to request 2 fails.
+            return unusable.pop() if "main_topic" not in answer and unusable else answer
+
+        marker = passages[0]["text"]
+        lecture_words = passages[1]["text"]
+
+        vault = AccountVault(root / "vault", store=MemoryStore())
+        vault.upsert_account(
+            AccountMeta(id="chatgpt_plan", provider="chatgpt_plan", label="ChatGPT plan", status="connected",
+                        billing_note="Plan allowance", scopes=(REQUIRED_CHATGPT_SCOPE,), available_models=("synthetic-gpt",),
+                        model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
+            {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
+             "scope": REQUIRED_CHATGPT_SCOPE},
+            select=False,
+        )
+
+        def pick(lecture_reply, sample_reply):
+            return lambda body: (lecture_reply if lecture_words in json.dumps(body) else sample_reply)(body)
+
+        sample = cloud.SampleTestTests.sample_reply(None)
+
+        desktop, events = self._desktop(library, vault)
+        with cloud.StandIn(claude_reply=pick(reply, sample), claude_events=None) as claude, \
+                cloud.StandIn(chatgpt_reply=pick(reply, sample)) as gpt, \
+                mock.patch.object(Desktop, "claude_base_url", claude.base), \
+                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)):
+            sent, logged = self._run_page(
+                root, library, desktop, events, DRIVER % {"key": json.dumps(cloud.CLAUDE_KEY), "lecture": lecture_id}
+            )
 
             self.assertNotIn("failed", logged, logged.get("failed"))
             self.assertIs(logged.get("finished"), True)
