@@ -184,6 +184,23 @@ IMAGES_DRIVER = PRELUDE + """
     ticks: ticks(), confirmed: $('#confirm-notes-sharing').checked, approvable: !$('#approve-notes').disabled,
     error: visible('#notes-photo-feedback') ? $('#notes-photo-feedback').textContent : '',
     limit: visible('#notes-photo-limit') ? $('#notes-photo-limit').textContent : ''});
+  const textNote = () => $('#notes-photo-note').textContent;
+  const update = () => [...document.querySelectorAll('#study-notes button')].find(b => b.textContent === 'Update notes').click();
+  const pick = async id => {
+    $('#open-accounts').click();
+    await wait(() => document.querySelector(`[data-key="pick:${id}"]`), 'the account list');
+    document.querySelector(`[data-key="pick:${id}"]`).click();
+    await wait(() => accountState.selected_id === id, 'the selection of ' + id);
+    $('#close-accounts').click();
+  };
+  const remove = async (index, left) => {
+    document.querySelectorAll('.notes-photo-view')[index].click();
+    await wait(() => photoDialog.open, 'the full-size view');
+    $('#remove-photo').click();
+    $('#confirm-delete-photo').click();
+    await wait(() => !photoDialog.open && thumbs().length === left && shown(), 'the removal');
+    await new Promise(r => setTimeout(r, 200));  // dialog close events arrive after the dialogs close
+  };
   // The stand-in chooser answers in the order the test queued its choices.
   const add = async (count, what) => {
     $('#notes-add-images').focus();
@@ -196,6 +213,11 @@ IMAGES_DRIVER = PRELUDE + """
     await wait(() => chapter && chapter.id === %(lecture)d && $('#create-notes-btn'), 'the lecture without notes');
 
     $('#create-notes-btn').click();
+    await wait(() => notesConsentDialog.open, 'the dialog without an account');
+    await note('no_account', textNote());
+    $('#cancel-notes-consent').click();
+    await pick('chatgpt_plan');
+    $('#create-notes-btn').click();
     await wait(shown, 'the Create preview');
     await note('create_empty', row());
     confirm();
@@ -203,20 +225,24 @@ IMAGES_DRIVER = PRELUDE + """
     $('#notes-add-images').click();  // a file that is not an image
     await wait(() => visible('#notes-photo-feedback'), 'the import error');
     await note('after_cancel_and_error', row());
+    $('#notes-add-images').click();  // cancelled again, with the error still showing
+    await note('error_after_cancel', row().error);
     await add(1, 'the first image');
-    await note('create_text_only', row());
+    await note('create_text_only', {...row(), note: textNote()});
+    await remove(0, 0);
     confirm();
     $('#approve-notes').click();
     await note('add_disabled_while_writing', $('#notes-add-images').disabled);
     await wait(() => !notesConsentDialog.open && currentNotes, 'the saved notes');
 
-    $('#open-accounts').click();
-    await wait(() => document.querySelector('[data-key="pick:codex"]'), 'both accounts');
-    document.querySelector('[data-key="pick:codex"]').click();
-    await wait(() => accountState.selected_id === 'codex', 'the Codex selection');
-    $('#close-accounts').click();
+    update();
+    await wait(shown, 'the empty Update preview');
+    await note('update_empty', row());
+    await add(1, 'the first image from Update');
+    await note('update_first', row());
+    $('#cancel-notes-consent').click();
 
-    const update = () => [...document.querySelectorAll('#study-notes button')].find(b => b.textContent === 'Update notes').click();
+    await pick('codex');
     update();
     await wait(shown, 'the Update preview');
     await note('update_populated', row());
@@ -230,12 +256,7 @@ IMAGES_DRIVER = PRELUDE + """
     await add(20, 'a full lecture');
     await note('full', {...row(), focus_in_dialog: notesConsentDialog.contains(document.activeElement) && document.activeElement !== notesConsentDialog});
 
-    document.querySelectorAll('.notes-photo-view')[1].click();
-    await wait(() => photoDialog.open, 'the full-size view');
-    $('#remove-photo').click();
-    $('#confirm-delete-photo').click();
-    await wait(() => !photoDialog.open && thumbs().length === 19 && shown(), 'the removal');
-    await new Promise(r => setTimeout(r, 200));  // dialog close events arrive after the dialogs close
+    await remove(1, 19);
     await note('after_removal', {...row(), focus: document.activeElement.id});
 
     $('#cancel-notes-consent').click();
@@ -367,7 +388,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         library = Library(root / "lib")
         lecture_id, passages = sn.build_lecture(library)
-        pictures = [_write_png(root / f"board{n}.png", 0x114488FF + n * 0x100) for n in range(20)]
+        pictures = [_write_png(root / f"board{n}.png", 0x114488FF + n * 0x100) for n in range(21)]
         broken = root / "broken.png"
         broken.write_bytes(b"not an image")
 
@@ -378,14 +399,14 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                         model="synthetic-gpt", expires_at=time.time() + 3600, client_id="synthetic-client", models_fetched_at=time.time()),
             {"access_token": "synthetic-access-token", "refresh_token": "r", "client_id": "synthetic-client",
              "scope": REQUIRED_CHATGPT_SCOPE},
-            select=True,
+            select=False,
         )
         # Previews only: nothing runs Codex here.
         vault.upsert_account(AccountMeta(id="codex", provider="codex", label="Codex", status="connected",
                                          billing_note="Plan allowance", model="synthetic-codex"))
 
         desktop, events = self._desktop(library, vault)
-        choices = [[], [broken], pictures[:1], pictures[1:2], pictures[2:]]
+        choices = [[], [broken], [], pictures[:1], pictures[1:2], pictures[2:3], pictures[3:]]
         desktop.choose_photos = lambda: choices.pop(0)
 
         def finish_photo(event, value=None, **details):
@@ -407,7 +428,14 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertIn("broken.png", refused.pop("error"))
             self.assertEqual(refused, {"add": True, "all": False, "thumbs": 0, "ticks": [], "confirmed": True,
                                        "approvable": True, "limit": ""})
-            self.assertEqual(logged["create_text_only"], {**empty, "thumbs": 1})
+            self.assertNotIn("sends transcript text only", logged["no_account"])
+            self.assertIn("AI Accounts", logged["no_account"])
+            self.assertIn("broken.png", logged["error_after_cancel"])
+            text_only = logged["create_text_only"]
+            self.assertIn("sends transcript text only", text_only.pop("note"))
+            self.assertEqual(text_only, {**empty, "thumbs": 1})
+            self.assertEqual(logged["update_empty"], empty)
+            self.assertEqual(logged["update_first"], {**empty, "thumbs": 1})
             self.assertIs(logged["add_disabled_while_writing"], True)
             self.assertEqual(logged["update_populated"], {**empty, "all": True, "thumbs": 1, "ticks": [False]})
             self.assertEqual(logged["after_adding"],

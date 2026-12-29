@@ -2179,7 +2179,9 @@ function renderNotesPhotoPicker(acct) {
   limit.textContent = `${currentPhotos.length} / ${MAX_PHOTOS_PER_LECTURE} photos`;
   allBtn.hidden = !canSendPhotos || !currentPhotos.length;
   allBtn.textContent = selectedNotesPhotoIds(acct).length === currentPhotos.length ? 'Clear all' : 'Include all';
-  if (!canSendPhotos) {
+  if (!acct) {
+    note.textContent = 'Images stay with the lecture. Choose Claude Code or Codex in AI Accounts to include them.';
+  } else if (!canSendPhotos) {
     note.textContent = 'Images stay with the lecture. This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include them.';
   } else if (!currentPhotos.length) {
     note.textContent = 'Images stay with the lecture, even if you cancel. Tick the ones you want to send.';
@@ -2315,7 +2317,6 @@ function openNotesConsentDialog() {
 
 $('#notes-add-images').onclick = () => {
   if (!chapter || isClassChangeBusy()) return;
-  dialogFeedback('#notes-photo-feedback', '');
   send({ action: 'add_photos', lecture: chapter.id });
 };
 
