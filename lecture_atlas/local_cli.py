@@ -187,7 +187,7 @@ class ClaudeCodeClient:
         return str(plan)
 
     def write(self, preview: RedactedPreview, *, model: str, cancel_event=None, timeout: float = CLI_TIMEOUT_SECONDS) -> tuple[str, str]:
-        """Send exactly the approved text (plus ticked photos in stream-json) and return (reply text, model that replied)."""
+        """Send exactly the approved text (plus note photos in stream-json) and return (reply text, model that replied)."""
         self.plan()
         if preview.photos:
             content: list[dict] = [{"type": "text", "text": preview.outgoing_text}]
@@ -354,7 +354,7 @@ class CodexClient:
         return replies
 
     def write(self, preview: RedactedPreview, *, model: str, cancel_event=None, timeout: float = CLI_TIMEOUT_SECONDS) -> tuple[str, str]:
-        """Send exactly the approved text (plus ticked photos via --image=<file>) and return (reply text, model asked for)."""
+        """Send exactly the approved text (plus note photos via --image=<file>) and return (reply text, model asked for)."""
         with tempfile.TemporaryDirectory(prefix="lecture-atlas-codex-") as scratch:
             command = [
                 find_program("codex", self.label), "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",

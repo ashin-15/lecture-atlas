@@ -8,13 +8,15 @@ the AI accounts window shows cost and privacy before an account connects and kee
 account update redraws it (requested with the simpler window), and each selected provider's route can finish.
 Both Create study notes and Update notes have a row that adds images (requested: "when I am clicking on update
 or create notes there should be a section or row to add images as context"), and the approved plan for it: every
-account can add, new images start unticked and clear the sharing confirmation, errors and the 20-photo limit show
-in the dialog. Everything is synthetic and every provider is a disposable
+account can add, errors and the 20-photo limit show in the dialog. The request that replaced its ticks: "No need
+to tick boxes for approving" and "It should included all the images already", so every photo shown goes with the
+notes on Claude Code and Codex, and one button naming the count is the approval. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -33,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import synthetic_notes as sn
 import test_cloud_notes as cloud
-from test_use_photos import _write_png
+from test_use_photos import _write_png, install_standin_codex
 
 import lecture_atlas.server as srv
 from lecture_atlas.__main__ import Desktop
@@ -114,6 +116,8 @@ DRIVER = PRELUDE + """
     await note('default_cap', $('#notes-cap').value);
     await note('both_requests_shown', [$('#notes-consent-preview').textContent, $('#notes-second-preview').textContent]);
     const box = selector => $(selector).getBoundingClientRect();
+    document.querySelectorAll('#notes-consent-dialog details').forEach(part => { part.open = true; });
+    notesConsentDialog.scrollTop = notesConsentDialog.scrollHeight;  // the footer sits over earlier rows until then
     await note('cap_row_below_redaction', box('#notes-cap-row').top >= box('#nred-custom').bottom);
     await note('cap_field_beside_label', (() => {
       const label = document.createRange();
@@ -125,29 +129,26 @@ DRIVER = PRELUDE + """
     for (const bad of ['', '-1']) {
       type($('#notes-cap'), bad);
       await wait(() => $('#notes-feedback').classList.contains('error') && !$('#notes-feedback').hidden, 'the cap refusal');
-      $('#confirm-notes-sharing').checked = true;
-      $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
       await note('approve_disabled_for_' + JSON.stringify(bad), $('#approve-notes').disabled);
       $('#approve-notes').click();
     }
 
     type($('#notes-cap'), '2.5');
     await wait(() => previewShown(), 'the preview for the edited cap');
-    $('#confirm-notes-sharing').checked = true;
-    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
     await wait(() => !$('#approve-notes').disabled, 'the approve button');
     const retryNote = () => [!$('#notes-first-kept').hidden, $('#notes-two-requests').hidden, $('#notes-first-title').textContent];
+    const recipient = () => $('#notes-dest').textContent;
     await note('before_failure', retryNote());
     $('#approve-notes').click();
     await wait(() => !$('#notes-first-kept').hidden, 'the retry note');
     await note('after_failure', [...retryNote(), $('#notes-feedback').classList.contains('error') && !$('#notes-feedback').hidden]);
+    await wait(() => previewShown(), 'the preview for the retry');
+    await note('held_recipient', recipient());
     $('#cancel-notes-consent').click();
     await reopenConsent();
     await note('reopened', retryNote());
     type($('#notes-cap'), '2.5');
     await wait(() => previewShown(), 'the preview for the edited cap again');
-    $('#confirm-notes-sharing').checked = true;
-    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
     await wait(() => !$('#approve-notes').disabled, 'the retry button');
     $('#approve-notes').click();
     await wait(() => !notesConsentDialog.open && currentNotes && currentNotes.provider === 'claude_api', 'the Claude notes');
@@ -160,8 +161,6 @@ DRIVER = PRELUDE + """
 
     await reopenConsent();
     await note('chatgpt_cap_row_hidden', $('#notes-cap-row').hidden);
-    $('#confirm-notes-sharing').checked = true;
-    $('#confirm-notes-sharing').dispatchEvent(new Event('change'));
     await wait(() => !$('#approve-notes').disabled, 'the approve button for ChatGPT');
     $('#approve-notes').click();
     await wait(() => !notesConsentDialog.open && currentNotes.provider === 'chatgpt_plan', 'the ChatGPT notes');
@@ -177,13 +176,12 @@ DRIVER = PRELUDE + """
 IMAGES_DRIVER = PRELUDE + """
   const shown = () => notesConsentDialog.open && notesPreview && !$('#notes-consent-preview').textContent.startsWith('Loading');
   const visible = selector => $(selector).getClientRects().length > 0;
-  const thumbs = () => [...document.querySelectorAll('.notes-photo-pick')];
-  const ticks = () => [...document.querySelectorAll('.notes-photo-pick input')].map(box => box.checked);
-  const confirm = () => { $('#confirm-notes-sharing').checked = true; $('#confirm-notes-sharing').dispatchEvent(new Event('change')); };
-  const row = () => ({add: visible('#notes-add-images'), all: visible('#notes-photos-all'), thumbs: thumbs().length,
-    ticks: ticks(), confirmed: $('#confirm-notes-sharing').checked, approvable: !$('#approve-notes').disabled,
-    error: visible('#notes-photo-feedback') ? $('#notes-photo-feedback').textContent : '',
-    limit: visible('#notes-photo-limit') ? $('#notes-photo-limit').textContent : ''});
+  const thumbs = () => [...document.querySelectorAll('.notes-photo-view')];
+  const row = () => ({add: visible('#notes-add-images'), thumbs: thumbs().length, count: $('#notes-photo-count').textContent,
+    boxes: [...notesConsentDialog.querySelectorAll('#notes-photo-section input, .notes-foot input[type=checkbox]')].length,
+    button: $('#approve-notes').textContent, approvable: !$('#approve-notes').disabled, to: $('#notes-dest').textContent,
+    error: visible('#notes-photo-feedback') ? $('#notes-photo-feedback').textContent : ''});
+  const aiSteps = () => $('#include-reconstruction').checked;
   const textNote = () => $('#notes-photo-note').textContent;
   const update = () => [...document.querySelectorAll('#study-notes button')].find(b => b.textContent === 'Update notes').click();
   const pick = async id => {
@@ -214,13 +212,13 @@ IMAGES_DRIVER = PRELUDE + """
 
     $('#create-notes-btn').click();
     await wait(() => notesConsentDialog.open, 'the dialog without an account');
-    await note('no_account', textNote());
+    await note('no_account', {note: textNote(), to: $('#notes-dest').textContent, approve: visible('#approve-notes'),
+      accounts: visible('#notes-open-accounts')});
     $('#cancel-notes-consent').click();
     await pick('chatgpt_plan');
     $('#create-notes-btn').click();
     await wait(shown, 'the Create preview');
     await note('create_empty', row());
-    confirm();
     $('#notes-add-images').click();  // the chooser is cancelled
     $('#notes-add-images').click();  // a file that is not an image
     await wait(() => visible('#notes-photo-feedback'), 'the import error');
@@ -229,9 +227,10 @@ IMAGES_DRIVER = PRELUDE + """
     await note('error_after_cancel', row().error);
     await add(1, 'the first image');
     await note('create_text_only', {...row(), note: textNote()});
-    confirm();
     $('#approve-notes').click();
-    await note('add_disabled_while_writing', $('#notes-add-images').disabled);
+    await note('while_writing', {add: $('#notes-add-images').disabled, button: $('#approve-notes').textContent,
+      approvable: !$('#approve-notes').disabled, stop: visible('#cancel-notes-run'), close: $('#cancel-notes-consent').textContent,
+      recipient: visible('#notes-dest')});
     await wait(() => !notesConsentDialog.open && currentNotes, 'the saved notes');
 
     update();
@@ -249,10 +248,9 @@ IMAGES_DRIVER = PRELUDE + """
     update();
     await wait(shown, 'the Update preview');
     await note('update_populated', row());
-    document.querySelector('.notes-photo-pick input').click();
+    $('#include-reconstruction').click();
     $('#nred-emails').click();
-    await wait(shown, 'the preview with one tick');
-    confirm();
+    await wait(shown, 'the preview after redaction');
     await add(2, 'the second image');
     await note('after_adding', {...row(), emails: $('#nred-emails').checked});
 
@@ -266,6 +264,9 @@ IMAGES_DRIVER = PRELUDE + """
     update();
     await wait(shown, 'the reopened preview');
     await note('reopened', row());
+    await note('ai_steps_on_reopen', aiSteps());
+    $('#approve-notes').click();
+    await wait(() => !notesConsentDialog.open && currentNotes.provider === 'codex', 'the Codex notes');
     await note('finished', true);
   } catch (error) {
     await note('failed', String(error && error.message || error));
@@ -387,7 +388,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
                 thread.join(10)
         return sent, logged
 
-    def test_both_notes_dialogs_add_images_and_share_only_new_ticks(self):
+    def test_both_notes_dialogs_add_images_and_send_every_photo_shown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         library = Library(root / "lib")
         lecture_id, passages = sn.build_lecture(library)
@@ -404,9 +405,13 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
              "scope": REQUIRED_CHATGPT_SCOPE},
             select=False,
         )
-        # Previews only: nothing runs Codex here.
         vault.upsert_account(AccountMeta(id="codex", provider="codex", label="Codex", status="connected",
-                                         billing_note="Plan allowance", model="synthetic-codex"))
+                                         billing_note="Plan allowance", model="gpt-5-codex",
+                                         available_models=("gpt-5-codex",)))
+        capture, programs = root / "capture", root / "bin"
+        capture.mkdir()
+        programs.mkdir()
+        install_standin_codex(programs, capture, sn.topic_reply(passages), sn.notes_reply())
 
         desktop, events = self._desktop(library, vault)
         choices = [[], [broken], [], pictures[:1], pictures[1:2], pictures[2:3], pictures[3:]]
@@ -419,44 +424,57 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
         desktop._idle_finish_photo = finish_photo
 
         with cloud.StandIn(chatgpt_reply=sn.full_reply(passages)) as gpt, \
-                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)):
+                mock.patch.object(Desktop, "chatgpt_config", ChatGPTAuthConfig(api_base=gpt.base)), \
+                mock.patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"}):
             sent, logged = self._run_page(root, library, desktop, events, IMAGES_DRIVER % {"lecture": lecture_id})
 
             self.assertNotIn("failed", logged, logged.get("failed"))
             self.assertIs(logged.get("finished"), True)
-            empty = {"add": True, "all": False, "thumbs": 0, "ticks": [], "confirmed": False, "approvable": False,
-                     "error": "", "limit": ""}
-            self.assertEqual(logged["create_empty"], empty)
+            def row(count, to, button, *, approvable=True, add=True):
+                title = f"Note photos: {count}" + (" of 20" if count == 20 else "")
+                return {"add": add, "thumbs": count, "count": title, "boxes": 0, "button": button,
+                        "approvable": approvable, "to": to, "error": ""}
+
+            text_only_to = "Sends the transcript only, no photos, to OpenAI through your ChatGPT plan."
+
+            def codex_row(count, verb="Update", **more):
+                photos = "1 photo" if count == 1 else f"all {count} photos"
+                noun = "photo" if count == 1 else "photos"
+                return row(count, f"Sends the transcript and {photos} to OpenAI through Codex.",
+                           f"{verb} notes with {count} {noun}", **more)
+
+            self.assertEqual(logged["create_empty"], row(0, text_only_to, "Create notes"))
             refused = logged["after_cancel_and_error"]
             self.assertIn("broken.png", refused.pop("error"))
-            self.assertEqual(refused, {"add": True, "all": False, "thumbs": 0, "ticks": [], "confirmed": True,
-                                       "approvable": True, "limit": ""})
-            self.assertNotIn("sends transcript text only", logged["no_account"])
-            self.assertIn("AI Accounts", logged["no_account"])
+            self.assertEqual(refused, {k: v for k, v in row(0, text_only_to, "Create notes").items() if k != "error"})
+            no_account = logged["no_account"]
+            self.assertIn("continue with the transcript only", no_account["note"])
+            self.assertEqual((no_account["to"], no_account["approve"], no_account["accounts"]),
+                             ("Choose an AI account to write the notes.", False, True))
             self.assertIn("broken.png", logged["error_after_cancel"])
             text_only = logged["create_text_only"]
-            self.assertIn("sends transcript text only", text_only.pop("note"))
-            self.assertEqual(text_only, {**empty, "thumbs": 1})
-            self.assertEqual(logged["update_empty"], empty)
-            self.assertEqual(logged["update_first"], {**empty, "thumbs": 1})
-            self.assertIs(logged["add_disabled_while_writing"], True)
-            self.assertEqual(logged["update_populated"], {**empty, "all": True, "thumbs": 1, "ticks": [False]})
-            self.assertEqual(logged["after_adding"],
-                             {**empty, "all": True, "thumbs": 2, "ticks": [True, False], "emails": False})
-            self.assertEqual(logged["full"], {**empty, "add": False, "all": True, "thumbs": 20,
-                                              "ticks": [True] + [False] * 19, "limit": "20 / 20 photos",
-                                              "focus_in_dialog": True})
-            self.assertEqual(logged["after_removal"], {**empty, "all": True, "thumbs": 19,
-                                                       "ticks": [True] + [False] * 18, "focus": "notes-add-images"})
-            self.assertEqual(logged["reopened"], {**empty, "all": True, "thumbs": 19, "ticks": [False] * 19})
+            self.assertIn("transcript text only", text_only.pop("note"))
+            self.assertEqual(text_only, row(1, text_only_to, "Create notes"))
+            self.assertEqual(logged["update_empty"], row(0, text_only_to, "Update notes"))
+            self.assertEqual(logged["update_first"], row(1, text_only_to, "Update notes"))
+            self.assertEqual(logged["while_writing"], {"add": True, "button": "Writing notes", "approvable": False,
+                                                       "stop": True, "close": "Close", "recipient": False})
+            self.assertEqual(logged["update_populated"], codex_row(1))
+            self.assertEqual(logged["after_adding"], {**codex_row(2), "emails": False})
+            self.assertEqual(logged["full"], {**codex_row(20, add=False), "focus_in_dialog": True})
+            self.assertEqual(logged["after_removal"], {**codex_row(19), "focus": "notes-add-images"})
+            self.assertEqual(logged["reopened"], codex_row(19))
+            self.assertIs(logged["ai_steps_on_reopen"], False)
 
-            first = library.photos(lecture_id)[0]["id"]
-            ticked = [m["photo_ids"] for m in sent if m["action"] == "preview_notes_consent" and m["photo_ids"]]
-            # After the tick, the redaction change, and each later addition and removal.
-            self.assertEqual(ticked, [[first]] * 5)
-            self.assertEqual([m["photo_ids"] for m in sent if m["action"] == "run_study_notes"], [[]])
+            kept = [photo["id"] for photo in library.photos(lecture_id)]
+            runs = [m for m in sent if m["action"] == "run_study_notes"]
+            self.assertEqual([(m["photo_ids"], m["sharing_confirmed"]) for m in runs], [([], True), (kept, True)])
             self.assertEqual(len(gpt.sends()), 2)
             self.assertNotIn("image", json.dumps([r["body"]["input"] for r in gpt.sends()]))
+            first, second = (json.loads((capture / f"codex-{n}.json").read_text()) for n in (1, 2))
+            self.assertEqual([base64.b64decode(image) for image in first["images"]],
+                             [library.photo_file(photo_id).read_bytes() for photo_id in kept])
+            self.assertEqual(second["images"], [])
 
     def test_cap_edits_reach_the_app_and_each_selected_provider_finishes(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -513,6 +531,7 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             self.assertIs(logged['approve_disabled_for_""'], True)
             self.assertIs(logged['approve_disabled_for_"-1"'], True)
             self.assertIs(logged["chatgpt_cap_row_hidden"], True)
+            self.assertEqual(logged["held_recipient"], "Sends only request 2 to Anthropic with your Claude API key.")
 
             self.assertEqual({m["action"] for m in sent} - JOURNEY_ACTIONS, set())
             caps = [m["max_cost_usd"] for m in sent if m["action"] == "preview_notes_consent"]

@@ -196,7 +196,7 @@
       <h1>AI accounts</h1>
       <button type="button" id="accounts-info" class="quiet" aria-expanded="false" aria-controls="accounts-privacy" aria-label="About privacy" title="About privacy"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M10 9.2v4M10 6.6v.1"/></svg></button>
     </div>
-    <p id="accounts-privacy" class="policy-note" hidden>Only transcript text and note photos you tick and approve are sent. Audio stays on this computer. Lecture Atlas never switches accounts by itself. It never opens other programs' sign-in files or uses API keys it finds on this computer.</p>
+    <p id="accounts-privacy" class="policy-note" hidden>Only transcript text, and the lecture's note photos with Claude Code or Codex study notes, are sent when you ask. Audio stays on this computer. Lecture Atlas never switches accounts by itself. It never opens other programs' sign-in files or uses API keys it finds on this computer.</p>
     <section id="pending-signin-panel" class="pending-signin" hidden aria-label="Pending ChatGPT sign-in">
       <label for="pending-signin-url" class="pending-signin-lead">Finish signing in to ChatGPT in a browser on the same computer.</label>
       <textarea id="pending-signin-url" class="pending-signin-url" readonly rows="3" spellcheck="false" autocomplete="off" aria-describedby="pending-signin-privacy"></textarea>
@@ -256,62 +256,66 @@
   </dialog>
 
   <dialog id="notes-consent-dialog" class="wide">
-    <h1>Write study notes and map</h1>
-    <p id="notes-dest"></p>
-    <p id="notes-feedback" class="dialog-feedback" hidden></p>
-    <p id="notes-first-kept" class="request-note" hidden><strong>Approving now sends only request 2.</strong> The list from the first reply is still held, so the transcript is not sent again. The cost line below still counts both requests.</p>
-    <button type="button" id="notes-open-accounts" hidden>Open AI accounts</button>
-    <div class="redaction-controls">
-      <label class="check"><input type="checkbox" id="nred-qa" checked> Redact Q&amp;A / student lines</label>
-      <label class="check"><input type="checkbox" id="nred-emails" checked> Redact emails</label>
-      <label class="check"><input type="checkbox" id="nred-phones" checked> Redact phones</label>
-      <label class="check"><input type="checkbox" id="nred-urls" checked> Redact URLs</label>
-      <label class="check"><input type="checkbox" id="nred-ids" checked> Redact IDs</label>
-    </div>
-    <label>Redact custom names or terms (comma-separated)
-      <input type="text" id="nred-custom" placeholder="e.g. Dr. Patel, Asha">
-    </label>
-    <label id="notes-cap-row" hidden>Spending cap for both requests, in dollars (nothing is sent if their worst case is higher)
-      <input type="number" id="notes-cap" min="0.01" step="any" value="3">
-    </label>
-    <div class="preview-meta">
-      <span id="notes-preview-stats"></span>
-      <span id="notes-preview-digest" class="mono"></span>
-    </div>
-    <p id="notes-cost-retention" class="muted-small"></p>
+    <h1 id="notes-title">Create study notes</h1>
     <div id="notes-photo-section" class="notes-photo-section">
       <div class="notes-photo-head">
-        <strong>Note photos</strong>
-        <button type="button" id="notes-photos-all">Include all</button>
+        <strong id="notes-photo-count">Note photos: 0</strong>
         <button type="button" id="notes-add-images">+ Add images</button>
-        <span id="notes-photo-limit" class="photo-limit-note" hidden></span>
       </div>
       <p id="notes-photo-feedback" class="dialog-feedback" role="status" hidden></p>
       <div id="notes-photo-picks" class="notes-photo-picks"></div>
       <p id="notes-photo-note" class="muted-small"></p>
     </div>
-    <p id="notes-two-requests" class="request-note"><strong>Two requests go to this account.</strong> The first turns the transcript into a list of topics, times and claims. The second writes the notes from that list.</p>
-    <h2 id="notes-first-title" class="request-title">Request 1: instructions and transcript</h2>
-    <pre id="notes-consent-preview" tabindex="0" aria-label="Exact text of the first request"></pre>
-    <h2 class="request-title">Request 2: instructions and the list from the first reply</h2>
-    <pre id="notes-second-preview" tabindex="0" aria-label="Exact instructions of the second request"></pre>
-    <label id="reconstruction-gate" class="check explain-toggle">
+    <label id="reconstruction-gate" class="check notes-ai-steps">
       <input type="checkbox" id="include-reconstruction">
-      Allow labeled AI reconstruction between clear expressions in worked examples (not spoken; structural check only)
+      <span>Let AI fill gaps in worked examples<small>Optional. Added steps are labelled as AI, not spoken in the lecture.</small></span>
     </label>
-    <p id="notes-replace-warning" class="dialog-feedback error" hidden></p>
-    <label id="notes-sharing-gate" class="check sharing-confirm">
-      <input type="checkbox" id="confirm-notes-sharing">
-      I have permission to share this text and any ticked photos, and they exclude prohibited children's information.
-    </label>
-    <div id="notes-progress-bar" hidden>
-      <span id="notes-progress-text">Preparing…</span>
-      <button type="button" id="cancel-notes-run">Cancel</button>
-    </div>
-    <p class="policy-note">Approval binds to the exact text above, the ticked photos and their order, the selected provider and model, and the reconstruction choice. Any change invalidates approval. The app removes quotes the transcript does not contain, and applies your redactions again, before the list goes back out. The transcript and ticked photos are sent once, in request 1 only. If either request fails or you cancel, your saved notes stay as they are, and the app never switches providers.</p>
-    <div class="actions">
-      <button type="button" id="cancel-notes-consent">Cancel</button>
-      <button type="button" id="approve-notes" class="primary">Approve &amp; write notes</button>
+    <details class="notes-more">
+      <summary>Hide personal details <span id="notes-redaction-summary"></span></summary>
+      <div class="redaction-controls">
+        <label class="check"><input type="checkbox" id="nred-qa" checked> Q&amp;A / student lines</label>
+        <label class="check"><input type="checkbox" id="nred-emails" checked> Emails</label>
+        <label class="check"><input type="checkbox" id="nred-phones" checked> Phones</label>
+        <label class="check"><input type="checkbox" id="nred-urls" checked> URLs</label>
+        <label class="check"><input type="checkbox" id="nred-ids" checked> IDs</label>
+      </div>
+      <label>Also hide these names or terms (comma-separated)
+        <input type="text" id="nred-custom" placeholder="e.g. Dr. Patel, Asha">
+      </label>
+    </details>
+    <details id="notes-exact" class="notes-more">
+      <summary>See exactly what is sent</summary>
+      <div class="preview-meta">
+        <span id="notes-preview-stats"></span>
+        <span id="notes-preview-digest" class="mono"></span>
+      </div>
+      <p id="notes-two-requests" class="request-note"><strong>Two requests go to this account.</strong> The first turns the transcript into a list of topics, times and claims. The second writes the notes from that list.</p>
+      <h2 id="notes-first-title" class="request-title">Request 1: instructions and transcript</h2>
+      <pre id="notes-consent-preview" tabindex="0" aria-label="Exact text of the first request"></pre>
+      <h2 class="request-title">Request 2: instructions and the list from the first reply</h2>
+      <pre id="notes-second-preview" tabindex="0" aria-label="Exact instructions of the second request"></pre>
+      <p id="notes-retention" class="muted-small"></p>
+      <p class="policy-note">The app removes quotes the transcript does not contain, and hides personal details again, before the list goes back out. If either request fails or you stop, your saved notes stay as they are. The app never switches providers.</p>
+    </details>
+    <div class="notes-foot">
+      <p id="notes-feedback" class="dialog-feedback" hidden></p>
+      <label id="notes-cap-row" hidden>Spending cap for both requests, in dollars (nothing is sent if their worst case is higher)
+        <input type="number" id="notes-cap" min="0.01" step="any" value="3">
+      </label>
+      <p id="notes-cost" class="muted-small" hidden></p>
+      <p id="notes-dest" aria-live="polite"></p>
+      <p id="notes-first-kept" class="muted-small" hidden>The list from the first reply is still held, so the transcript and photos are not sent again.</p>
+      <div id="notes-progress-bar" role="status" hidden>
+        <span id="notes-progress-text">Preparing…</span>
+      </div>
+      <p id="notes-terms" class="muted-small">Only continue if you may share this and it has no prohibited children's information.</p>
+      <p id="notes-replace-warning" class="muted-small" hidden>Your current notes stay until the new ones are saved.</p>
+      <div class="actions">
+        <button type="button" id="cancel-notes-consent">Cancel</button>
+        <button type="button" id="cancel-notes-run" hidden>Stop</button>
+        <button type="button" id="notes-open-accounts" class="primary" hidden>Open AI accounts</button>
+        <button type="button" id="approve-notes" class="primary">Create notes</button>
+      </div>
     </div>
   </dialog>
 </body>

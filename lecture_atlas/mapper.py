@@ -552,9 +552,9 @@ def _retention_note(provider: str, *, photo_count: int = 0) -> str:
         return "Transcript text only, no audio or photos. Sent to Anthropic's Messages API; kept under your Console organization's retention terms."
     if provider == "claude_code":
         what = (
-            f"Transcript text and {photo_count} ticked {'photo' if photo_count == 1 else 'photos'}, no audio."
+            f"Transcript text and {photo_count} note {'photo' if photo_count == 1 else 'photos'}, no audio."
             if photo_count
-            else "Transcript text (and any note photos you tick), no audio."
+            else "Transcript text, no audio or photos."
         )
         return (
             f"{what} Sent to Anthropic by Claude Code with a one-line instruction and its own short "
@@ -563,9 +563,9 @@ def _retention_note(provider: str, *, photo_count: int = 0) -> str:
         )
     if provider == "codex":
         what = (
-            f"Transcript text and {photo_count} ticked {'photo' if photo_count == 1 else 'photos'}, no audio."
+            f"Transcript text and {photo_count} note {'photo' if photo_count == 1 else 'photos'}, no audio."
             if photo_count
-            else "Transcript text (and any note photos you tick), no audio."
+            else "Transcript text, no audio or photos."
         )
         note = f"{what} Sent to OpenAI by Codex with its own instructions; kept as your ChatGPT data controls say."
         instructions = codex_instructions_file()

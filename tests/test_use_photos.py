@@ -171,6 +171,38 @@ def _sample_replies_with_board_proof(
     return topic_reply, notes_reply
 
 
+def install_standin_codex(bin_dir: Path, capture_dir: Path, topic_reply: dict, notes_reply: dict) -> Path:
+    script = f"""#!/usr/bin/env python3
+import base64, json, pathlib, sys
+args = sys.argv[1:]
+if args and args[0] == "app-server":
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid = msg.get("id")
+        if mid == 1:
+            print(json.dumps({{"id": 1, "result": {{}}}}), flush=True)
+        elif mid == 2:
+            print(json.dumps({{"id": 2, "result": {{"account": {{"type": "chatgpt", "planType": "plus"}}}}}}), flush=True)
+        elif mid == 3:
+            print(json.dumps({{"id": 3, "result": {{"data": [{{"model": "gpt-5-codex", "displayName": "GPT-5 Codex", "hidden": False}}]}}}}), flush=True)
+    raise SystemExit(0)
+cap_dir = pathlib.Path({str(capture_dir)!r})
+calls = sorted(cap_dir.glob("codex-*.json"))
+idx = len(calls) + 1
+stdin_data = sys.stdin.read()
+images = []
+for arg in args:
+    if arg.startswith("--image="):
+        p = pathlib.Path(arg.split("=", 1)[1])
+        images.append(base64.b64encode(p.read_bytes()).decode("ascii"))
+(cap_dir / f"codex-{{idx}}.json").write_text(json.dumps({{"args": args, "stdin": stdin_data, "images": images}}))
+reply = {json.dumps(topic_reply)!r} if idx == 1 else {json.dumps(notes_reply)!r}
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": reply}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+"""
+    return _make_executable(bin_dir / "codex", script)
+
+
 class UsePhotosTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -243,39 +275,8 @@ print(json.dumps(result))
 """
         return _make_executable(self.bin_dir / "claude", script)
 
-    def _install_standin_codex(self, topic_reply: dict, notes_reply: dict) -> Path:
-        script = f"""#!/usr/bin/env python3
-import base64, json, pathlib, sys
-args = sys.argv[1:]
-if args and args[0] == "app-server":
-    for line in sys.stdin:
-        msg = json.loads(line)
-        mid = msg.get("id")
-        if mid == 1:
-            print(json.dumps({{"id": 1, "result": {{}}}}), flush=True)
-        elif mid == 2:
-            print(json.dumps({{"id": 2, "result": {{"account": {{"type": "chatgpt", "planType": "plus"}}}}}}), flush=True)
-        elif mid == 3:
-            print(json.dumps({{"id": 3, "result": {{"data": [{{"model": "gpt-5-codex", "displayName": "GPT-5 Codex", "hidden": False}}]}}}}), flush=True)
-    raise SystemExit(0)
-cap_dir = pathlib.Path({str(self.capture_dir)!r})
-calls = sorted(cap_dir.glob("codex-*.json"))
-idx = len(calls) + 1
-stdin_data = sys.stdin.read()
-images = []
-for arg in args:
-    if arg.startswith("--image="):
-        p = pathlib.Path(arg.split("=", 1)[1])
-        images.append(base64.b64encode(p.read_bytes()).decode("ascii"))
-(cap_dir / f"codex-{{idx}}.json").write_text(json.dumps({{"args": args, "stdin": stdin_data, "images": images}}))
-reply = {json.dumps(topic_reply)!r} if idx == 1 else {json.dumps(notes_reply)!r}
-print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": reply}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
-"""
-        return _make_executable(self.bin_dir / "codex", script)
-
-    def test_unticked_preview_and_cli_calls_match_baseline(self):
-        # Intent: LEA-124 Change 2 - with nothing ticked, requests match c6278ef exactly.
+    def test_photoless_preview_and_cli_calls_match_baseline(self):
+        # Intent: LEA-124 Change 2 - with no photo, requests match c6278ef exactly.
         acct = self._connect_cli("claude_code", "claude-opus-5-6")
         with_empty = prepare_cloud_notes_preview(
             self.library,
@@ -330,7 +331,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             photo_ids=[],
         )
         self.assertEqual(hashlib.sha256(codex_empty.outgoing_text.encode()).hexdigest(), BASELINE_REQ1_SHA256)
-        self._install_standin_codex(topic_reply, notes_reply)
+        install_standin_codex(self.bin_dir, self.capture_dir, topic_reply, notes_reply)
         with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
             run_cloud_notes(
                 self.library,
@@ -349,8 +350,8 @@ print(json.dumps({{"type": "turn.completed"}}))
         self.assertEqual(codex1["args"][-1], "-")
         self.assertEqual(hashlib.sha256(codex1["stdin"].encode()).hexdigest(), BASELINE_REQ1_SHA256)
 
-    def test_ticked_photos_reach_claude_code_in_request_1_only(self):
-        # Intent: LEA-124 Change 2 - ticking only photo 2 keeps number 2 everywhere; request 2 has no photo.
+    def test_chosen_photos_reach_claude_code_in_request_1_only(self):
+        # Intent: LEA-124 Change 2 - sending only photo 2 keeps number 2 everywhere; request 2 has no photo.
         acct = self._connect_cli("claude_code", "claude-opus-5-6")
         preview = prepare_cloud_notes_preview(
             self.library,
@@ -432,8 +433,8 @@ print(json.dumps({{"type": "turn.completed"}}))
         img_blocks = [b for b in msg["message"]["content"] if b.get("type") == "image"]
         self.assertEqual([base64.b64decode(b["source"]["data"]) for b in img_blocks], [self.p2_bytes, self.p1_bytes])
 
-    def test_ticked_photos_reach_codex_in_request_1_only(self):
-        # Intent: LEA-124 Change 2 - Codex uses --image=<file> once per ticked photo in request 1 only; order preserved.
+    def test_chosen_photos_reach_codex_in_request_1_only(self):
+        # Intent: LEA-124 Change 2 - Codex uses --image=<file> once per sent photo in request 1 only; order preserved.
         acct = self._connect_cli("codex", "gpt-5-codex")
         preview = prepare_cloud_notes_preview(
             self.library,
@@ -445,7 +446,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             photo_ids=[self.p2_id, self.p1_id],
         )
         topic_reply, notes_reply = _sample_replies_with_board_proof(self.passages)
-        self._install_standin_codex(topic_reply, notes_reply)
+        install_standin_codex(self.bin_dir, self.capture_dir, topic_reply, notes_reply)
         with patch.dict(os.environ, {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}):
             run_cloud_notes(
                 self.library,
@@ -467,8 +468,8 @@ print(json.dumps({{"type": "turn.completed"}}))
         self.assertEqual([base64.b64decode(b) for b in call1["images"]], [self.p2_bytes, self.p1_bytes])
         self.assertEqual([a for a in call2["args"] if a.startswith("--image")], [])
 
-    def test_changed_tick_or_order_cancels_approval(self):
-        # Intent: LEA-124 Change 2 - digest covers ticked photos and order; changing either rejects approval.
+    def test_changed_photos_or_order_cancels_approval(self):
+        # Intent: LEA-124 Change 2 - digest covers sent photos and order; changing either rejects approval.
         acct = self._connect_cli("claude_code", "claude-opus-5-6")
         approved = prepare_cloud_notes_preview(
             self.library,
@@ -626,14 +627,14 @@ print(json.dumps({{"type": "turn.completed"}}))
         self.assertTrue(any("cited no sent photo" in s for s in downgraded["shortfalls"]))
 
     def test_retention_note_reflects_photo_support(self):
-        # Intent: LEA-124 Change 2 - retention notes show ticked photo counts on CLI accounts only.
+        # Intent: LEA-124 Change 2 - retention notes show photo counts on CLI accounts only.
         for pid in ("claude_code", "codex"):
-            self.assertIn("1 ticked photo", _retention_note(pid, photo_count=1))
-            self.assertIn("2 ticked photos", _retention_note(pid, photo_count=2))
+            self.assertIn("1 note photo", _retention_note(pid, photo_count=1))
+            self.assertIn("2 note photos", _retention_note(pid, photo_count=2))
         for pid in ("chatgpt_plan", "claude_api"):
             note = _retention_note(pid, photo_count=0)
             self.assertIn("Transcript text only", note)
-            self.assertNotIn("ticked", note)
+            self.assertNotIn("note photo", note)
 
 
 if __name__ == "__main__":

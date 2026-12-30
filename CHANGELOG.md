@@ -10,6 +10,14 @@ approved.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Create study notes** and **Update notes** with Claude Code or Codex now send every note photo in the lecture. Photos are no longer ticked one by one; remove a photo from the lecture to leave it out.
+
+### Changed
+
+- The notes dialog has no permission box and no **Include all** button. One button, such as **Create notes with 4 photos**, confirms and sends. Personal-detail settings and the exact outgoing text are folded.
+
 ## [0.4.0] - 2026-12-30
 
 ### Breaking

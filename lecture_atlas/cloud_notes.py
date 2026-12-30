@@ -858,9 +858,9 @@ def build_source_note(provider_label: str, model: str, *, photo_count: int = 0) 
     """Stated by the app from how the requests were really sent, never by the model."""
     who = f"{provider_label} ({model})" if model else provider_label
     if photo_count:
-        photos_phrase = f"{photo_count} ticked {'photo' if photo_count == 1 else 'photos'}"
+        photos_phrase = f"{photo_count} note {'photo' if photo_count == 1 else 'photos'}"
         return (
-            f"Written by {who} in two steps: topics and claims from the transcript and {photos_phrase} you reviewed, "
+            f"Written by {who} in two steps: topics and claims from the transcript and {photos_phrase}, "
             "then notes from that list without sending the photos again. No audio was sent. "
             "Text marked Added is standard knowledge, not something said in the lecture. "
             "Text marked as from your photo never counts as lecture evidence or gets a time."

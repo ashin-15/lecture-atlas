@@ -434,6 +434,9 @@ class Desktop:
         state["catalog"] = list(PROVIDER_CATALOG)
         for account in state.get("accounts", []):
             account["retired"] = account.get("provider") not in PROVIDER_IDS
+            if not account["retired"]:
+                # A record keeps the billing note from the day it was connected.
+                account["billing_note"] = provider_info(account["provider"])["billing_note"]
         state["gemma_files"] = gemma_files_status(self.library.directory)
         return state
 

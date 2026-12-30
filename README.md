@@ -14,7 +14,7 @@ Lecture Atlas turns English lecture recordings into text on your own computer an
 - **Search every lecture.** Find words in any order, or put them in quotation marks to match exactly.
 - **Import what you have.** WAV, MP3 and M4A recordings, SRT and WebVTT captions, or plain text notes.
 - **Keep courses in order.** Each course has its own heading, with lectures listed by class date.
-- **Write study notes, if you want them.** Claude or ChatGPT can write notes, formulas and a concept map from transcript text you approve, plus any note photos you tick for Claude Code or Codex. **Show sources** lists the exact quotes, times and photos behind each block.
+- **Write study notes, if you want them.** Claude or ChatGPT can write notes, formulas and a concept map from the transcript, plus the lecture's note photos with Claude Code or Codex. **Show sources** lists the exact quotes, times and photos behind each block.
 
 ![Study notes and a concept map for a bundled sample lecture](docs/images/study-notes.png)
 
@@ -45,7 +45,7 @@ The script asks before adding any missing system package, and puts Lecture Atlas
 
 ## What leaves your computer
 
-Your recordings never do. Transcript text leaves only when you ask for notes or a map, after you have seen the exact text and approved it. With Claude Code or Codex, note photos you tick can also go with study notes; unticked photos stay on your computer. It goes to the one service you selected:
+Your recordings never do. Transcript text leaves only when you ask for notes or a map and press the button in the dialog, where you can read the exact text first. With Claude Code or Codex, every note photo in the lecture goes with study notes; remove a photo from the lecture to keep it on your computer. It goes to the one service you selected:
 
 | You use | Text goes to | Cost |
 | --- | --- | --- |

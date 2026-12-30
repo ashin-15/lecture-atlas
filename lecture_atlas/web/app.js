@@ -1733,7 +1733,7 @@ function renderStudyNotes() {
   if (!currentNotes || !currentNotes.document) {
     const empty = element('div', null, 'notes-empty');
     empty.append(element('h3', 'No study notes yet for this lecture'));
-    empty.append(element('p', 'Create structured study notes from transcript text and any note photos you tick (no audio is sent), or open Transcript to read the original passages. Analysis never starts automatically on import.'));
+    empty.append(element('p', 'Create structured study notes from transcript text and, with Claude Code or Codex, the lecture’s note photos (no audio is sent), or open Transcript to read the original passages. Analysis never starts automatically on import.'));
     const btnRow = element('div', null, 'notes-banner-actions');
     const createBtn = element('button', 'Create study notes', 'primary');
     createBtn.type = 'button';
@@ -2148,56 +2148,79 @@ function capValue(selector) {
   return input.validity.valid && Number.isFinite(n) && n > 0 ? String(n) : '0';
 }
 
-function updateNotesApproveButton() {
-  const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && activeNotesRequest == null);
-  $('#approve-notes').disabled = !ready || !$('#confirm-notes-sharing').checked;
-  $('#notes-add-images').disabled = activeNotesRequest != null;
-}
-
 const PHOTO_PROVIDERS = ['claude_code', 'codex'];
-let notesSelectedPhotoIds = new Set();
+const NOTES_DESTINATIONS = {
+  claude_code: ['Anthropic', 'through Claude Code'],
+  claude_api: ['Anthropic', 'with your Claude API key'],
+  codex: ['OpenAI', 'through Codex'],
+  chatgpt_plan: ['OpenAI', 'through your ChatGPT plan'],
+};
 
+// Every photo in the lecture goes with the notes, wherever the account can take photos.
 function selectedNotesPhotoIds(acct = selectedAccount()) {
   if (!acct || !PHOTO_PROVIDERS.includes(acct.provider)) return [];
-  return currentPhotos.filter(p => notesSelectedPhotoIds.has(p.id)).map(p => p.id);
+  return currentPhotos.map(p => p.id);
+}
+
+// The recipient line and the button take their photo count from the loaded preview, never from the strip.
+function updateNotesFooter() {
+  const running = activeNotesRequest != null;
+  const ready = Boolean(notesBinding && notesPreview && notesBinding.lecture === chapter?.id && !running);
+  const kept = Boolean(notesPreview?.first_reply_kept);
+  const sent = kept ? 0 : (notesPreview?.photos?.length || 0);
+  const verb = currentNotes ? 'Update' : 'Create';
+  const approve = $('#approve-notes');
+  approve.disabled = !ready;
+  approve.hidden = !notesBinding && !running;
+  approve.textContent = running ? 'Writing notes' : `${verb} notes${sent ? ` with ${sent} ${sent === 1 ? 'photo' : 'photos'}` : ''}`;
+  $('#notes-title').textContent = `${verb} study notes`;
+  $('#cancel-notes-consent').textContent = running ? 'Close' : 'Cancel';
+  $('#cancel-notes-run').hidden = !running;
+  $('#notes-progress-bar').hidden = !running;
+  $('#notes-add-images').disabled = running;
+  $('#include-reconstruction').disabled = running;
+  $('#notes-terms').hidden = !notesBinding || running;
+  $('#notes-replace-warning').hidden = !currentNotes;
+  const dest = $('#notes-dest');
+  dest.hidden = running;
+  if (!notesBinding) {
+    dest.textContent = 'Choose an AI account to write the notes.';
+    return;
+  }
+  const [company, through] = NOTES_DESTINATIONS[notesBinding.provider];
+  // With no preview (loading, or refused) there is no count to promise, only where the notes would go.
+  const what = !notesPreview ? 'Notes would go to'
+    : kept ? 'Sends only request 2 to'
+    : sent ? `Sends the transcript and ${sent === 1 ? '1 photo' : `all ${sent} photos`} to`
+    : 'Sends the transcript only, no photos, to';
+  dest.replaceChildren(`${what} `, element('strong', company), ` ${through}.`);
 }
 
 let notesPickerKey = '';
 
-// Adding only saves to the lecture, so every account gets it; ticks exist only where photos can be sent.
+// Adding only saves to the lecture, so every account gets it, including those that cannot send photos.
 function renderNotesPhotoPicker(acct) {
   const picks = $('#notes-photo-picks');
-  const allBtn = $('#notes-photos-all');
   const addBtn = $('#notes-add-images');
-  const limit = $('#notes-photo-limit');
   const note = $('#notes-photo-note');
-  const canSendPhotos = Boolean(acct && PHOTO_PROVIDERS.includes(acct.provider));
-  const full = currentPhotos.length >= MAX_PHOTOS_PER_LECTURE;
+  const count = currentPhotos.length;
+  const full = count >= MAX_PHOTOS_PER_LECTURE;
   const addHadFocus = document.activeElement === addBtn;
   addBtn.hidden = full;
-  limit.hidden = !full;
-  limit.textContent = `${currentPhotos.length} / ${MAX_PHOTOS_PER_LECTURE} photos`;
-  allBtn.hidden = !canSendPhotos || !currentPhotos.length;
-  allBtn.textContent = selectedNotesPhotoIds(acct).length === currentPhotos.length ? 'Clear all' : 'Include all';
-  if (!acct) {
-    note.textContent = 'Images stay with the lecture. Choose Claude Code or Codex in AI Accounts to include them.';
-  } else if (!canSendPhotos) {
-    note.textContent = 'Images stay with the lecture. This account sends transcript text only. Choose Claude Code or Codex in AI Accounts to include them.';
-  } else if (!currentPhotos.length) {
-    note.textContent = 'Images stay with the lecture, even if you cancel. Tick the ones you want to send.';
+  $('#notes-photo-count').textContent = `Note photos: ${count}${full ? ` of ${MAX_PHOTOS_PER_LECTURE}` : ''}`;
+  if (!count) {
+    note.textContent = 'Add photos of your notes, or continue with the transcript only.';
+  } else if (!acct) {
+    note.textContent = 'Photos stay with the lecture. Choose Claude Code or Codex to include them.';
+  } else if (!PHOTO_PROVIDERS.includes(acct.provider)) {
+    note.textContent = 'Not sent: this account takes transcript text only. Choose Claude Code or Codex to include photos.';
   } else {
-    note.textContent = 'Hiding emails, phones and names works on text only. A ticked photo is sent exactly as you see it. Select a photo to view it full size.';
+    note.textContent = `${count === 1 ? 'It is' : `All ${count} are`} included exactly as shown; hiding personal details works on text only. Select one to view or remove it.`;
   }
-  const nextKey = `${canSendPhotos}:${currentPhotos.map(p => p.id).join(',')}`;
-  if (notesPickerKey === nextKey) {
-    picks.querySelectorAll('input[type="checkbox"]').forEach(box => {
-      box.checked = notesSelectedPhotoIds.has(box.dataset.photoId);
-    });
-    return;
-  }
+  const nextKey = currentPhotos.map(p => p.id).join(',');
+  if (notesPickerKey === nextKey) return;
   notesPickerKey = nextKey;
   const cards = currentPhotos.map((photo, index) => {
-    const card = element('div', null, 'notes-photo-pick');
     const viewBtn = element('button', null, 'notes-photo-view');
     viewBtn.type = 'button';
     viewBtn.id = `notes-photo-view-${photo.id}`;
@@ -2205,22 +2228,9 @@ function renderNotesPhotoPicker(acct) {
     const img = document.createElement('img');
     img.src = `photo/${photo.id}`;
     img.alt = `Note photo ${index + 1}`;
-    viewBtn.append(img);
+    viewBtn.append(img, element('span', `Photo ${index + 1}`));
     viewBtn.onclick = () => openPhotoDialog(photo.id, viewBtn.id);
-    const label = element('label', null, 'notes-photo-check');
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.checked = notesSelectedPhotoIds.has(photo.id);
-    box.dataset.photoId = photo.id;
-    box.onchange = () => {
-      if (box.checked) notesSelectedPhotoIds.add(photo.id);
-      else notesSelectedPhotoIds.delete(photo.id);
-      requestNotesPreview();
-    };
-    label.append(box, element('span', `Send photo ${index + 1}`));
-    card.append(viewBtn);
-    if (canSendPhotos) card.append(label);
-    return card;
+    return viewBtn;
   });
   picks.replaceChildren(...cards);
   // The last free slot hides the button that had focus.
@@ -2229,13 +2239,13 @@ function renderNotesPhotoPicker(acct) {
 
 // A held first reply means the same approval sends only request 2.
 function showFirstReplyKept(kept) {
-  const hasPhotos = Boolean(notesPreview?.photos?.length);
+  const count = notesPreview?.photos?.length || 0;
   $('#notes-first-kept').hidden = !kept;
   $('#notes-two-requests').hidden = kept;
   $('#notes-first-title').textContent = kept
     ? 'Request 1: already sent, not sent again'
-    : hasPhotos
-      ? `Request 1: instructions, transcript and ${notesPreview.photos.length} ${notesPreview.photos.length === 1 ? 'photo' : 'photos'}`
+    : count
+      ? `Request 1: instructions, transcript and ${count} ${count === 1 ? 'photo' : 'photos'}`
       : 'Request 1: instructions and transcript';
 }
 
@@ -2244,22 +2254,22 @@ function requestNotesPreview() {
   const acct = selectedAccount();
   const usable = Boolean(acct && NOTES_PROVIDERS.includes(acct.provider) && !acct.retired && acct.status !== 'disconnected');
   notesPreview = null;
-  $('#confirm-notes-sharing').checked = false;
   $('#notes-preview-stats').textContent = '';
   $('#notes-preview-digest').textContent = '';
-  $('#notes-cost-retention').textContent = '';
+  $('#notes-retention').textContent = '';
+  $('#notes-cost').hidden = true;
+  const redactions = ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#nred-ids'].filter(id => $(id).checked).length;
+  $('#notes-redaction-summary').textContent = `${redactions === 5 ? 'all 5' : `${redactions} of 5`} kinds hidden in the text`;
   $('#notes-open-accounts').hidden = usable;
   $('#notes-cap-row').hidden = !(usable && acct.provider === 'claude_api');
   $('#reconstruction-gate').hidden = !usable;
+  $('#notes-exact').hidden = !usable;
   dialogFeedback('#notes-feedback', '');
   showFirstReplyKept(false);
   renderNotesPhotoPicker(usable ? acct : null);
   if (!usable) {
     notesBinding = null;
-    $('#notes-dest').textContent = 'Choose a ChatGPT plan or Claude in AI Accounts. One selected provider writes the whole document and map.';
-    $('#notes-consent-preview').textContent = 'No provider selected yet.';
-    $('#notes-second-preview').textContent = '';
-    updateNotesApproveButton();
+    updateNotesFooter();
     return;
   }
   $('#notes-consent-preview').textContent = 'Loading preview…';
@@ -2276,18 +2286,7 @@ function requestNotesPreview() {
     include_reconstruction: includeReconstruction,
     photo_ids: photoIds,
   };
-  const photoLabel = photoIds.length
-    ? `transcript + ${photoIds.length} ${photoIds.length === 1 ? 'photo' : 'photos'}, no audio`
-    : 'transcript text only, no audio';
-  $('#notes-dest').textContent = `Destination: ${acct.label}${acct.model ? ` · ${modelName(acct)}` : ''} · ${photoLabel}. Nothing is sent until you approve.`;
-  const replaceWarn = $('#notes-replace-warning');
-  if (currentNotes) {
-    replaceWarn.textContent = 'This lecture already has saved study notes. Replacement happens only after validation succeeds; previous notes are kept on failure or cancel.';
-    replaceWarn.hidden = false;
-  } else {
-    replaceWarn.hidden = true;
-  }
-  updateNotesApproveButton();
+  updateNotesFooter();
   notesPreviewMessage = {
     action: 'preview_notes_consent',
     lecture: chapter.id,
@@ -2305,11 +2304,8 @@ function requestNotesPreview() {
 
 function openNotesConsentDialog() {
   if (!chapter || isClassChangeBusy()) return;
-  notesSelectedPhotoIds = new Set();
   notesPickerKey = '';
-  $('#confirm-notes-sharing').checked = false;
   $('#include-reconstruction').checked = false;
-  $('#notes-progress-bar').hidden = true;
   dialogFeedback('#notes-photo-feedback', '');
   requestNotesPreview();
   notesConsentDialog.showModal();
@@ -2320,23 +2316,11 @@ $('#notes-add-images').onclick = () => {
   send({ action: 'add_photos', lecture: chapter.id });
 };
 
-$('#notes-photos-all').onclick = () => {
-  const acct = selectedAccount();
-  if (!acct || !PHOTO_PROVIDERS.includes(acct.provider)) return;
-  if (selectedNotesPhotoIds(acct).length === currentPhotos.length) {
-    notesSelectedPhotoIds = new Set();
-  } else {
-    notesSelectedPhotoIds = new Set(currentPhotos.map(p => p.id));
-  }
-  requestNotesPreview();
-};
-
 for (const sel of ['#nred-qa', '#nred-emails', '#nred-phones', '#nred-urls', '#nred-ids', '#include-reconstruction']) {
   $(sel).onchange = requestNotesPreview;
 }
 $('#nred-custom').oninput = requestNotesPreview;
 $('#notes-cap').oninput = requestNotesPreview;
-$('#confirm-notes-sharing').onchange = updateNotesApproveButton;
 $('#notes-open-accounts').onclick = () => {
   notesPreviewRequest++;
   notesPreview = null;
@@ -2357,9 +2341,8 @@ $('#approve-notes').onclick = () => {
   activeNotesRequest = { id: reqId, lecture: notesBinding.lecture, nav: navEpoch };
   const bound = notesBinding;
   const preview = notesPreview;
-  $('#notes-progress-bar').hidden = false;
   $('#notes-progress-text').textContent = 'Starting study notes generation…';
-  updateNotesApproveButton();
+  updateNotesFooter();
   send({
     action: 'run_study_notes',
     lecture: bound.lecture,
@@ -2368,7 +2351,8 @@ $('#approve-notes').onclick = () => {
     expected_model: bound.model,
     options: notesRedactionOptions(),
     approved_sha256: preview.sha256,
-    sharing_confirmed: $('#confirm-notes-sharing').checked,
+    // Pressing the button is the confirmation; the line beside it says what the person is confirming.
+    sharing_confirmed: true,
     include_reconstruction: Boolean(bound.include_reconstruction),
     max_cost_usd: capValue('#notes-cap'),
     photo_ids: bound.photo_ids || [],
@@ -3130,8 +3114,7 @@ window.receive = message => {
       currentPhotos = message.value;
       renderPhotoStrip();
       if (currentNotes) renderStudyNotes();
-      if (message.removed) notesSelectedPhotoIds.delete(message.removed);
-      // A new preview clears the sharing confirmation, so approval never outlives the photos it was shown with.
+      // The preview is asked again so the button never sends photos other than the ones shown.
       if (notesConsentDialog.open) {
         dialogFeedback('#notes-photo-feedback', '');
         requestNotesPreview();
@@ -3151,7 +3134,7 @@ window.receive = message => {
           notice('Removed note photo from this lecture.');
         }
         // The title strip is inert behind the notes dialog.
-        if (notesConsentDialog.open) restoreFocusTo('notes-add-images', 'notes-photos-all');
+        if (notesConsentDialog.open) restoreFocusTo('notes-add-images', 'approve-notes');
         else restoreFocusTo('photo-add-btn', 'rename-class');
       } else if (message.added) {
         const noun = message.added === 1 ? 'photo' : 'photos';
@@ -3206,20 +3189,26 @@ window.receive = message => {
     showFirstReplyKept(Boolean(notesPreview.first_reply_kept));
     $('#notes-consent-preview').textContent = notesPreview.outgoing_text;
     $('#notes-second-preview').textContent = `${notesPreview.follow_up_instructions}\n\n[The checked list of topics, times, claims and short quotes from the first reply goes here.]`;
-    $('#notes-cost-retention').textContent = [notesPreview.estimated_cost, notesPreview.retention_note].filter(Boolean).join(' ');
-    updateNotesApproveButton();
+    // An API key is billed per run, so its cost stays in view; a plan's limits are part of the folded details.
+    const billed = notesBinding.provider === 'claude_api';
+    $('#notes-cost').textContent = billed ? notesPreview.estimated_cost || '' : '';
+    $('#notes-cost').hidden = !(billed && notesPreview.estimated_cost);
+    $('#notes-retention').textContent = [
+      notesBinding.model && `Model: ${modelName(notesBinding.acct)}.`,
+      !billed && notesPreview.estimated_cost,
+      notesPreview.retention_note,
+    ].filter(Boolean).join(' ');
+    updateNotesFooter();
   } else if (message.event === 'notes_consent_error') {
     if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
     else notice(message.value, true);
   } else if (message.event === 'notes_progress') {
     if (notesConsentDialog.open && message.value) {
-      $('#notes-progress-bar').hidden = false;
       $('#notes-progress-text').textContent = message.value.message || 'Working…';
     }
   } else if (message.event === 'notes_saved') {
     if (!activeNotesRequest || message.request_id !== activeNotesRequest.id) return;
     activeNotesRequest = null;
-    $('#notes-progress-bar').hidden = true;
     if (notesConsentDialog.open) notesConsentDialog.close();
     if (message.lecture === chapter?.id && message.value) {
       currentNotes = message.value.notes;
@@ -3232,18 +3221,17 @@ window.receive = message => {
     } else if (chapters.some(c => c.id === message.lecture)) {
       notice('Study notes saved for another lecture.');
     }
-    updateNotesApproveButton();
+    updateNotesFooter();
   } else if (message.event === 'notes_error') {
     if (message.request_id != null && activeNotesRequest && message.request_id !== activeNotesRequest.id) return;
     activeNotesRequest = null;
-    $('#notes-progress-bar').hidden = true;
     if (notesConsentDialog.open) dialogFeedback('#notes-feedback', message.value, true);
     else notice(message.value, true);
-    // Asked again, keeping the error and the ticked box, to learn whether the first reply was held.
+    // Asked again, keeping the error, to learn whether the first reply was held.
     if (notesConsentDialog.open && notesBinding && notesBinding.lecture === message.lecture) {
       send({ ...notesPreviewMessage, request_id: ++notesPreviewRequest });
     }
-    updateNotesApproveButton();
+    updateNotesFooter();
   } else if (message.event === 'checklist_updated') {
     if (message.lecture === chapter?.id && message.value && chapters.some(c => c.id === message.lecture)) {
       currentNotes = message.value;
