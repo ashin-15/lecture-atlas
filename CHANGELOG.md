@@ -10,9 +10,11 @@ approved.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
 ### Breaking
 
-- **Create study notes** and **Update notes** with Claude Code or Codex now send every note photo in the lecture. Photos are no longer ticked one by one; remove a photo from the lecture to leave it out.
+- **Every note photo in a lecture is now sent.** When you create or update study notes with Claude Code or Codex, every note photo in that lecture goes to Anthropic or OpenAI. You no longer tick photos one by one. To keep a photo on your computer, remove it from the lecture first.
 
 ### Added
 
@@ -21,6 +23,22 @@ approved.
 ### Changed
 
 - The notes dialog has no permission box and no **Include all** button. One button, such as **Create notes with 4 photos**, confirms and sends. Personal-detail settings and the exact outgoing text are folded.
+- Sending note photos has worked with the live Claude Code service in 0.4.0. It is not yet confirmed with Codex.
+
+### Installation
+
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS, checks its sha256, and runs it without a GitHub sign-in:
+
+```sh
+( set -eu
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+curl -qfsS --proto '=https' --max-time 120 \
+  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
+echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
+/usr/bin/python3 -I install.py )
+```
 
 ## [0.4.0] - 2026-12-30
 
