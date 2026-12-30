@@ -782,9 +782,9 @@ class OptionalReportTests(unittest.TestCase):
 
 
 class BootstrapCommandTests(unittest.TestCase):
-    # Intent: "keep the pinned commit and sha256 command"; "download over HTTPS without gh or any
-    # sign-in"; "independently pinned bootstrap digest before execution". The printed command runs with
-    # the real sh, curl and sha256sum against the loopback stand-in for GitHub.
+    # Intent: the user's words "the curl installation doesn't need the sha checking. Just a single line curl
+    # installation command is needed", and "download over HTTPS without gh or any sign-in". The printed
+    # command runs with the real sh and curl against the loopback stand-in for GitHub.
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -803,7 +803,7 @@ class BootstrapCommandTests(unittest.TestCase):
         self.addCleanup(self.github.__exit__)
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        for name in ("curl", "mktemp", "rm", "sha256sum"):
+        for name in ("curl",):
             (bindir / name).symlink_to(shutil.which(name))
         self.env = {"PATH": str(bindir), "HOME": str(self.tmp), "GH_TOKEN": "ghp_secret", **self.github.env()}
 
@@ -811,15 +811,13 @@ class BootstrapCommandTests(unittest.TestCase):
         text = bootstrap_command.command(self.repo, self.commit, args=args)
         return subprocess.run(["/bin/sh", "-c", text], capture_output=True, text=True, env=self.env), text
 
-    def test_command_pins_the_commit_and_digest_of_the_reviewed_installer(self):
+    def test_command_is_one_line_pinned_to_the_reviewed_commit(self):
         _result, text = self.run_command()
-        digest = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
-        self.assertIn(f"echo '{digest}  install.py' | sha256sum -c -", text)
+        self.assertEqual(len(text.splitlines()), 1)
         self.assertIn(f"https://raw.githubusercontent.com/ashin-15/lecture-atlas/{self.commit}/install.py", text)
-        self.assertIn("--proto '=https'", text)
-        self.assertNotIn("-L", text.replace("-qfsS", ""))
+        self.assertNotIn("sha256sum", text)
 
-    def test_matching_installer_runs_with_no_github_cli_and_no_credential(self):
+    def test_downloaded_installer_runs_with_no_github_cli_and_no_credential(self):
         result, _text = self.run_command(" --check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("installer ran ['--check']", result.stdout)
@@ -828,14 +826,28 @@ class BootstrapCommandTests(unittest.TestCase):
                                         f"/ashin-15/lecture-atlas/{self.commit}/install.py"))
         self.assertNotIn("authorization", headers)
 
-    def test_a_tampered_installer_never_runs(self):
-        self.served.write_text("print('evil ran')\n")
+    def test_a_redirect_is_not_followed(self):
+        path = f"/ashin-15/lecture-atlas/{self.commit}/install.py"
+        self.github.replies["raw.githubusercontent.com", path] = (
+            302, {"Location": f"https://raw.githubusercontent.com{path}?elsewhere"}, b"")
+        result, _text = self.run_command()
+        self.assertEqual([asked for _host, asked, _headers in self.github.requests], [path])
+        self.assertNotIn("installer ran", result.stdout)
+
+    def test_a_missing_download_runs_nothing_not_even_an_older_copy(self):
+        older = self.tmp / ".cache/lecture-atlas-install.py"
+        older.parent.mkdir()
+        shutil.copy(self.served, older)
+        self.served.unlink()
         result, _text = self.run_command()
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("ran", result.stdout)
+        self.assertNotIn("installer ran", result.stdout)
 
-    def test_a_download_that_fails_stops_before_anything_runs(self):
-        self.served.unlink()
+    def test_a_cut_off_download_runs_nothing(self):
+        # What arrives is itself a runnable script, so only curl's failure can keep it from running.
+        body = self.served.read_bytes()
+        self.github.replies["raw.githubusercontent.com", f"/ashin-15/lecture-atlas/{self.commit}/install.py"] = (
+            200, {"Content-Length": str(len(body) + 100)}, body)
         result, _text = self.run_command()
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("installer ran", result.stdout)
@@ -845,6 +857,8 @@ class BootstrapCommandTests(unittest.TestCase):
             bootstrap_command.command(self.repo, "main")
         with self.assertRaises(SystemExit):
             bootstrap_command.command(self.repo, self.commit, args="; rm -rf ~")
+        with self.assertRaises(SystemExit):
+            bootstrap_command.command(self.repo, "0" * 40)
 
 
 if __name__ == "__main__":

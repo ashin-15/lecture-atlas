@@ -1,28 +1,23 @@
 #!/usr/bin/env python3
-"""Print the one-link install command for a reviewed commit of install.py.
+"""Print the one-line install command for a reviewed commit of install.py.
 
-The command fetches install.py from one fixed GitHub URL at that commit, with no sign-in, checks it
-against the sha256 printed here, and only then runs it. The sha256 is computed from the commit's own
-bytes, so review the commit, then give the command to people through a channel you trust: the digest in
-the command, not the network, is what authenticates the installer.
+The command fetches install.py from one fixed GitHub URL at that commit, with no sign-in, and runs it.
+Nothing in the command checks the script's content: it is trusted on HTTPS to GitHub and the pinned
+commit, so review the commit before giving the command to people.
 """
 
 import argparse
-import hashlib
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = "ashin-15/lecture-atlas"
-TEMPLATE = """( set -eu
-d=$(mktemp -d)
-trap 'rm -rf -- "$d"' EXIT
-cd "$d"
-curl -qfsS --proto '=https' --max-time 120 \\
-  'https://raw.githubusercontent.com/{repo}/{commit}/install.py' -o install.py
-echo '{digest}  install.py' | sha256sum -c -
-/usr/bin/python3 -I install.py{args} )"""
+# One line with no shell syntax beyond ~ and &&, so it also runs in fish. -f with && keeps a failed or
+# cut-off download from running, including an older copy left at the same path.
+TEMPLATE = ("curl -qfsSm 120 --create-dirs -o ~/.cache/lecture-atlas-install.py "
+            "https://raw.githubusercontent.com/{repo}/{commit}/install.py "
+            "&& /usr/bin/python3 -I ~/.cache/lecture-atlas-install.py{args}")
 
 
 def command(root: Path, commit: str, repo: str = REPO, args: str = "") -> str:
@@ -30,9 +25,11 @@ def command(root: Path, commit: str, repo: str = REPO, args: str = "") -> str:
         raise SystemExit("pass the full 40-character commit id")
     if args and not re.fullmatch(r"( --?[a-z][a-z0-9-]*(=[0-9A-Za-z._-]+)?)+", args):
         raise SystemExit("unsupported installer arguments")
-    blob = subprocess.run(["git", "-C", str(root), "show", f"{commit}:install.py"], check=True,
-                          capture_output=True).stdout
-    return TEMPLATE.format(repo=repo, commit=commit, digest=hashlib.sha256(blob).hexdigest(), args=args)
+    # A commit without the installer would print a command that can only answer 404.
+    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:install.py"],
+                      capture_output=True).returncode:
+        raise SystemExit("that commit has no install.py")
+    return TEMPLATE.format(repo=repo, commit=commit, args=args)
 
 
 def main(argv=None):

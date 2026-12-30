@@ -27,17 +27,10 @@ approved.
 
 ### Installation
 
-Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS, checks its sha256, and runs it without a GitHub sign-in:
+Run this one command in a terminal on CachyOS or Ubuntu 24.04 (x86-64). It downloads the pinned installer over HTTPS and runs it without a GitHub sign-in:
 
 ```sh
-( set -eu
-d=$(mktemp -d)
-trap 'rm -rf -- "$d"' EXIT
-cd "$d"
-curl -qfsS --proto '=https' --max-time 120 \
-  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
-echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
-/usr/bin/python3 -I install.py )
+curl -qfsSm 120 --create-dirs -o ~/.cache/lecture-atlas-install.py https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py && /usr/bin/python3 -I ~/.cache/lecture-atlas-install.py
 ```
 
 ## [0.4.0] - 2026-12-30

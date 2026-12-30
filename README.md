@@ -22,17 +22,10 @@ Lecture Atlas turns English lecture recordings into text on your own computer an
 
 ## Install
 
-You need a 64-bit Intel or AMD computer with CachyOS or Ubuntu 24.04, and `curl`. A script, `install.py`, does the installation. The command below downloads it with `curl`, uses `sha256sum` to check that it is the expected file, and then runs it with Python. Copy the whole block into a terminal; no GitHub account is needed:
+You need a 64-bit Intel or AMD computer with CachyOS or Ubuntu 24.04, and `curl`. A script, `install.py`, does the installation. The command below downloads it with `curl` and then runs it with Python. Copy the line into a terminal; no GitHub account is needed:
 
 ```sh
-( set -eu
-d=$(mktemp -d)
-trap 'rm -rf -- "$d"' EXIT
-cd "$d"
-curl -qfsS --proto '=https' --max-time 120 \
-  'https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py' -o install.py
-echo '435dafb7788d5757320800956726390b40307184bd5c7e5db4ebb63b0bdbe985  install.py' | sha256sum -c -
-/usr/bin/python3 -I install.py )
+curl -qfsSm 120 --create-dirs -o ~/.cache/lecture-atlas-install.py https://raw.githubusercontent.com/ashin-15/lecture-atlas/7490427c8475bde0dc5a41514fc9dce95145d1ca/install.py && /usr/bin/python3 -I ~/.cache/lecture-atlas-install.py
 ```
 
 The script asks before adding any missing system package, and puts Lecture Atlas in your applications menu. Run the same command again to update. [Installing](docs/INSTALLING.md) covers rolling back, uninstalling and what is checked.

@@ -102,13 +102,12 @@ at most seven days, check workflows read no secrets and no step interpolates eve
 ## The install link
 
 The repository must be public for the link to work, since it downloads with no sign-in. After a release
-exists, `tools/bootstrap_command.py --commit <reviewed commit>` prints the one curl
-command (see docs/INSTALLING.md). The commit must be on `main` and `install.py` at that commit
-is what the printed sha256 pins; a later change to `install.py` needs a new reviewed commit and a new
-command. Release notes come from the changelog entry (`compose_notes`), so put the printed command in that
+exists, `tools/bootstrap_command.py --commit <reviewed commit>` prints the one-line curl
+command (see docs/INSTALLING.md). The commit must be on `main`, and the command pins `install.py` as it
+is at that commit; a later change to `install.py` needs a new reviewed commit and a new command. Release notes come from the changelog entry (`compose_notes`), so put the printed command in that
 entry's `### Installation` section before the release is approved. Its `--commit` must be an *earlier*
 commit than the one carrying the changelog, already on `main`, whose `install.py` is the
-reviewed one (the digest cannot name the commit that contains it). Verify the exact command against the published release before announcing it. The installer
+reviewed one (a commit cannot name itself). Verify the exact command against the published release before announcing it. The installer
 only installs releases that are published, immutable and verified, so it complements this process and
 does not publish anything.
 

@@ -9,13 +9,12 @@ The release notes of each installer release carry the exact command. Its shape, 
 `tools/bootstrap_command.py --commit <reviewed commit>`, is:
 
 1. curl fetches `install.py` from one fixed `raw.githubusercontent.com` URL at a **pinned commit**,
-   over HTTPS, following no redirects.
-2. `sha256sum -c` checks the file against the digest written in the command. Only then does
-   `/usr/bin/python3 -I install.py` run.
+   over HTTPS, following no redirects, and saves it as `~/.cache/lecture-atlas-install.py`.
+2. Only after a complete download does `/usr/bin/python3 -I` run that file.
 
-The digest in the command, not the network, is what authenticates the installer, so copy the command
-from a source you trust. A change to `install.py` needs a new reviewed commit and a new command.
-Append flags to the last line (for example `install.py --check`).
+The file stays in `~/.cache` and the next run overwrites it. Copy the command from a source you trust,
+because it decides which script runs. A change to `install.py` needs a new reviewed commit and a new
+command. Append flags to the end of the line (for example `--check`).
 
 ## What the installer does
 
@@ -46,6 +45,9 @@ Append flags to the last line (for example `install.py --check`).
   library database under `$XDG_DATA_HOME/lecture-atlas/backups/`.
 
 ## What is checked, and what is not
+
+The command does not check `install.py` itself. The script is trusted on HTTPS to GitHub and the pinned
+commit, so a wrong script served by GitHub would run, and could skip the checks described above.
 
 The installer does **not** check GitHub's separate release signature (the attestation that
 `gh release verify` reads), because reading it needs a sign-in. `SHA256SUMS` and `MANIFEST.json` come
