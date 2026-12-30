@@ -25,6 +25,7 @@
       </label>
       <button id="open-accounts" disabled><svg viewBox="0 0 20 20"><circle cx="10" cy="7" r="3"/><path d="M4 16c0-3 2.7-5 6-5s6 2 6 5"/></svg><span id="account-chip">No account</span></button>
       <button id="open-mapper" disabled><svg viewBox="0 0 20 20"><circle cx="5" cy="5" r="2.2"/><circle cx="15" cy="6" r="2.2"/><circle cx="10" cy="15" r="2.2"/><path d="m7 5.5 6 .3M6.2 6.8l2.8 6.4M13.8 7.8l-2.6 5.5"/></svg>Map</button>
+      <button type="button" id="open-youtube" disabled><svg viewBox="0 0 20 20"><path d="M8 12l4-4M9 5.5l1.5-1.5a3.5 3.5 0 0 1 5 5L14 10.5M11 14.5 9.5 16a3.5 3.5 0 0 1-5-5L6 9.5"/></svg>YouTube link</button>
       <button id="choose" disabled class="primary"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>Import</button>
     </div>
   </header>
@@ -177,6 +178,46 @@
     </form>
   </dialog>
 
+  <dialog id="youtube-dialog" aria-labelledby="youtube-heading">
+    <form id="youtube-form">
+      <h1 id="youtube-heading">Add from a YouTube link</h1>
+      <label for="youtube-link">Video link</label>
+      <div class="youtube-row">
+        <input id="youtube-link" name="link" required autocomplete="off" spellcheck="false" placeholder="https://www.youtube.com/watch?v=…">
+        <button type="button" id="youtube-lookup">Look up</button>
+      </div>
+      <p id="youtube-found" class="muted-small" role="status">Look up fills in the title from YouTube.</p>
+      <label>Lecture title<input name="title" required maxlength="240"></label>
+      <div class="youtube-row">
+        <label>Course<input name="course" list="known" required maxlength="80" placeholder="Course name or code"></label>
+        <label>Class date<input name="day" type="date" required></label>
+      </div>
+      <fieldset>
+        <legend>Where the words come from</legend>
+        <label class="check"><input type="radio" name="source" value="ytdlp" checked> Get them with yt-dlp</label>
+        <label class="check"><input type="radio" name="source" value="paste"> Paste the transcript</label>
+        <label class="check"><input type="radio" name="source" value="file"> Choose captions or a recording</label>
+      </fieldset>
+      <div data-source="ytdlp">
+        <p class="muted-small">Uses the yt-dlp installed on this computer, with no account or cookies. It takes the captions; with none, it downloads the sound, transcribes it here and deletes it.</p>
+        <label class="check sharing-confirm"><input type="checkbox" id="youtube-permitted"> I have permission to download from this video. YouTube's terms forbid downloading unless YouTube and the video's owner allow it.</label>
+      </div>
+      <div data-source="paste" hidden>
+        <label>Transcript, with its times<textarea name="text" rows="6" spellcheck="false" placeholder="0:00&#10;Welcome back…"></textarea></label>
+        <p class="muted-small">On YouTube, open the description, choose Show transcript, then copy it all.</p>
+      </div>
+      <div data-source="file" hidden>
+        <div class="youtube-row"><span id="youtube-filename" class="muted-small">No file chosen</span><button type="button" id="youtube-choose">Choose file…</button></div>
+        <p class="muted-small">SRT or VTT captions, or your own WAV, MP3 or M4A recording.</p>
+      </div>
+      <p class="muted-small">Captions rarely name speakers, so hiding student questions often misses them. Check the words before creating notes.</p>
+      <div class="youtube-foot">
+        <p id="youtube-feedback" class="dialog-feedback error" role="alert" hidden></p>
+        <div class="actions"><button type="button" id="youtube-cancel">Cancel</button><button class="primary">Add lecture</button></div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="speech-dialog" aria-labelledby="speech-title">
     <h1 id="speech-title">Set up transcription</h1>
     <p>Lecture Atlas turns recordings into text on this computer, and never uploads your audio. It needs these downloads once:</p>
@@ -278,6 +319,7 @@
     </label>
     <details class="notes-more">
       <summary>Hide personal details <span id="notes-redaction-summary"></span></summary>
+      <p id="nred-captions" class="muted-small" hidden>This lecture came from a YouTube link. Its words rarely name speakers, so hiding student questions often misses them.</p>
       <div class="redaction-controls">
         <label class="check"><input type="checkbox" id="nred-qa" checked> Q&amp;A / student lines</label>
         <label class="check"><input type="checkbox" id="nred-emails" checked> Emails</label>

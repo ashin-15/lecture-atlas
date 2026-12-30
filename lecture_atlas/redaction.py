@@ -211,6 +211,10 @@ def format_clock(seconds: float | None) -> str:
     return f"{minutes:02d}:{whole_secs:02d}{frac_str}"
 
 
+def is_qa_line(line: str) -> bool:
+    return bool(_QA_LINE.match(line))
+
+
 @dataclass(frozen=True)
 class RedactionOptions:
     redact_qa: bool = True

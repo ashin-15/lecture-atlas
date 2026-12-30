@@ -1,0 +1,131 @@
+{
+ "wireMagic": "pb3",
+ "events": [
+  {
+   "tStartMs": 8711,
+   "dDurationMs": 499,
+   "segs": [
+    {
+     "utf8": "Hi."
+    }
+   ]
+  },
+  {
+   "tStartMs": 9210,
+   "dDurationMs": 5020,
+   "segs": [
+    {
+     "utf8": "This is the first lecture\nin MIT's course 18.06,"
+    }
+   ]
+  },
+  {
+   "tStartMs": 14230,
+   "dDurationMs": 5200,
+   "segs": [
+    {
+     "utf8": "linear algebra, and\nI'm Gilbert Strang."
+    }
+   ]
+  },
+  {
+   "tStartMs": 19430,
+   "dDurationMs": 4010,
+   "segs": [
+    {
+     "utf8": "The text for the\ncourse is this book,"
+    }
+   ]
+  },
+  {
+   "tStartMs": 23440,
+   "dDurationMs": 2630,
+   "segs": [
+    {
+     "utf8": "Introduction to Linear Algebra."
+    }
+   ]
+  },
+  {
+   "tStartMs": 26070,
+   "dDurationMs": 6659,
+   "segs": [
+    {
+     "utf8": "And the course web page, which\nhas got a lot of exercises from"
+    }
+   ]
+  },
+  {
+   "tStartMs": 32729,
+   "dDurationMs": 5741,
+   "segs": [
+    {
+     "utf8": "the past, MatLab codes, the\nsyllabus for the course,"
+    }
+   ]
+  },
+  {
+   "tStartMs": 38470,
+   "dDurationMs": 5590,
+   "segs": [
+    {
+     "utf8": "is web.mit.edu/18.06."
+    }
+   ]
+  },
+  {
+   "tStartMs": 44060,
+   "dDurationMs": 3290,
+   "segs": [
+    {
+     "utf8": "And this is the first\nlecture, lecture one."
+    }
+   ]
+  },
+  {
+   "tStartMs": 49920,
+   "dDurationMs": 5570,
+   "segs": [
+    {
+     "utf8": "So, and later we'll give the\nweb address for viewing these,"
+    }
+   ]
+  },
+  {
+   "tStartMs": 55490,
+   "dDurationMs": 1780,
+   "segs": [
+    {
+     "utf8": "videotapes."
+    }
+   ]
+  },
+  {
+   "tStartMs": 57270,
+   "dDurationMs": 1930,
+   "segs": [
+    {
+     "utf8": "Okay, so what's in\nthe first lecture?"
+    }
+   ]
+  },
+  {
+   "tStartMs": 62680,
+   "dDurationMs": 2850,
+   "segs": [
+    {
+     "utf8": "This is my plan."
+    }
+   ]
+  },
+  {
+   "tStartMs": 65530,
+   "dDurationMs": 3810,
+   "segs": [
+    {
+     "utf8": "The fundamental problem\nof linear algebra,"
+    }
+   ]
+  }
+ ]
+}

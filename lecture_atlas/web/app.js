@@ -4,6 +4,7 @@ const audio = $('audio');
 const search = $('#search');
 const seek = $('#seek');
 const importDialog = $('#import-dialog');
+const youtubeDialog = $('#youtube-dialog');
 const accountsDialog = $('#accounts-dialog');
 const consentDialog = $('#consent-dialog');
 const notesConsentDialog = $('#notes-consent-dialog');
@@ -54,6 +55,11 @@ function makeIconSvg(pathD) {
   path.setAttribute('d', pathD);
   svg.append(path);
   return svg;
+}
+
+function setImportButtons(disabled) {
+  $('#choose').disabled = disabled;
+  $('#open-youtube').disabled = disabled;
 }
 
 function isClassChangeBusy() {
@@ -646,7 +652,7 @@ function patchChapterLabels(updated) {
 }
 
 function hasActiveHandoff() {
-  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open || speechDialog.open || photoDialog.open || deletePhotoDialog.open;
+  return consentDialog.open || notesConsentDialog.open || renameDialog.open || deleteDialog.open || speechDialog.open || youtubeDialog.open || photoDialog.open || deletePhotoDialog.open;
 }
 
 function busyReasonForDelete() {
@@ -735,7 +741,7 @@ function showEmptyLibrary(refreshFailed = false) {
   search.value = '';
   search.disabled = true;
   $('#open-mapper').disabled = true;
-  $('#choose').disabled = importBusy;
+  setImportButtons(importBusy);
   $('#open-accounts').disabled = false;
   $('#reader .heading').hidden = true;
   $('#study-notes').hidden = true;
@@ -762,7 +768,7 @@ function showEmptyLibrary(refreshFailed = false) {
 
 function setNavigationFrozen(frozen) {
   for (const btn of document.querySelectorAll('#chapters .chapter, #chapters .chapter-action')) btn.disabled = frozen;
-  for (const sel of ['#view-notes', '#view-explanation', '#view-transcript', '#tab-timeline', '#tab-map', '#open-mapper', '#choose', '#search']) {
+  for (const sel of ['#view-notes', '#view-explanation', '#view-transcript', '#tab-timeline', '#tab-map', '#open-mapper', '#choose', '#open-youtube', '#search']) {
     const el = $(sel);
     if (el) el.disabled = frozen || (sel === '#search' && !chapters.length) || (sel === '#open-mapper' && !chapter);
   }
@@ -789,7 +795,7 @@ async function loadLibrary(selected, auto = false, position = 0) {
   const targetId = (selected != null && chapters.some(c => c.id === selected)) ? selected : chapters[0].id;
   if (ticket === request) await openChapter(targetId, undefined, auto, targetId === selected ? position : 0);
   search.disabled = false;
-  $('#choose').disabled = importBusy;
+  setImportButtons(importBusy);
   $('#open-accounts').disabled = false;
   $('#open-mapper').disabled = false;
   send({ action: 'accounts_state' });
@@ -2305,6 +2311,7 @@ function requestNotesPreview() {
 function openNotesConsentDialog() {
   if (!chapter || isClassChangeBusy()) return;
   notesPickerKey = '';
+  $('#nred-captions').hidden = !chapter.youtube;
   $('#include-reconstruction').checked = false;
   dialogFeedback('#notes-photo-feedback', '');
   requestNotesPreview();
@@ -2502,6 +2509,118 @@ $('#empty-refresh-btn').onclick = () => {
   loadLibrary().catch(() => showEmptyLibrary(true));
 };
 $('#cancel').onclick = () => importDialog.close();
+
+// The dialog keeps what was typed until a lecture is added or Cancel is pressed.
+const youtubeForm = $('#youtube-form');
+const youtubeFields = youtubeForm.elements;
+let youtubeRequest = 0;
+
+function youtubeStatus(text) {
+  $('#youtube-found').textContent = text;
+}
+
+function showYoutubeSource() {
+  for (const part of youtubeForm.querySelectorAll('[data-source]')) {
+    part.hidden = part.dataset.source !== youtubeFields.source.value;
+  }
+  youtubeFields.text.required = youtubeFields.source.value === 'paste';
+  $('#youtube-permitted').required = youtubeFields.source.value === 'ytdlp';
+}
+
+function resetYoutube() {
+  youtubeRequest++;
+  youtubeForm.reset();
+  $('#youtube-filename').textContent = 'No file chosen';
+  youtubeStatus('Look up fills in the title from YouTube.');
+  dialogFeedback('#youtube-feedback', '');
+  showYoutubeSource();
+}
+
+function openYoutube() {
+  if (isClassChangeBusy() || importBusy) return;
+  if (!youtubeFields.link.value) {
+    resetYoutube();
+    youtubeFields.course.value = (!chapter || chapter.sample) ? '' : chapter.course;
+    youtubeFields.day.value = new Date().toLocaleDateString('en-CA');
+  }
+  // Permission is asked for every time.
+  $('#youtube-permitted').checked = false;
+  send({ action: 'youtube_open' });
+  $('#youtube-filename').textContent = 'No file chosen';
+  youtubeDialog.showModal();
+}
+
+$('#open-youtube').onclick = openYoutube;
+$('#youtube-cancel').onclick = () => {
+  youtubeDialog.close();
+  resetYoutube();
+};
+youtubeDialog.addEventListener('cancel', resetYoutube);
+youtubeFields.link.oninput = () => {
+  youtubeRequest++;
+  youtubeStatus('Look up fills in the title from YouTube.');
+  dialogFeedback('#youtube-feedback', '');
+};
+$('#youtube-lookup').onclick = () => {
+  dialogFeedback('#youtube-feedback', '');
+  youtubeStatus('Asking YouTube…');
+  send({ action: 'youtube_lookup', link: youtubeFields.link.value, request_id: ++youtubeRequest });
+};
+for (const radio of youtubeForm.querySelectorAll('[name="source"]')) radio.onchange = showYoutubeSource;
+$('#youtube-choose').onclick = () => send({ action: 'youtube_file' });
+youtubeForm.onsubmit = event => {
+  event.preventDefault();
+  dialogFeedback('#youtube-feedback', '');
+  send({
+    action: 'youtube_add',
+    link: youtubeFields.link.value,
+    course: youtubeFields.course.value,
+    title: youtubeFields.title.value,
+    day: youtubeFields.day.value,
+    source: youtubeFields.source.value,
+    text: youtubeFields.source.value === 'paste' ? youtubeFields.text.value : '',
+    permitted: $('#youtube-permitted').checked,
+  });
+};
+
+function receiveYoutube({ event, value, name, request_id }) {
+  if (event === 'youtube_found' || event === 'youtube_lookup_error') {
+    if (request_id !== youtubeRequest) return;
+    if (event === 'youtube_found') {
+      youtubeFields.title.value = value.title;
+      youtubeStatus(value.channel ? `Found on YouTube · ${value.channel}` : 'Found on YouTube');
+    } else {
+      youtubeStatus('');
+      dialogFeedback('#youtube-feedback', value, true);
+    }
+  } else if (event === 'youtube_file') {
+    $('#youtube-filename').textContent = name;
+  } else if (event === 'youtube_started') {
+    youtubeDialog.close();
+    importBusy = true;
+    setImportButtons(true);
+    notice('');
+    importNotice('Adding the video… You can keep reading.');
+  } else if (event === 'youtube_exists') {
+    importBusy = false;
+    setImportButtons(false);
+    importNotice('');
+    youtubeDialog.close();
+    resetYoutube();
+    notice('This video is already in your library.');
+    if (!hasActiveHandoff()) loadLibrary(value).catch(showError);
+  } else if (event === 'youtube_error') {
+    importBusy = false;
+    setImportButtons(false);
+    importNotice('');
+    if (!youtubeDialog.open && hasActiveHandoff()) {
+      notice(`${value} Open YouTube link to try again.`, true);
+    } else {
+      if (!youtubeDialog.open) openYoutube();
+      dialogFeedback('#youtube-feedback', value, true);
+    }
+  }
+}
 
 const SPEECH_STEPS = {
   uv: 'Downloading uv', python: 'Preparing Python 3.12', packages: 'Installing the Python packages',
@@ -2947,7 +3066,7 @@ async function finishDeleteSuccess(deleted, message) {
   $('#empty-library').hidden = true;
   $('#reader .heading').hidden = false;
   search.disabled = false;
-  $('#choose').disabled = importBusy;
+  setImportButtons(importBusy);
   $('#open-mapper').disabled = false;
   if (newerSurvivingSelected && chapters.some(c => c.id === previousSelectedId)) {
     renderChapterList();
@@ -3029,14 +3148,16 @@ $('#details').onsubmit = event => {
   event.preventDefault();
   importDialog.close();
   importBusy = true;
-  $('#choose').disabled = true;
+  setImportButtons(true);
   notice('');
   importNotice('Importing locally… You can keep reading.');
   send({ action: 'import', course: fields.course.value, title: fields.title.value, day: fields.day.value });
 };
 
 window.receive = message => {
-  if (message.event === 'update_checked') {
+  if (message.event.startsWith('youtube_')) {
+    receiveYoutube(message);
+  } else if (message.event === 'update_checked') {
     const { status, latest } = message.value;
     $('#check-updates').disabled = false;
     $('#view-release').hidden = status !== 'newer';
@@ -3188,13 +3309,15 @@ window.receive = message => {
     if (importBusy && !$('#cancel-import').hidden) importNotice(`Transcribing ${message.value}%… You can keep reading.`);
   } else if (message.event === 'import_cancelled') {
     importBusy = false;
-    $('#choose').disabled = false;
+    setImportButtons(false);
     importNotice('');
     notice('Import cancelled. No lecture was added.');
   } else if (message.event === 'imported') {
+    // Only a YouTube import leaves what was typed behind.
+    if (youtubeFields.link.value && !youtubeDialog.open) resetYoutube();
     importBusy = false;
     importNotice('');
-    $('#choose').disabled = false;
+    setImportButtons(false);
     if (hasActiveHandoff()) {
       notice('Lecture imported. Finish your open dialog before opening it.');
       refreshCatalog().catch(showError);
@@ -3203,7 +3326,7 @@ window.receive = message => {
     }
   } else if (message.event === 'import_error') {
     importBusy = false;
-    $('#choose').disabled = false;
+    setImportButtons(false);
     importNotice('');
     notice(message.value, true);
   } else if (message.event === 'gemma_files') {

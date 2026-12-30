@@ -13,6 +13,7 @@ Lecture Atlas turns English lecture recordings into text on your own computer an
 - **Replay from the words.** Select a passage and the recording moves there. Listen at 1× to 2× speed.
 - **Search every lecture.** Find words in any order, or put them in quotation marks to match exactly.
 - **Import what you have.** WAV, MP3 and M4A recordings, SRT and WebVTT captions, or plain text notes.
+- **Start from a YouTube link.** Get a video's captions with your own copy of yt-dlp, or paste its transcript. [More](docs/USER-GUIDE.md#youtube-links).
 - **Keep courses in order.** Each course has its own heading, with lectures listed by class date.
 - **Write study notes, if you want them.** Claude or ChatGPT can write notes, formulas and a concept map from the transcript, plus the lecture's note photos with Claude Code or Codex. **Show sources** lists the exact quotes, times and photos behind each block.
 
@@ -38,7 +39,7 @@ The script asks before adding any missing system package, and puts Lecture Atlas
 
 ## What leaves your computer
 
-Your recordings never do. Transcript text leaves only when you ask for notes or a map and press the button in the dialog, where you can read the exact text first. With Claude Code or Codex, every note photo in the lecture goes with study notes; remove a photo from the lecture to keep it on your computer. It goes to the one service you selected:
+Your recordings never do. A [YouTube link](docs/USER-GUIDE.md#youtube-links) contacts YouTube when you look it up or download from it. Transcript text leaves only when you ask for notes or a map and press the button in the dialog, where you can read the exact text first. With Claude Code or Codex, every note photo in the lecture goes with study notes; remove a photo from the lecture to keep it on your computer. It goes to the one service you selected:
 
 | You use | Text goes to | Cost |
 | --- | --- | --- |

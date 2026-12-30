@@ -62,6 +62,7 @@ REQUIRED = (
     "setup-asr",
     "lecture_atlas/__init__.py",
     "lecture_atlas/__main__.py",
+    "lecture_atlas/youtube.py",
     "lecture_atlas/samples/history.json",
     "lecture_atlas/samples/history.wav",
     "lecture_atlas/samples/math.json",

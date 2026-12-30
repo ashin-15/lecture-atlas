@@ -1,0 +1,18 @@
+Transcript
+
+
+Transcript
+
+
+0:000 secondsHi.
+0:099 secondsThis is the first lecture in MIT's course 18.06, linear algebra, and I'm Gilbert Strang.
+0:1919 secondsThe text for the course is this book, Introduction to Linear Algebra.
+0:2626 secondsAnd the course web page, which has got a lot of exercises from
+0:3232 secondsthe past, MatLab codes, the syllabus for the course, is web.mit.edu/18.06.
+0:4444 secondsAnd this is the first lecture, lecture one.
+0:4747 secondsSo, and later we'll give the web address for viewing these, videotapes.
+0:5757 secondsOkay, so what's in the first lecture?
+0:5959 secondsThis is my plan.
+1:051 minute, 5 secondsThe fundamental problem of linear algebra, which is to solve a system of linear equations.
+1:131 minute, 13 secondsSo let's start with a case when we have some number of equations, say n equations and n unknowns.
+1:211 minute, 21 secondsSo an equal number of equations and unknowns. That's the normal, nice case.

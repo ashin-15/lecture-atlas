@@ -15,6 +15,7 @@ from .asr import TranscriptionHook
 from .intake import AUDIO, TRANSCRIPTS, decode_audio, duration, encode_replay, read_transcript
 from .models import Passage, annotate
 from .photos import MAX_PHOTOS_PER_LECTURE, is_safe_photo_id, is_safe_photo_name, save_normalized_jpeg
+from .youtube import join, remove_leftover_downloads
 
 SAMPLES = Path(__file__).parent / "samples"
 REPLAY_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:wav|opus)$")
@@ -87,6 +88,10 @@ CREATE TABLE IF NOT EXISTS photos (
     added_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS photos_lecture_order ON photos(lecture, position, id);
+CREATE TABLE IF NOT EXISTS youtube_videos (
+    lecture INTEGER PRIMARY KEY REFERENCES lectures,
+    video TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS pending_photo_cleanup (
     id INTEGER PRIMARY KEY,
     filename TEXT NOT NULL UNIQUE,
@@ -94,6 +99,19 @@ CREATE TABLE IF NOT EXISTS pending_photo_cleanup (
     created_at TEXT NOT NULL
 );
 """
+
+
+class AlreadyInLibrary(ValueError):
+    def __init__(self, lecture: int):
+        super().__init__("This video is already in your library.")
+        self.lecture = lecture
+
+
+def _details(course: str, title: str, day: str) -> tuple[str, str, str]:
+    course, title = course.strip(), title.strip()
+    if not course or not title:
+        raise ValueError("Enter a course and lecture title.")
+    return course, title, date.fromisoformat(day).isoformat()
 
 
 class Library:
@@ -159,6 +177,7 @@ class Library:
                     sample_key=sample_key,
                 )
         self.retry_pending_cleanups()
+        remove_leftover_downloads(directory)
 
     @staticmethod
     def _refuse_newer_format(db):
@@ -213,18 +232,22 @@ class Library:
         *,
         run=subprocess.run,
         before_save=lambda: None,
+        video: str | None = None,
+        keep_replay: bool = True,
     ) -> int:
-        course, title = course.strip(), title.strip()
-        if not course or not title:
-            raise ValueError("Enter a course and lecture title.")
-        day = date.fromisoformat(day).isoformat()
+        """`video` is the YouTube ID these words belong to; `keep_replay` False keeps only the words."""
+        course, title, day = _details(course, title, day)
         if not path.is_file():
             raise ValueError("Choose a local file.")
         extension = path.suffix.lower()
         if extension in TRANSCRIPTS:
             passages = read_transcript(path)
-            with self.connect() as db:
-                return self._insert(db, course, title, day, passages)
+            if video:
+                if extension == ".txt":
+                    raise ValueError("Choose an SRT or VTT file, which has times.")
+                passages = join(passages)
+            with self._write_transaction() as db:
+                return self._save(db, video, course, title, day, passages)
         if extension not in AUDIO:
             raise ValueError("Choose a WAV, MP3, M4A, SRT, VTT or TXT file.")
 
@@ -235,13 +258,14 @@ class Library:
             # The replay copy is made while the model listens. Leaving this block waits for the
             # encoder, so the cleanup below never removes files it is still writing.
             with ThreadPoolExecutor(1) as beside:
-                encoding = beside.submit(encode_replay, target, run)
+                encoding = beside.submit(encode_replay, target, run) if keep_replay else None
                 passages = speech.transcribe(target)
                 seconds = duration(target)
-                replay = encoding.result()
+                replay = encoding.result() if encoding else target
             before_save()
-            with self.connect() as db:
-                lecture = self._insert(db, course, title, day, passages, replay, seconds)
+            with self._write_transaction() as db:
+                lecture = self._save(db, video, course, title, day, passages,
+                                     replay if keep_replay else None, seconds if keep_replay else None)
                 if replay != target:
                     # Opus replay copies require format 2; format 3 is reserved for libraries holding photos.
                     db.execute(
@@ -253,8 +277,33 @@ class Library:
             target.with_suffix(".opus").unlink(missing_ok=True)
             raise
         # Only after the lecture is committed: until then the WAV is the only finished copy.
-        if replay != target:
+        if replay != target or not keep_replay:
             target.unlink()
+        return lecture
+
+    def import_passages(self, passages: list[Passage], course: str, title: str, day: str, *,
+                        video: str, before_save=lambda: None) -> int:
+        course, title, day = _details(course, title, day)
+        before_save()
+        with self._write_transaction() as db:
+            return self._save(db, video, course, title, day, passages)
+
+    def youtube_lecture(self, video: str) -> int | None:
+        with self.connect() as db:
+            row = db.execute("SELECT lecture FROM youtube_videos WHERE video=?", (video,)).fetchone()
+        return row["lecture"] if row else None
+
+    def _save(self, db, video, course, title, day, passages, audio=None, seconds=None) -> int:
+        """Inside a write transaction, so two imports of one video cannot both be saved."""
+        if video and (row := db.execute("SELECT lecture FROM youtube_videos WHERE video=?", (video,)).fetchone()):
+            raise AlreadyInLibrary(row["lecture"])
+        lecture = self._insert(db, course, title, day, passages, audio, seconds)
+        if video:
+            db.execute("INSERT INTO youtube_videos(lecture, video) VALUES(?,?)", (lecture, video))
+            db.execute(
+                "UPDATE library_meta SET value = CAST(MAX(CAST(value AS INTEGER), 4) AS TEXT) "
+                "WHERE key = 'data_format'"
+            )
         return lecture
 
     @staticmethod
@@ -562,6 +611,7 @@ class Library:
             db.execute("DELETE FROM study_notes WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM concept_maps WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM passages WHERE lecture = ?", (lecture_id,))
+            db.execute("DELETE FROM youtube_videos WHERE lecture = ?", (lecture_id,))
             db.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
 
         if audio_to_clean is not None:
@@ -898,7 +948,8 @@ class Library:
                 dict(r)
                 for r in db.execute("""
                 SELECT l.id, course, title, day, seconds, sample, count(*) AS passages,
-                       sum(tag='Gap') AS gaps
+                       sum(tag='Gap') AS gaps,
+                       EXISTS(SELECT 1 FROM youtube_videos y WHERE y.lecture=l.id) AS youtube
                 FROM lectures l JOIN passages p ON p.lecture=l.id
                 GROUP BY l.id ORDER BY day, l.id""")
             ]
@@ -1031,9 +1082,8 @@ class Library:
                     position += 1
                 # Record format 3 only once a library holds at least one note photo.
                 db.execute(
-                    "UPDATE library_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
-                    "WHERE key = 'data_format'",
-                    (DATA_FORMAT,),
+                    "UPDATE library_meta SET value = CAST(MAX(CAST(value AS INTEGER), 3) AS TEXT) "
+                    "WHERE key = 'data_format'"
                 )
         except BaseException:
             for _, _, _, target in prepared:

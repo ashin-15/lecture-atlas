@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
-from lecture_atlas import DATA_FORMAT
 from lecture_atlas.library import Library
 from lecture_atlas.photos import MAX_LONG_SIDE, MAX_PHOTOS_PER_LECTURE
 from lecture_atlas.server import serve
@@ -90,8 +89,7 @@ class PhotoStorageTests(unittest.TestCase):
         return path
 
     def test_data_format_stays_1_until_photo_is_added_and_survives_restart(self):
-        # Intent: LEA-124 part 1 raises DATA_FORMAT to 3 only once a library holds a photo; photos persist.
-        self.assertEqual(DATA_FORMAT, 3)
+        # Intent: LEA-124 part 1 records format 3 only once a library holds a photo; photos persist.
         self.assertEqual(self._recorded_format(), "1")
 
         p1 = self._write_png("board1.png", 640, 480)

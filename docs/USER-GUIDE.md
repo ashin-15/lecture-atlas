@@ -13,6 +13,24 @@ How to use the app, and what it stores and sends. To install it, see the [README
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
 - Add up to 20 note photos to any lecture with **+ Add photos** under its title. The app keeps its own upright JPEG copy (at most 2,000 pixels on the long side, with location data stripped) and leaves your original untouched. Select a thumbnail to open it full size or remove it. **Create study notes** and **Update notes** have the same button, **+ Add images**, in their **Note photos** row. An image added there stays with the lecture even if you cancel. Any account can add images; only Claude Code and Codex can send them, and they send every photo in the lecture.
 
+## YouTube links
+
+**YouTube link**, beside **Import**, makes a lecture from one English YouTube video. Paste a watch, youtu.be, live, Shorts or embed link; only the video's 11-character ID is kept, so playlist and time parts are dropped. The app never opens or plays the video, and has no link back to it.
+
+**Look up** asks YouTube for the title and channel. Typing the title yourself works too. A video already in your library opens its lecture instead of making another.
+
+The words can come from three places:
+
+- **Get them with yt-dlp.** This needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) installed from your package manager; Lecture Atlas does not include it. You confirm each time that you have permission to download: YouTube's terms forbid downloading unless YouTube and the video's owner allow it. No account, cookies or yt-dlp configuration file is used. It takes the uploader's English captions, or YouTube's automatic ones. With neither, it downloads the sound only, transcribes it on your computer (see [Transcription](#transcription)) and deletes the download. YouTube may block the download, and an old yt-dlp may stop working.
+- **Paste the transcript.** On YouTube, open the description, choose **Show transcript** and copy the whole panel. Lines you type yourself need a time such as `1:05` or `1:02:03` in front. Times must not run backwards.
+- **Choose captions or a recording.** An SRT or WebVTT file, or your own WAV, MP3 or M4A recording. A recording chosen here is transcribed and not copied into the library, so it cannot be replayed. Use **Import** if you want replay.
+
+Captions are grouped into passages of about 15 seconds. Notes quote these passages with their times, but nothing can be replayed. Captions rarely name speakers, so **Hide personal details** often misses student questions; read the words before creating notes. The video link, lecture title and channel name are not part of what is sent to an AI service.
+
+YouTube sees your network address when you press **Look up** or let yt-dlp download. Pasting a transcript or choosing a file without **Look up** contacts nothing.
+
+A library holding a YouTube lecture cannot be opened by an older version of Lecture Atlas.
+
 ## Version and updates
 
 The foot of the **Courses** panel shows the version you are running; fold the panel away and it hides with it. **Check for updates** makes one request to GitHub's latest-release link for Lecture Atlas. GitHub sees your network address and the app's name, and nothing from your library. The app never checks by itself and never downloads or installs anything. When a newer version exists, **View release** opens its page in your browser, with what changed and the install command for you to run.
@@ -83,7 +101,7 @@ Speech recognition can be wrong. Check uncertain wording against the audio. The 
 
 ## Stored data
 
-The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, and `0600` `accounts.json` metadata. Claude API keys are kept only in the OS keyring. The Claude Code and Codex options store no sign-in here; those programs keep their own. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
+The library lives in `lecture-atlas` under the XDG data directory (normally `~/.local/share`). It contains an unencrypted SQLite database (including saved concept maps with zero credentials), local replay copies, the video ID of each YouTube lecture, and `0600` `accounts.json` metadata. Claude API keys are kept only in the OS keyring. The Claude Code and Codex options store no sign-in here; those programs keep their own. ChatGPT OAuth tokens are stored separately in the OS keyring (**Secret 1**) when available or a `0600` `credentials.vault.json` fallback, tracking the owning backend per credential so disconnect targets the right store. Protect that folder like the recordings.
 
 ## Retired local Gemma
 

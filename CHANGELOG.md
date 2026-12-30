@@ -10,6 +10,14 @@ approved.
 
 ## [Unreleased]
 
+### Breaking
+
+- **A library holding a YouTube lecture cannot be opened by an older version.** Adding one raises the library format.
+
+### Added
+
+- **YouTube link** makes a lecture from one video, with its timestamps: captions through your own copy of yt-dlp, a pasted transcript, or your own captions or recording. The app never opens or plays the video.
+
 ## [0.5.0] - 2026-12-31
 
 ### Breaking

@@ -149,6 +149,20 @@ form input { min-width: 0; }
 .actions { justify-content: flex-end; gap: 10px; margin-top: 22px; }
 dialog.wide { width: min(760px, 95vw); max-height: 90vh; overflow-y: auto; }
 #speech-dialog { width: min(480px, 95vw); }
+#youtube-dialog { width: min(520px, 95vw); max-height: 90vh; overflow-y: auto; }
+#youtube-form label:not(.check), #youtube-form > label { margin: 12px 0 0; }
+#youtube-form > label[for="youtube-link"] { font-size: 13px; }
+#youtube-form .youtube-row { display: flex; align-items: end; gap: 10px; margin-top: 6px; }
+#youtube-form .youtube-row > :first-child { flex: 1; min-width: 0; }
+#youtube-form fieldset { border: 0; margin: 14px 0 0; padding: 0; }
+#youtube-form legend { padding: 0; font-size: 13px; margin-bottom: 4px; }
+#youtube-form fieldset .check { display: flex; margin: 6px 0; }
+#youtube-form .check input { flex: none; }
+/* The error and the buttons stay in view when the window is small. */
+.youtube-foot { position: sticky; bottom: -24px; margin: 0 -24px -24px; padding: 4px 24px 24px; background: var(--rail); }
+.youtube-foot .actions { margin-top: 14px; }
+#youtube-form textarea { width: 100%; resize: vertical; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+#youtube-filename { overflow-wrap: anywhere; align-self: center; }
 /* Progress and the buttons stay in view when the list is taller than a small window. */
 #speech-foot { position: sticky; bottom: -24px; margin-bottom: -24px; padding-bottom: 24px; background: var(--rail); }
 #speech-foot .actions { margin-top: 16px; }

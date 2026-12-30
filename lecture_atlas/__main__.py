@@ -29,7 +29,7 @@ GLib.set_prgname("lecture-atlas")
 
 from gi.repository import Gdk, Gtk, WebKit2
 
-from . import asr, speech_setup, updates
+from . import asr, speech_setup, updates, youtube
 from .cloud_notes import (
     NOTES_PROVIDERS,
     held_reply,
@@ -41,7 +41,7 @@ from .cloud_notes import (
 )
 from .gemma_cleanup import delete_gemma_files, gemma_files_status
 from .intake import AUDIO, TRANSCRIPTS
-from .library import Library
+from .library import AlreadyInLibrary, Library
 from .local_cli import ClaudeCodeClient, CodexClient
 from .mapper import prepare_consent_preview, refresh_account_models, run_mapping
 from .photos import PHOTO_EXTENSIONS, is_safe_photo_id
@@ -264,6 +264,9 @@ class Desktop:
     setup_command = (sys.executable, "-I", speech_setup.__file__)
     setup_job = None
     update_check_busy = False
+    # The caption file or recording chosen in the YouTube dialog, and whether speech setup was for it.
+    youtube_path = None
+    speech_for_youtube = False
     # The version View release opens; the page never supplies an address.
     newer_release = None
 
@@ -346,15 +349,16 @@ class Desktop:
             return  # A lost bookmark must not stop reading or closing; the next report retries.
         self.saved_reading = self.reading
 
-    def choose(self):
+    def choose(self, title="Import a lecture", suffixes=(*AUDIO, *TRANSCRIPTS),
+               kinds="Audio or transcript · WAV, MP3, M4A, SRT, VTT, TXT"):
         chooser = Gtk.FileChooserDialog(
-            title="Import a lecture", transient_for=self.window, action=Gtk.FileChooserAction.OPEN
+            title=title, transient_for=self.window, action=Gtk.FileChooserAction.OPEN
         )
         chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
         chooser.set_default_response(Gtk.ResponseType.OK)
         files = Gtk.FileFilter()
-        files.set_name("Audio or transcript · WAV, MP3, M4A, SRT, VTT, TXT")
-        for suffix in [*AUDIO, *TRANSCRIPTS]:
+        files.set_name(kinds)
+        for suffix in suffixes:
             files.add_pattern("*" + suffix)
             files.add_pattern("*" + suffix.upper())
         chooser.add_filter(files)
@@ -395,6 +399,14 @@ class Desktop:
             return False
         return True
 
+    def _ask_for_speech_setup(self):
+        self.notify("speech_needed", {"downloads": speech_setup.downloads(asr.VENV), "dest": str(asr.VENV),
+                                      "ffmpeg_missing": not shutil.which("ffmpeg")})
+
+    def _notify_youtube_file(self):
+        self.notify("youtube_file", name=self.youtube_path.name,
+                    audio=self.youtube_path.suffix.lower() in AUDIO)
+
     def _notify_selected(self):
         self.notify(
             "selected",
@@ -413,13 +425,16 @@ class Desktop:
         def _finish():
             self.setup_job = None
             if job.cancelled:
-                self.pending = None
+                self._forget_speech_file()
                 self.notify("speech_cancelled")
             elif error or not self._speech_ready():
                 self.notify("speech_error", error or "Setup finished, but transcription is still not ready.")
             else:
                 self.notify("speech_done")
-                self._notify_selected()
+                if self.speech_for_youtube:
+                    self._notify_youtube_file()
+                else:
+                    self._notify_selected()
             return False
 
         GLib.idle_add(_finish)
@@ -456,22 +471,24 @@ class Desktop:
             self.pending = self.choose()
             if not self.pending:
                 return
+            self.speech_for_youtube = False
             if self.pending.suffix.lower() in AUDIO and not self._speech_ready():
-                self.notify("speech_needed", {"downloads": speech_setup.downloads(asr.VENV), "dest": str(asr.VENV),
-                                              "ffmpeg_missing": not shutil.which("ffmpeg")})
+                self._ask_for_speech_setup()
             else:
                 self._notify_selected()
         elif action == "speech_setup":
-            if self.pending and not self.setup_job and not self.job:
+            chosen = self.youtube_path if self.speech_for_youtube else self.pending
+            if chosen and not self.setup_job and not self.job:
                 command = [*self.setup_command, "--yes", "--progress", "--dest", str(asr.VENV)]
                 self.setup_job = SetupJob(command)
                 self._start_critical_thread(self._handle_speech_setup, self.setup_job)
         elif action == "cancel_speech_setup":
             if self.setup_job:
                 self.setup_job.cancel()
-            elif not (self.pending and self._speech_ready()):  # ready: setup won the race and the form is open
+            elif not ((self.youtube_path if self.speech_for_youtube else self.pending)
+                      and self._speech_ready()):  # ready: setup won the race and the form is open
                 # Setup may have failed just before this arrived, so the page is still waiting to be closed.
-                self.pending = None
+                self._forget_speech_file()
                 self.notify("speech_cancelled")
         elif action == "import" and self.pending and not self.job and not self.delete_busy and not self.rename_busy:
             # JavaScript can name a chapter, never a path to open.
@@ -481,6 +498,14 @@ class Desktop:
             self.job = job
             self.import_thread = Thread(target=self.import_file, args=(path, message, job))
             self.import_thread.start()
+        elif action == "youtube_open":
+            self.youtube_path = None
+        elif action == "youtube_lookup":
+            self._handle_youtube_lookup(message)
+        elif action == "youtube_file":
+            self._handle_youtube_file()
+        elif action == "youtube_add":
+            self._handle_youtube_add(message)
         elif action == "cancel_import":
             if self.job:
                 self.job.cancel()
@@ -631,6 +656,75 @@ class Desktop:
             self._start_critical_thread(self._handle_run_map, message)
         elif action == "cancel_map":
             self._map_cancel.set()
+
+    def _forget_speech_file(self):
+        if self.speech_for_youtube:
+            self.youtube_path = None
+        else:
+            self.pending = None
+
+    def _handle_youtube_lookup(self, message):
+        request = message.get("request_id")
+        try:
+            video = youtube.video_id(message.get("link", ""))
+        except ValueError as error:
+            self.notify("youtube_lookup_error", str(error), request_id=request)
+            return
+        existing = self.library.youtube_lecture(video)
+        if existing is not None:
+            self.notify("youtube_exists", existing)
+            return
+
+        def _look_up():
+            try:
+                event, value = "youtube_found", youtube.look_up(video)
+            except ValueError as error:
+                event, value = "youtube_lookup_error", str(error)
+            GLib.idle_add(lambda: self.notify(event, value, request_id=request))
+
+        # Daemon: closing the window never waits for YouTube.
+        Thread(target=_look_up, daemon=True).start()
+
+    def _handle_youtube_file(self):
+        if self.job or self.setup_job:
+            return
+        chosen = self.choose("Choose captions or a recording", (".srt", ".vtt", *AUDIO),
+                             "Captions or recording · SRT, VTT, WAV, MP3, M4A")
+        if not chosen:
+            return
+        self.youtube_path = chosen
+        if chosen.suffix.lower() in AUDIO and not self._speech_ready():
+            self.speech_for_youtube = True
+            self._ask_for_speech_setup()
+        else:
+            self._notify_youtube_file()
+
+    def _handle_youtube_add(self, message):
+        if self.job or self.setup_job or self.delete_busy or self.rename_busy:
+            self.notify("youtube_error", "Wait for the running import or class change to finish.")
+            return
+        source = message.get("source")
+        try:
+            video = youtube.video_id(message.get("link", ""))
+            existing = self.library.youtube_lecture(video)
+            if existing is not None:
+                self.notify("youtube_exists", existing)
+                return
+            if source == "ytdlp" and message.get("permitted") is not True:
+                raise ValueError("Confirm that you have permission to download from this video.")
+            if source == "file" and not self.youtube_path:
+                raise ValueError("Choose an SRT, VTT or recording file.")
+            if source not in ("ytdlp", "paste", "file"):
+                raise ValueError("Choose where the words come from.")
+        except ValueError as error:
+            self.notify("youtube_error", str(error))
+            return
+        job = ImportJob()
+        job.progress = lambda percent: self._idle_import_progress(job, percent)
+        self.job = job
+        self.import_thread = Thread(target=self.import_youtube, args=(video, self.youtube_path, message, job))
+        self.import_thread.start()
+        self.notify("youtube_started")
 
     def _handle_check_updates(self):
         result = updates.check()
@@ -1771,6 +1865,41 @@ class Desktop:
             self._idle_notify_accounts()
         finally:
             self.map_busy = False
+
+    def import_youtube(self, video, path, message, job):
+        course, title, day = (str(message.get(name, "")) for name in ("course", "title", "day"))
+        speech = asr.FasterWhisper(job.run)
+        saving = {"video": video, "before_save": job.seal}
+        try:
+            if message["source"] == "paste":
+                passages = youtube.read_pasted(str(message.get("text", "")))
+                lecture = self.library.import_passages(passages, course, title, day, **saving)
+            elif message["source"] == "file":
+                lecture = self.library.import_file(path, course, title, day, speech, run=job.run, **saving)
+            else:
+                with youtube.fetch(video, self.library.directory, job.run) as found:
+                    if isinstance(found, list):
+                        lecture = self.library.import_passages(found, course, title, day, **saving)
+                    else:
+                        # The downloaded sound is not kept, so this lecture has no replay.
+                        lecture = self.library.import_file(
+                            found, course, title, day, speech, run=job.run, keep_replay=False, **saving
+                        )
+        except AlreadyInLibrary as error:
+            self._idle_finish_import(job, "youtube_exists", error.lecture)
+        except ValueError as error:
+            if job.cancelled:
+                self._idle_finish_import(job, "import_cancelled", None)
+            else:
+                self._idle_finish_import(job, "youtube_error", str(error))
+        except (OSError, sqlite3.Error, wave.Error, EOFError):
+            self._idle_finish_import(
+                job,
+                "youtube_error",
+                "Cannot add this video. Check the file, FFmpeg and available disk space.",
+            )
+        else:
+            self._idle_finish_import(job, "imported", lecture)
 
     def import_file(self, path, message, job):
         try:
