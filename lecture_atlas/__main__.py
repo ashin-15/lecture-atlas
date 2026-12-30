@@ -29,7 +29,7 @@ GLib.set_prgname("lecture-atlas")
 
 from gi.repository import Gdk, Gtk, WebKit2
 
-from . import asr, speech_setup
+from . import asr, speech_setup, updates
 from .cloud_notes import (
     NOTES_PROVIDERS,
     held_reply,
@@ -263,6 +263,9 @@ class Desktop:
     reading = saved_reading = None
     setup_command = (sys.executable, "-I", speech_setup.__file__)
     setup_job = None
+    update_check_busy = False
+    # The version View release opens; the page never supplies an address.
+    newer_release = None
 
     def __init__(self, library, url, vault=None):
         self.library = library
@@ -589,6 +592,16 @@ class Desktop:
             usage_url = provider_info(which).get("usage_url", "")
             if usage_url and not webbrowser.open(usage_url):
                 self.notify("account_error", f"Could not open browser. Visit {usage_url} to view usage.")
+        elif action == "check_updates":
+            if not self.update_check_busy:
+                self.update_check_busy, self.newer_release = True, None
+                # Daemon: closing the window never waits for GitHub.
+                Thread(target=self._handle_check_updates, daemon=True).start()
+        elif action == "open_release":
+            if self.newer_release:
+                release = updates.release_url(self.newer_release)
+                if not webbrowser.open(release):
+                    self.notify("release_not_opened", release)
         elif action == "preview_consent":
             if self.delete_busy or self.rename_busy:
                 self.notify("consent_error", "Wait for the current class change to finish before mapping.")
@@ -618,6 +631,19 @@ class Desktop:
             self._start_critical_thread(self._handle_run_map, message)
         elif action == "cancel_map":
             self._map_cancel.set()
+
+    def _handle_check_updates(self):
+        result = updates.check()
+
+        def _deliver():
+            self.update_check_busy = False
+            if result["status"] == "newer":
+                self.newer_release = result["latest"]
+            self.notify("update_checked", result)
+            return False
+
+        GLib.idle_add(_deliver)
+
     def _submit_account_op(self, fn, *args):
         self._account_executor.submit(fn, *args)
 

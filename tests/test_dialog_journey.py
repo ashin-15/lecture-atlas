@@ -8,7 +8,10 @@ the AI accounts window shows cost and privacy before an account connects and kee
 account update redraws it (requested with the simpler window), and each selected provider's route can finish.
 Both Create study notes and Update notes have a row that adds images (requested: "when I am clicking on update
 or create notes there should be a section or row to add images as context"), and the approved plan for it: every
-account can add, errors and the 20-photo limit show in the dialog. The request that replaced its ticks: "No need
+account can add, errors and the 20-photo limit show in the dialog.
+The version section at the foot of Courses ("a section in lecture-atlas to see the version" and "a check updates
+"), per its approved plan: a press shows Checking and then the answer, a failed check can be pressed again, View
+release appears only for a newer version, and the section hides with the folded panel. The request that replaced its ticks: "No need
 to tick boxes for approving" and "It should included all the images already", so every photo shown goes with the
 notes on Claude Code and Codex, and one button naming the count is the approval. Everything is synthetic and every provider is a disposable
 loopback stand-in; the page runs headless Chromium with a stub for the desktop bridge.
@@ -32,12 +35,16 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent / "standin"))
 
 import synthetic_notes as sn
 import test_cloud_notes as cloud
+from github_https import REPO, GitHub
 from test_use_photos import _write_png, install_standin_codex
 
+import lecture_atlas.__main__ as desktop_app
 import lecture_atlas.server as srv
+from lecture_atlas import __version__
 from lecture_atlas.__main__ import Desktop
 from lecture_atlas.library import Library
 from lecture_atlas.providers import REQUIRED_CHATGPT_SCOPE, ChatGPTAuthConfig, provider_info
@@ -47,6 +54,7 @@ from lecture_atlas.vault import AccountMeta, AccountVault, MemoryStore
 JOURNEY_ACTIONS = {
     "accounts_state", "connect_claude", "preview_sample_test", "run_sample_test", "preview_notes_consent",
     "run_study_notes", "select_account", "toggle_checklist", "last_read", "add_photos", "delete_photo",
+    "check_updates", "open_release",
 }
 
 # WebKit delivers page messages, and GLib delivers events, one at a time and in order. Overlapping requests here
@@ -276,6 +284,33 @@ IMAGES_DRIVER = PRELUDE + """
 """
 
 
+UPDATES_DRIVER = PRELUDE + """
+  const answer = () => ({text: $('#update-status').textContent, release: $('#view-release').getClientRects().length > 0,
+    pressable: !$('#check-updates').disabled});
+  const check = async name => {
+    $('#check-updates').click();
+    await note(name + '_checking', answer());
+    await wait(() => !$('#check-updates').disabled, name);
+    await note(name, answer());
+  };
+  try {
+    await wait(() => $('#version-label').textContent, 'the version');
+    await note('version', $('#version-label').textContent);
+    await check('unavailable');
+    await check('newer');
+    $('#view-release').click();
+    await check('current');
+    document.querySelector('#courses .panel-toggle').click();
+    await note('folded', $('.app-version').getClientRects().length);
+    await note('finished', true);
+  } catch (error) {
+    await note('failed', String(error));
+  }
+  await fetch('__done', {method: 'POST', body: ''});
+})();
+"""
+
+
 class FakeResult:
     def __init__(self, text):
         self.text = text
@@ -387,6 +422,33 @@ class AccountAndConsentDialogJourney(unittest.TestCase):
             for thread in list(desktop._critical_threads):
                 thread.join(10)
         return sent, logged
+
+    def test_the_version_section_checks_for_updates_on_request(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        library = Library(root / "lib")
+        desktop, events = self._desktop(library, AccountVault(root / "vault", store=MemoryStore()))
+        releases = f"https://github.com/{REPO}/releases"
+        answers = deque([(429, {}, b""), (302, {"Location": f"{releases}/tag/v99.0.0"}, b""),
+                         (302, {"Location": f"{releases}/tag/v{__version__}"}, b"")])
+        with GitHub(root) as github, mock.patch.dict(os.environ, github.env()), \
+                mock.patch.object(desktop_app.GLib, "idle_add", lambda deliver: deliver()), \
+                mock.patch.object(desktop_app.webbrowser, "open", return_value=True) as browser:
+            github.answer = lambda _host, _path: answers.popleft()
+            _sent, logged = self._run_page(root, library, desktop, events, UPDATES_DRIVER)
+
+        self.assertNotIn("failed", logged, logged.get("failed"))
+        self.assertIs(logged.get("finished"), True)
+        self.assertEqual(logged["version"], f"Version {__version__}")
+        checking = {"text": "Checking GitHub…", "release": False, "pressable": False}
+        for name in ("unavailable", "newer", "current"):
+            self.assertEqual(logged[name + "_checking"], checking, name)
+        self.assertEqual(logged["unavailable"], {
+            "text": "GitHub could not name the latest release. Try again later.", "release": False, "pressable": True})
+        self.assertEqual(logged["newer"], {"text": "Version 99.0.0 is available.", "release": True, "pressable": True})
+        self.assertEqual(logged["current"], {
+            "text": f"Up to date. {__version__} is the latest release.", "release": False, "pressable": True})
+        browser.assert_called_once_with(f"{releases}/tag/v99.0.0")
+        self.assertEqual(logged["folded"], 0)
 
     def test_both_notes_dialogs_add_images_and_send_every_photo_shown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

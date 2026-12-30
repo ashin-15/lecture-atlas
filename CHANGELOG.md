@@ -14,6 +14,10 @@ approved.
 
 - **Create study notes** and **Update notes** with Claude Code or Codex now send every note photo in the lecture. Photos are no longer ticked one by one; remove a photo from the lecture to leave it out.
 
+### Added
+
+- The foot of the **Courses** panel shows the running version and a **Check for updates** button. It asks GitHub only when you press it, and never downloads or installs anything.
+
 ### Changed
 
 - The notes dialog has no permission box and no **Include all** button. One button, such as **Create notes with 4 photos**, confirms and sends. Personal-detail settings and the exact outgoing text are folded.

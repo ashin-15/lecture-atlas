@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
+from . import __version__
 from .library import Library
 
 WEB = Path(__file__).parent / "web"
@@ -71,7 +72,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(ASSETS[route], (WEB / route).read_bytes())
             if KATEX_FONT.fullmatch(route) and (WEB / route).is_file():
                 return self.reply("font/woff2", (WEB / route).read_bytes())
-            if route == "catalog":
+            if route == "version":
+                data = __version__
+            elif route == "catalog":
                 data = library.catalog()
             elif route == "last-read":
                 data = library.last_read()

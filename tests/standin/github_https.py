@@ -132,6 +132,11 @@ class GitHub:
             if rest[:3] == ["git", "ref", "tags"]:
                 refs = self.load("refs.json")
                 return ok({"object": {"type": "commit", "sha": refs[rest[3]]}}) if rest[3] in refs else None
+        if host == "github.com" and "/".join(parts[:2]) == REPO and parts[2:] == ["releases", "latest"]:
+            releases = self.load("releases.json")
+            stable = [t for t, r in releases.items() if not r.get("draft") and not r.get("prerelease")]
+            latest = f"tag/{max(stable, key=lambda t: tuple(map(int, t[1:].split('.'))))}" if stable else ""
+            return 302, {"Location": f"https://github.com/{REPO}/releases/{latest}".rstrip("/")}, b""
         if host == "github.com" and "/".join(parts[:2]) == REPO and parts[2:4] == ["releases", "download"]:
             tag, name = parts[4:]
             return 302, {"Location": f"https://{CDN}/{tag}/{name}?sig=stand-in"}, b""

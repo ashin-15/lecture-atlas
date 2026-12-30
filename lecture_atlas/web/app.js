@@ -2456,6 +2456,30 @@ function send(message) {
   window.webkit.messageHandlers.library.postMessage(JSON.stringify(message));
 }
 
+function updateStatus(text, error = false) {
+  $('#update-status').textContent = text;
+  $('#update-status').classList.toggle('error', error);
+}
+
+const UPDATE_ANSWERS = {
+  newer: latest => `Version ${latest} is available.`,
+  current: latest => `Up to date. ${latest} is the latest release.`,
+  ahead: latest => `This copy is newer than ${latest}, the latest release.`,
+  offline: () => 'Could not reach GitHub. Check your internet connection and try again.',
+  unavailable: () => 'GitHub could not name the latest release. Try again later.',
+};
+
+$('#check-updates').onclick = () => {
+  $('#check-updates').disabled = true;
+  $('#view-release').hidden = true;
+  updateStatus('Checking GitHub…');
+  send({ action: 'check_updates' });
+};
+$('#view-release').onclick = () => send({ action: 'open_release' });
+fetch('version').then(response => response.json()).then(version => {
+  $('#version-label').textContent = `Version ${version}`;
+});
+
 $('#notice-dismiss').onclick = () => notice('');
 $('#notice-cancel').onclick = () => {
   notice('Cancelling…', false, true);
@@ -3012,7 +3036,14 @@ $('#details').onsubmit = event => {
 };
 
 window.receive = message => {
-  if (message.event === 'speech_needed') {
+  if (message.event === 'update_checked') {
+    const { status, latest } = message.value;
+    $('#check-updates').disabled = false;
+    $('#view-release').hidden = status !== 'newer';
+    updateStatus(UPDATE_ANSWERS[status](latest), status === 'offline' || status === 'unavailable');
+  } else if (message.event === 'release_not_opened') {
+    updateStatus(`Could not open your browser. Visit ${message.value}`, true);
+  } else if (message.event === 'speech_needed') {
     showSpeechDialog(message.value);
   } else if (message.event === 'speech_progress') {
     if (speechRunning && !$('#cancel-speech').disabled) showSpeechProgress(message.value);

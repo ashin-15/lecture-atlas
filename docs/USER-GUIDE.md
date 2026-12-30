@@ -13,6 +13,10 @@ How to use the app, and what it stores and sends. To install it, see the [README
 - Choose **Import**, select a local file and enter a course, title and class date. Captions (UTF-8 SRT or WebVTT) retain their timestamps. Each nonempty line of a UTF-8 TXT file becomes an untimed note. Transcript-only chapters do not have a recording.
 - Add up to 20 note photos to any lecture with **+ Add photos** under its title. The app keeps its own upright JPEG copy (at most 2,000 pixels on the long side, with location data stripped) and leaves your original untouched. Select a thumbnail to open it full size or remove it. **Create study notes** and **Update notes** have the same button, **+ Add images**, in their **Note photos** row. An image added there stays with the lecture even if you cancel. Any account can add images; only Claude Code and Codex can send them, and they send every photo in the lecture.
 
+## Version and updates
+
+The foot of the **Courses** panel shows the version you are running; fold the panel away and it hides with it. **Check for updates** makes one request to GitHub's latest-release link for Lecture Atlas. GitHub sees your network address and the app's name, and nothing from your library. The app never checks by itself and never downloads or installs anything. When a newer version exists, **View release** opens its page in your browser, with what changed and the install command for you to run.
+
 ## AI accounts
 
 Open **AI Accounts** with the account button in the toolbar. Each connected account is one row: its name, how it connects and its model. Pick the round button to use that account. The arrow opens its plan, cost, privacy and actions: **Usage**, **Refresh models**, **Test with sample**, **Reconnect** and **Disconnect**, where they apply. **Add account** lists the ways to connect, and each shows cost and privacy before you connect it. A program or key already connected is left out; to replace an API key, **Disconnect** it first. The **i** beside the title has the general privacy facts.
